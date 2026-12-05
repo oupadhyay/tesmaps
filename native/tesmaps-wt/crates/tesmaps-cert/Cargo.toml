@@ -1,0 +1,16 @@
+[package]
+name = "tesmaps-cert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic 13-day ECDSA P-256 X.509 v3 certificate generator for tesmaps WebTransport"
+
+[dependencies]
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+wtransport = { version = "0.7", default-features = false, features = ["ring"] }
+x509-parser = "0.18"

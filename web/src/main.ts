@@ -1,0 +1,332 @@
+import "./style.css";
+import { AudioPipeline } from "./audio/worklet.ts";
+import { TouchController } from "./input/touch.ts";
+import {
+  loadSettings,
+  saveSettings,
+  type ClientSettings
+} from "./net/storage.ts";
+import { isWebTransportSupported, TesmapsTransport } from "./net/transport.ts";
+import {
+  videoPresetDimensions,
+  type AudioMode,
+  type ControlJsonMessage,
+  type SmokeEventControlMessage,
+  type ThemeMode,
+  type VideoPreset
+} from "./protocol/wire.ts";
+import { TelemetryCollector } from "./telemetry/collector.ts";
+import { TesmapsHud } from "./ui/hud.ts";
+import { isWebCodecsSupported, VideoPipeline } from "./video/decoder.ts";
+
+function registerServiceWorker(): void {
+  if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
+  window.addEventListener("load", () => {
+    void navigator.serviceWorker
+      .register("./sw.js", { scope: "./" })
+      .catch(() => {
+        // Offline shell caching is best-effort on non-HTTPS dev origins
+      });
+  });
+}
+
+function bootstrap(): void {
+  registerServiceWorker();
+
+  const appRoot = document.getElementById("app");
+  const canvas = document.getElementById("video-canvas") as HTMLCanvasElement | null;
+  const touchOverlay = document.getElementById("touch-overlay");
+  if (!appRoot || !canvas || !touchOverlay) {
+    throw new Error("Missing required #app, #video-canvas, or #touch-overlay DOM elements");
+  }
+
+  let storage: Storage | null = null;
+  try {
+    storage = window.localStorage;
+  } catch {
+    storage = null;
+  }
+
+  const loaded = loadSettings(storage, window.location.hash);
+  let settings: ClientSettings = loaded.settings;
+  if (loaded.fromFragment && settings.secret) {
+    saveSettings(storage, settings);
+  }
+
+  document.documentElement.dataset.theme = settings.theme;
+
+  const telemetry = new TelemetryCollector();
+  let hud: TesmapsHud | null = null;
+  let transport: TesmapsTransport | null = null;
+
+  const audio = new AudioPipeline({
+    onStateChange: () => refreshHud()
+  });
+
+  const video = new VideoPipeline(canvas, {
+    onRequestIdr: (reason) => {
+      transport?.sendJson({ type: "idr_request", reason, tsMs: Date.now() });
+    },
+    onFirstFrame: () => refreshHud(),
+    onError: () => refreshHud()
+  });
+
+  const touch = new TouchController({
+    surface: canvas,
+    overlay: touchOverlay,
+    getDisplayRect: () => video.getVideoDisplayRect(),
+    onSendTouch: (action, actionIndex, pointers) => {
+      transport?.sendTouch(action, actionIndex, pointers);
+    },
+    onUserActivity: () => {
+      hud?.collapseIfOpen();
+    }
+  });
+  touch.setShowDots(settings.touchDotsVisible);
+
+  const activeTransport = new TesmapsTransport({
+    onStatusChange: () => refreshHud(),
+    onConnected: () => {
+      const dims = videoPresetDimensions(settings.videoPreset);
+      activeTransport.sendJson({
+        type: "hello",
+        version: 1,
+        client: "tesmaps-web",
+        userAgent: navigator.userAgent,
+        width: dims.width,
+        height: dims.height,
+        dpr: window.devicePixelRatio || 1,
+        audioMode: settings.audioMode,
+        videoPreset: settings.videoPreset,
+        nightMode: settings.theme === "dark",
+        webCodecs: isWebCodecsSupported(),
+        webTransport: isWebTransportSupported()
+      });
+      activeTransport.sendJson({
+        type: "config",
+        audioMode: settings.audioMode,
+        videoPreset: settings.videoPreset,
+        width: dims.width,
+        height: dims.height,
+        fps: dims.fps,
+        nightMode: settings.theme === "dark"
+      });
+      activeTransport.sendJson({ type: "idr_request", reason: "session_start", tsMs: Date.now() });
+      refreshHud();
+    },
+    onDisconnected: () => {
+      video.reset();
+      audio.resetBuffers();
+      refreshHud();
+    },
+    onControlJson: (msg: ControlJsonMessage) => {
+      if (msg.type === "smoke_event") {
+        const smokeEvent = msg as SmokeEventControlMessage;
+        if (
+          (smokeEvent.cmd === "webaudio_test" || smokeEvent.event === "webaudio_test") &&
+          smokeEvent.status === "started"
+        ) {
+          void audio.prepareForWebAudioTest();
+        }
+        const rec = telemetry.recordSmokeEvent(smokeEvent);
+        hud?.recordSmokeEventDisplay(rec);
+        refreshHud();
+      }
+    },
+    onVideoPacket: (pkt) => {
+      video.enqueuePacket(pkt);
+    },
+    onAudioPacket: (pkt) => {
+      audio.enqueuePacket(pkt);
+    },
+    onRttUpdate: () => refreshHud()
+  });
+  transport = activeTransport;
+
+  function persistAndApply(patch: Partial<ClientSettings>): void {
+    settings = { ...settings, ...patch };
+    saveSettings(storage, settings);
+    hud?.applySettings(settings);
+  }
+
+  const activeHud = new TesmapsHud(appRoot, settings, {
+    onConnectToggle: () => {
+      void audio.unlock();
+      if (activeTransport.isConnected()) {
+        activeTransport.disconnect("Disconnected by user");
+      } else if (!settings.secret) {
+        activeHud.openPairingModal();
+      } else {
+        activeTransport.connect({
+          secret: settings.secret,
+          host: settings.host,
+          port: settings.port
+        });
+      }
+    },
+    onReconnect: () => {
+      void audio.unlock();
+      if (!settings.secret) {
+        activeHud.openPairingModal();
+        return;
+      }
+      activeTransport.connect({
+        secret: settings.secret,
+        host: settings.host,
+        port: settings.port
+      });
+    },
+    onForceIdr: () => {
+      activeTransport.sendJson({ type: "idr_request", reason: "manual_hud", tsMs: Date.now() });
+    },
+    onSavePairing: ({ secret, host, port }) => {
+      persistAndApply({ secret, host, port });
+      void audio.unlock();
+      activeTransport.connect({ secret, host, port });
+    },
+    onAudioModeChange: (mode: AudioMode) => {
+      persistAndApply({ audioMode: mode });
+      audio.setMode(mode);
+      activeTransport.sendJson({ type: "config", audioMode: mode });
+    },
+    onVideoPresetChange: (preset: VideoPreset) => {
+      persistAndApply({ videoPreset: preset });
+      const dims = videoPresetDimensions(preset);
+      activeTransport.sendJson({
+        type: "smoke_cmd",
+        cmd: "set_video",
+        width: dims.width,
+        height: dims.height,
+        fps: dims.fps
+      });
+    },
+    onThemeChange: (theme: ThemeMode) => {
+      persistAndApply({ theme });
+      activeTransport.sendJson({ type: "config", nightMode: theme === "dark" });
+    },
+    onTelemetryToggle: (visible: boolean) => {
+      persistAndApply({ telemetryVisible: visible });
+      refreshHud();
+    },
+    onTouchDotsToggle: (visible: boolean) => {
+      persistAndApply({ touchDotsVisible: visible });
+      touch.setShowDots(visible);
+    },
+    onMark: () => {
+      const entry = telemetry.addMark(
+        `mark_${telemetry.getMarkCount() + 1}`,
+        activeTransport.getStatus(),
+        video.sampleStats()
+      );
+      sendTelemetrySnapshot(entry.label);
+      refreshHud();
+      return entry;
+    },
+    onSmokeCommand: (cmd) => {
+      if (cmd === "webaudio_test") {
+        void audio.prepareForWebAudioTest().finally(() => {
+          activeTransport.sendJson({ type: "smoke_cmd", cmd });
+        });
+        return;
+      }
+      activeTransport.sendJson({ type: "smoke_cmd", cmd });
+    },
+    onDownloadReport: () => {
+      const report = telemetry.buildReport({
+        transport: activeTransport.getStatus(),
+        video: video.sampleStats(),
+        audio: audio.getStats(),
+        videoPreset: settings.videoPreset,
+        audioMode: settings.audioMode,
+        touchEventsSent: touch.getEventsSent()
+      });
+      telemetry.downloadReport(report);
+    },
+    onUnlockAudio: () => {
+      void audio.unlock();
+    }
+  });
+  hud = activeHud;
+
+  function refreshHud(): void {
+    if (!hud || !transport) return;
+    hud.updateLiveState({
+      transport: transport.getStatus(),
+      video: video.sampleStats(),
+      audio: audio.getStats(),
+      markCount: telemetry.getMarkCount(),
+      lastMark: telemetry.getLastMark()
+    });
+  }
+
+  function sendTelemetrySnapshot(mark?: string): void {
+    const tStatus = activeTransport.getStatus();
+    const vStats = video.sampleStats();
+    const aStats = audio.getStats();
+    const sample = telemetry.recordSample(tStatus, vStats, aStats, settings.audioMode);
+    if (activeTransport.isConnected()) {
+      activeTransport.sendJson({
+        type: "telemetry",
+        tsMs: sample.tsMs,
+        rttMs: sample.rttMs,
+        rxFps: sample.rxFps,
+        renderFps: sample.renderFps,
+        decodeQueueSize: sample.decodeQueueSize,
+        droppedFrames: sample.droppedFrames,
+        videoWidth: sample.videoWidth,
+        videoHeight: sample.videoHeight,
+        renderer: sample.renderer,
+        audioMode: sample.audioMode,
+        audioState: sample.audioState,
+        audioBufferMs: sample.audioBufferMs,
+        audioUnderruns: sample.audioUnderruns,
+        visibilityState: sample.visibilityState,
+        ...(mark ? { mark } : {})
+      });
+    }
+  }
+
+  // 1 Hz telemetry loop (records locally and reports to phone while connected)
+  window.setInterval(() => {
+    sendTelemetrySnapshot();
+    refreshHud();
+  }, 1000);
+
+  // Resume cleanly on network/visibility changes
+  window.addEventListener("online", () => activeTransport.nudgeReconnect());
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      activeTransport.nudgeReconnect();
+    }
+  });
+
+  // React to runtime hash edits (e.g., dev pasting #code=TESMAPS1&host=127.0.0.1)
+  window.addEventListener("hashchange", () => {
+    const updated = loadSettings(storage, window.location.hash);
+    if (updated.fromFragment) {
+      persistAndApply(updated.settings);
+      if (settings.secret) {
+        activeTransport.connect({
+          secret: settings.secret,
+          host: settings.host,
+          port: settings.port
+        });
+      }
+    }
+  });
+
+  // Apply initial audio mode after video/transport/hud are initialized, then start
+  audio.setMode(settings.audioMode);
+  refreshHud();
+  if (!settings.secret) {
+    activeHud.openPairingModal();
+  } else {
+    activeTransport.connect({
+      secret: settings.secret,
+      host: settings.host,
+      port: settings.port
+    });
+  }
+}
+
+bootstrap();

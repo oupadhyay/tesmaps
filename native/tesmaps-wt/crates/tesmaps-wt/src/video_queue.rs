@@ -1,0 +1,170 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use tokio::sync::Notify;
+
+/// Small bounded queue capacity (~67 ms max queue depth at 60 fps).
+pub const VIDEO_QUEUE_CAPACITY: usize = 4;
+
+#[derive(Debug, Clone)]
+pub struct VideoPacket {
+    pub data: Vec<u8>,
+    pub is_keyframe: bool,
+}
+
+struct QueueState {
+    packets: VecDeque<VideoPacket>,
+    closed: bool,
+}
+
+/// Bounded low-latency video frame queue with IDR (keyframe) prioritization.
+///
+/// - Never blocks the producer (safe to call from Android MediaCodec/JNI thread).
+/// - When full:
+///   - Incoming keyframe (`is_keyframe == true`): drops all queued non-keyframe (delta)
+///     frames first so the IDR jumps ahead with minimal latency (if still full of keyframes,
+///     evicts the oldest keyframe).
+///   - Incoming delta (`is_keyframe == false`): drops queued/incoming delta to keep latency
+///     strictly bounded without evicting any queued keyframe.
+pub struct VideoQueue {
+    capacity: usize,
+    state: Mutex<QueueState>,
+    notify: Notify,
+    dropped_frames: AtomicU64,
+}
+
+impl VideoQueue {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            state: Mutex::new(QueueState {
+                packets: VecDeque::with_capacity(cap),
+                closed: false,
+            }),
+            notify: Notify::new(),
+            dropped_frames: AtomicU64::new(0),
+        }
+    }
+
+    pub fn push(&self, data: Vec<u8>, is_keyframe: bool) -> bool {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.closed {
+            return false;
+        }
+
+        if guard.packets.len() >= self.capacity {
+            if is_keyframe {
+                // Drop all queued non-keyframe (delta) frames so IDR jumps ahead immediately.
+                let before = guard.packets.len();
+                guard.packets.retain(|p| p.is_keyframe);
+                let removed = before - guard.packets.len();
+                if removed > 0 {
+                    self.dropped_frames
+                        .fetch_add(removed as u64, Ordering::Relaxed);
+                }
+                // If queue is still full (all keyframes), evict the oldest keyframe.
+                if guard.packets.len() >= self.capacity {
+                    guard.packets.pop_front();
+                    self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                // Queue is full and incoming frame is a delta frame: drop it rather than
+                // evicting keyframes or corrupting an already-queued P-frame chain.
+                self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
+
+        guard.packets.push_back(VideoPacket { data, is_keyframe });
+        drop(guard);
+        self.notify.notify_one();
+        true
+    }
+
+    pub async fn pop(&self) -> Option<VideoPacket> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut guard = match self.state.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if let Some(pkt) = guard.packets.pop_front() {
+                    return Some(pkt);
+                }
+                if guard.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    pub fn close(&self) {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.closed = true;
+        guard.packets.clear();
+        drop(guard);
+        self.notify.notify_waiters();
+    }
+
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn idr_drops_queued_deltas_when_full() {
+        let q = VideoQueue::new(4);
+        assert!(q.push(vec![1], false));
+        assert!(q.push(vec![2], false));
+        assert!(q.push(vec![3], false));
+        assert!(q.push(vec![4], false));
+        // Delta when full is dropped.
+        assert!(!q.push(vec![5], false));
+        assert_eq!(q.dropped_count(), 1);
+
+        // Keyframe when full evicts all 4 queued deltas and enqueues cleanly.
+        assert!(q.push(vec![99], true));
+        assert_eq!(q.dropped_count(), 5);
+
+        let pkt = q.pop().await.expect("idr frame");
+        assert!(pkt.is_keyframe);
+        assert_eq!(pkt.data, vec![99]);
+    }
+
+    #[tokio::test]
+    async fn idr_preserves_earlier_keyframe_and_drops_deltas() {
+        let q = VideoQueue::new(4);
+        assert!(q.push(vec![10], true));
+        assert!(q.push(vec![11], false));
+        assert!(q.push(vec![12], false));
+        assert!(q.push(vec![13], false));
+
+        // Incoming IDR drops the 3 deltas, preserving keyframe 10 and appending keyframe 20.
+        assert!(q.push(vec![20], true));
+        assert_eq!(q.dropped_count(), 3);
+
+        assert_eq!(q.pop().await.unwrap().data, vec![10]);
+        assert_eq!(q.pop().await.unwrap().data, vec![20]);
+    }
+
+    #[tokio::test]
+    async fn closed_queue_rejects_pushes_and_wakes_consumer() {
+        let q = VideoQueue::new(4);
+        q.close();
+        assert!(!q.push(vec![1], true));
+        assert!(q.pop().await.is_none());
+    }
+}

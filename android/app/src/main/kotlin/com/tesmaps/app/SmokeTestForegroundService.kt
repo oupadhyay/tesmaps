@@ -1,0 +1,1060 @@
+package com.tesmaps.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import com.tesmaps.audio.HfpScoAudioManager
+import com.tesmaps.audio.MicProbeManager
+import com.tesmaps.audio.SyntheticAudioGenerator
+import com.tesmaps.net.TesmapsVpnService
+import com.tesmaps.net.VirtualIpPreset
+import com.tesmaps.net.WebTransportBridge
+import com.tesmaps.net.WireFormat
+import com.tesmaps.telemetry.TelemetryRecorder
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Phase 0 orchestrator Foreground Service (`connectedDevice|microphone`).
+ *
+ * Starts with `FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE` and elevates to include
+ * `FOREGROUND_SERVICE_TYPE_MICROPHONE` only while actively probing microphones (catching
+ * `SecurityException` safely to log Android 15/16 FGS behavior).
+ */
+class SmokeTestForegroundService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val wtBridge = WebTransportBridge()
+    private val wtHandle = AtomicLong(0L)
+    private val clientConnected = AtomicBoolean(false)
+    private val serverRunning = AtomicBoolean(false)
+
+    private lateinit var telemetry: TelemetryRecorder
+    private lateinit var hfpScoManager: HfpScoAudioManager
+    private lateinit var micProbeManager: MicProbeManager
+
+    private val encoderLock = Any()
+
+    @Volatile
+    private var encoder: SyntheticH264Encoder? = null
+
+    @Volatile
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    @Volatile
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    @Volatile
+    private var activeVirtualIp: VirtualIpPreset = VirtualIpPreset.DEFAULT
+
+    @Volatile
+    private var activeVideoPreset: VideoPreset = VideoPreset.DEFAULT
+
+    @Volatile
+    private var activePairingCode: String = ""
+
+    private var webAudioJob: Job? = null
+    private var hfpJob: Job? = null
+    private var micJob: Job? = null
+    private var isInForeground: Boolean = false
+
+    private val nativeCallback = object : WebTransportBridge.NativeCallback {
+        override fun onClientConnected(remoteAddr: String) {
+            Log.i(TAG, "Tesla client connected: $remoteAddr")
+            clientConnected.set(true)
+            telemetry.counters.clientConnected.set(1L)
+            telemetry.recordEvent("client_connected", remoteAddr)
+
+            TesmapsRuntime.updateState {
+                it.copy(
+                    clientStage = StageHealth.OK,
+                    clientAddress = remoteAddr,
+                    statusDetail = "Client connected: $remoteAddr",
+                )
+            }
+            updateNotification("Tesla connected ($remoteAddr)")
+
+            // Send initial hello + active video/audio config and trigger immediate IDR
+            sendControlMessage(
+                WireFormat.ControlMessage.Hello(
+                    role = "server",
+                    version = "phase0-1",
+                    extra = buildJsonObject {
+                        put("virtualIp", activeVirtualIp.ip)
+                        put("width", activeVideoPreset.width)
+                        put("height", activeVideoPreset.height)
+                        put("fps", activeVideoPreset.fps)
+                    },
+                )
+            )
+            sendControlMessage(
+                WireFormat.ControlMessage.Config(
+                    width = activeVideoPreset.width,
+                    height = activeVideoPreset.height,
+                    fps = activeVideoPreset.fps,
+                    audioMode = "hfp",
+                    virtualIp = activeVirtualIp.ip,
+                    hfpPaddingMs = hfpScoManager.state.value.leadingSilenceMs,
+                )
+            )
+            encoder?.requestIdr()
+        }
+
+        override fun onClientDisconnected(reason: String) {
+            Log.i(TAG, "Tesla client disconnected: $reason")
+            clientConnected.set(false)
+            telemetry.counters.clientConnected.set(0L)
+            telemetry.recordEvent("client_disconnected", reason)
+
+            TesmapsRuntime.updateState {
+                it.copy(
+                    clientStage = if (serverRunning.get()) StageHealth.PENDING else StageHealth.OFF,
+                    clientAddress = null,
+                    statusDetail = "Client disconnected: $reason",
+                )
+            }
+            if (serverRunning.get()) {
+                updateNotification("Waiting for Tesla on ${activeVirtualIp.ip}:$WT_PORT")
+            }
+        }
+
+        override fun onControlMessage(jsonUtf8: ByteArray) {
+            telemetry.counters.controlMessagesReceived.incrementAndGet()
+            val msg = try {
+                WireFormat.decodeControlMessage(jsonUtf8)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Malformed control JSON: ${t.message}")
+                telemetry.recordEvent("control_parse_error", t.message)
+                return
+            }
+
+            when (msg) {
+                is WireFormat.ControlMessage.Ping -> {
+                    sendControlMessage(
+                        WireFormat.ControlMessage.Pong(
+                            ts = msg.ts,
+                            serverTs = System.currentTimeMillis(),
+                            seq = msg.seq,
+                        )
+                    )
+                }
+                is WireFormat.ControlMessage.IdrRequest -> {
+                    telemetry.counters.idrRequestsReceived.incrementAndGet()
+                    telemetry.recordEvent("idr_request", msg.reason)
+                    encoder?.requestIdr()
+                }
+                is WireFormat.ControlMessage.Telemetry -> {
+                    telemetry.updateBrowserTelemetry(msg.payload, msg.rttMs)
+                }
+                is WireFormat.ControlMessage.SmokeCmd -> {
+                    handleRemoteSmokeCmd(msg)
+                }
+                is WireFormat.ControlMessage.Hello -> {
+                    telemetry.recordEvent("client_hello", "${msg.role}/${msg.version}", msg.extra)
+                }
+                is WireFormat.ControlMessage.Config -> {
+                    telemetry.recordEvent("client_config", "${msg.videoPreset ?: "${msg.width}x${msg.height}"}@${msg.fps}")
+                    if (msg.videoPreset != null) {
+                        switchVideoPresetAsync(VideoPreset.fromId(msg.videoPreset))
+                    } else if (msg.width != null || msg.height != null) {
+                        val nextPreset = VideoPreset.fromDimensions(msg.width, msg.height)
+                        switchVideoPresetAsync(nextPreset)
+                    }
+                    msg.hfpPaddingMs?.let { updateHfpPadding(it) }
+                }
+                is WireFormat.ControlMessage.Pong,
+                is WireFormat.ControlMessage.SmokeEvent,
+                is WireFormat.ControlMessage.Unknown -> {
+                    telemetry.recordEvent("control_rx", msg.javaClass.simpleName)
+                }
+            }
+        }
+
+        override fun onTouchEvent(touchBytes: ByteArray) {
+            val event = try {
+                WireFormat.decodeTouchEvent(touchBytes)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Malformed touch payload: ${t.message}")
+                return
+            }
+            telemetry.counters.touchEventsReceived.incrementAndGet()
+            val primary = event.pointers.getOrNull(event.actionIndex) ?: event.pointers.first()
+            telemetry.counters.lastTouchXNorm.set(primary.xNorm.toLong())
+            telemetry.counters.lastTouchYNorm.set(primary.yNorm.toLong())
+            telemetry.counters.lastTouchAction.set(event.action.toLong())
+
+            encoder?.updateTouchOverlay(primary.xNorm, primary.yNorm, event.actionLabel)
+
+            val summary = String.format(
+                Locale.US,
+                "%.2f, %.2f (%s x%d)",
+                primary.xFloat,
+                primary.yFloat,
+                event.actionLabel,
+                event.pointers.size,
+            )
+            TesmapsRuntime.updateState { it.copy(lastTouchSummary = summary) }
+        }
+
+        override fun onServerError(message: String) {
+            Log.e(TAG, "WebTransport native error: $message")
+            telemetry.recordEvent("wt_error", message)
+            TesmapsRuntime.updateState {
+                it.copy(
+                    wtStage = StageHealth.ERROR,
+                    statusDetail = message,
+                )
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        TesmapsRuntime.ensureInitialized(this)
+        telemetry = TesmapsRuntime.telemetry(this)
+        hfpScoManager = HfpScoAudioManager(this)
+        micProbeManager = MicProbeManager(this)
+        createNotificationChannel()
+        observeSubsystems()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> {
+                promoteForeground(includeMicrophone = false, statusText = "Starting Phase 0 server...")
+                val store = TesmapsRuntime.store(this)
+                activePairingCode = intent.getStringExtra(EXTRA_PAIRING_CODE)
+                    ?: store.getOrCreatePairingCode()
+                activeVirtualIp = VirtualIpPreset.fromIp(
+                    intent.getStringExtra(EXTRA_VIRTUAL_IP) ?: store.getVirtualIpPreset().ip
+                )
+                activeVideoPreset = VideoPreset.fromId(
+                    intent.getStringExtra(EXTRA_VIDEO_PRESET) ?: store.getVideoPreset().id
+                )
+                val padMs = intent.getIntExtra(EXTRA_HFP_PADDING_MS, store.getHfpPaddingMs())
+                hfpScoManager.setLeadingSilenceMs(padMs)
+                startSmokeServer()
+            }
+            ACTION_STOP -> {
+                stopSmokeServer()
+                stopSelf()
+            }
+            ACTION_UPDATE_VIDEO_PRESET -> {
+                val preset = VideoPreset.fromId(intent.getStringExtra(EXTRA_VIDEO_PRESET))
+                switchVideoPresetAsync(preset)
+            }
+            ACTION_UPDATE_HFP_PADDING -> {
+                val padMs = intent.getIntExtra(
+                    EXTRA_HFP_PADDING_MS,
+                    HfpScoAudioManager.DEFAULT_PADDING_MS,
+                )
+                updateHfpPadding(padMs)
+            }
+            ACTION_FORCE_IDR -> {
+                encoder?.requestIdr()
+                telemetry.recordEvent("manual_idr", "Triggered from Android UI")
+                TesmapsRuntime.updateState { it.copy(lastSmokeResult = "Forced IDR keyframe") }
+            }
+            ACTION_TEST_WEBAUDIO -> runWebAudioTest()
+            ACTION_TEST_HFP_SCO -> {
+                if (!isInForeground) {
+                    promoteForeground(includeMicrophone = false, statusText = "Running BT HFP SCO test...")
+                }
+                runHfpScoTest()
+            }
+            ACTION_TEST_MIC_SCO -> {
+                if (!isInForeground) {
+                    promoteForeground(includeMicrophone = false, statusText = "Running SCO mic probe...")
+                }
+                runMicProbe(MicProbeManager.MicMode.BT_HFP_SCO)
+            }
+            ACTION_TEST_MIC_PIXEL -> {
+                if (!isInForeground) {
+                    promoteForeground(includeMicrophone = false, statusText = "Running Pixel mic probe...")
+                }
+                runMicProbe(MicProbeManager.MicMode.PIXEL_BUILTIN)
+            }
+            ACTION_STOP_MIC -> micProbeManager.stopProbe()
+        }
+        return if (serverRunning.get()) START_STICKY else START_NOT_STICKY
+    }
+
+    private fun startSmokeServer() {
+        if (!serverRunning.compareAndSet(false, true)) return
+
+        telemetry.counters.resetSessionCounters()
+        telemetry.counters.videoWidth.set(activeVideoPreset.width.toLong())
+        telemetry.counters.videoHeight.set(activeVideoPreset.height.toLong())
+        telemetry.counters.videoTargetFps.set(activeVideoPreset.fps.toLong())
+        telemetry.start()
+
+        acquirePowerAndWifiLocks()
+
+        TesmapsRuntime.updateState {
+            it.copy(
+                isServerRunning = true,
+                vpnStage = StageHealth.PENDING,
+                wtStage = StageHealth.PENDING,
+                clientStage = StageHealth.PENDING,
+                videoStage = StageHealth.PENDING,
+                audioStage = StageHealth.OK,
+                statusDetail = "Bringing up local VPN (${activeVirtualIp.ip})...",
+                certSummary = TesmapsRuntime.queryCertSummary(activePairingCode, activeVirtualIp.ip),
+            )
+        }
+
+        // 1. Start local /32 VPN interface
+        TesmapsVpnService.startVpn(this, activeVirtualIp.ip)
+
+        // 2. Start hardware synthetic H.264 encoder immediately
+        startVideoEncoder(activeVideoPreset)
+
+        // 3. Start Rust WebTransport QUIC server bound to 0.0.0.0:4433 with cert SAN = activeVirtualIp
+        serviceScope.launch {
+            // Brief wait so TUN interface establishes before logging readiness
+            var waited = 0
+            while (!TesmapsVpnService.state.value.isRunning && waited < 15 && serverRunning.get()) {
+                delay(100L)
+                waited++
+            }
+            if (!serverRunning.get()) return@launch
+
+            val handle = wtBridge.start(
+                bindIp = WT_BIND_IP,
+                port = WT_PORT,
+                secret = activePairingCode,
+                virtualIp = activeVirtualIp.ip,
+                callback = nativeCallback,
+            )
+            wtHandle.set(handle)
+            if (handle != 0L) {
+                telemetry.counters.wtServerActive.set(1L)
+                telemetry.recordEvent("wt_started", "$WT_BIND_IP:$WT_PORT (virtualIp=${activeVirtualIp.ip})")
+                TesmapsRuntime.updateState {
+                    it.copy(
+                        wtStage = StageHealth.OK,
+                        statusDetail = "Listening on ${activeVirtualIp.ip}:$WT_PORT (QUIC/WebTransport)",
+                    )
+                }
+                updateNotification("Ready on ${activeVirtualIp.ip}:$WT_PORT")
+            } else {
+                telemetry.counters.wtServerActive.set(0L)
+                TesmapsRuntime.updateState {
+                    it.copy(
+                        wtStage = StageHealth.ERROR,
+                        statusDetail = if (!WebTransportBridge.isNativeLoaded) {
+                            "libtesmaps_wt.so not packaged yet (VPN & H.264 encoder active)"
+                        } else {
+                            "Failed to start WebTransport server on :$WT_PORT"
+                        },
+                    )
+                }
+                updateNotification("VPN/H.264 running (WebTransport native lib pending)")
+            }
+        }
+    }
+
+    private fun stopSmokeServer() {
+        serverRunning.set(false)
+        clientConnected.set(false)
+
+        webAudioJob?.cancel()
+        hfpJob?.cancel()
+        micJob?.cancel()
+        micProbeManager.stopProbe()
+        hfpScoManager.stopAndRelease()
+
+        stopVideoEncoder()
+
+        val handle = wtHandle.getAndSet(0L)
+        if (handle != 0L) {
+            wtBridge.stop(handle)
+        }
+        telemetry.counters.wtServerActive.set(0L)
+        telemetry.counters.clientConnected.set(0L)
+        telemetry.counters.vpnActive.set(0L)
+
+        TesmapsVpnService.stopVpn(this)
+        releasePowerAndWifiLocks()
+        telemetry.stop()
+
+        TesmapsRuntime.updateState {
+            it.copy(
+                isServerRunning = false,
+                vpnStage = StageHealth.OFF,
+                wtStage = StageHealth.OFF,
+                clientStage = StageHealth.OFF,
+                videoStage = StageHealth.OFF,
+                audioStage = StageHealth.OFF,
+                clientAddress = null,
+                isWebAudioTestRunning = false,
+                isHfpTestRunning = false,
+                activeMicModeLabel = null,
+                statusDetail = "Stopped",
+            )
+        }
+        if (isInForeground) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            isInForeground = false
+        }
+    }
+
+    private fun startVideoEncoder(preset: VideoPreset) {
+        synchronized(encoderLock) {
+            if (!serverRunning.get()) return
+            startVideoEncoderLocked(preset)
+        }
+    }
+
+    private fun startVideoEncoderLocked(preset: VideoPreset) {
+        stopVideoEncoderLocked()
+        telemetry.counters.videoWidth.set(preset.width.toLong())
+        telemetry.counters.videoHeight.set(preset.height.toLong())
+        telemetry.counters.videoTargetFps.set(preset.fps.toLong())
+
+        val newEncoder = SyntheticH264Encoder(
+            preset = preset,
+            onEncodedWireFrame = { wireFrame, isKeyframe ->
+                telemetry.counters.videoFramesEncoded.incrementAndGet()
+                val handle = wtHandle.get()
+                if (handle != 0L && clientConnected.get()) {
+                    val sent = wtBridge.sendVideo(handle, wireFrame, isKeyframe)
+                    if (sent) {
+                        telemetry.counters.videoFramesSent.incrementAndGet()
+                        telemetry.counters.videoBytesSent.addAndGet(wireFrame.size.toLong())
+                        if (isKeyframe) {
+                            telemetry.counters.videoKeyframesSent.incrementAndGet()
+                        }
+                    } else {
+                        telemetry.counters.videoFramesDropped.incrementAndGet()
+                    }
+                }
+            },
+            onError = { msg ->
+                telemetry.recordEvent("encoder_error", msg)
+                TesmapsRuntime.updateState {
+                    it.copy(videoStage = StageHealth.ERROR, statusDetail = msg)
+                }
+            },
+        )
+        if (newEncoder.start()) {
+            encoder = newEncoder
+            TesmapsRuntime.updateState {
+                it.copy(videoPreset = preset, videoStage = StageHealth.OK)
+            }
+        }
+    }
+
+    private fun stopVideoEncoder() {
+        synchronized(encoderLock) {
+            stopVideoEncoderLocked()
+        }
+    }
+
+    private fun stopVideoEncoderLocked() {
+        val current = encoder
+        encoder = null
+        current?.stop()
+    }
+
+    /**
+     * Dispatches video preset changes onto [serviceScope] (never blocking the Rust JNI/Tokio
+     * thread or the Android main thread) and avoids redundant MediaCodec teardown/restart
+     * when the requested preset already matches the active running encoder.
+     */
+    private fun switchVideoPresetAsync(preset: VideoPreset) {
+        serviceScope.launch {
+            synchronized(encoderLock) {
+                val alreadyRunningSamePreset = (preset == activeVideoPreset && encoder != null)
+                activeVideoPreset = preset
+                TesmapsRuntime.store(this@SmokeTestForegroundService).setVideoPreset(preset)
+                TesmapsRuntime.updateState { it.copy(videoPreset = preset) }
+                if (!serverRunning.get()) return@synchronized
+                if (alreadyRunningSamePreset) {
+                    encoder?.requestIdr()
+                    return@synchronized
+                }
+                startVideoEncoderLocked(preset)
+                sendControlMessage(
+                    WireFormat.ControlMessage.Config(
+                        width = preset.width,
+                        height = preset.height,
+                        fps = preset.fps,
+                        videoPreset = preset.id,
+                    )
+                )
+                telemetry.recordEvent("video_preset_changed", preset.label)
+            }
+        }
+    }
+
+    private fun updateHfpPadding(paddingMs: Int) {
+        hfpScoManager.setLeadingSilenceMs(paddingMs)
+        TesmapsRuntime.store(this).setHfpPaddingMs(paddingMs)
+        TesmapsRuntime.updateState { it.copy(hfpPaddingMs = hfpScoManager.state.value.leadingSilenceMs) }
+    }
+
+    private fun handleRemoteSmokeCmd(cmd: WireFormat.ControlMessage.SmokeCmd) {
+        telemetry.recordEvent("smoke_cmd_rx", cmd.cmd, cmd.raw)
+        when (cmd.cmd) {
+            "webaudio_test" -> runWebAudioTest(cmd.durationMs ?: SyntheticAudioGenerator.DEFAULT_DURATION_MS)
+            "hfp_test" -> {
+                cmd.paddingMs?.let { updateHfpPadding(it) }
+                runHfpScoTest(cmd.durationMs ?: SyntheticAudioGenerator.DEFAULT_DURATION_MS)
+            }
+            "mic_sco_test" -> runMicProbe(
+                MicProbeManager.MicMode.BT_HFP_SCO,
+                (cmd.durationMs ?: MicProbeManager.DEFAULT_PROBE_DURATION_MS.toInt()).toLong(),
+            )
+            "mic_phone_test" -> runMicProbe(
+                MicProbeManager.MicMode.PIXEL_BUILTIN,
+                (cmd.durationMs ?: MicProbeManager.DEFAULT_PROBE_DURATION_MS.toInt()).toLong(),
+            )
+            "set_video" -> {
+                val preset = VideoPreset.fromDimensions(cmd.width, cmd.height)
+                switchVideoPresetAsync(preset)
+            }
+            "idr" -> encoder?.requestIdr()
+            else -> {
+                sendSmokeEvent("unknown_cmd", "ignored", "Unsupported smoke_cmd: ${cmd.cmd}")
+            }
+        }
+    }
+
+    /**
+     * Phase 0 Test 3a: Streams a 3-second 48 kHz stereo synthetic PCM clip over WebTransport (`0x02`).
+     */
+    private fun runWebAudioTest(durationMs: Int = SyntheticAudioGenerator.DEFAULT_DURATION_MS) {
+        if (webAudioJob?.isActive == true) return
+        webAudioJob = serviceScope.launch {
+            val handle = wtHandle.get()
+            if (handle == 0L || !clientConnected.get()) {
+                val msg = "Test 3a skipped: no Tesla WebTransport client connected"
+                TesmapsRuntime.updateState { it.copy(lastSmokeResult = msg) }
+                telemetry.recordEvent("webaudio_test", msg)
+                return@launch
+            }
+
+            TesmapsRuntime.updateState {
+                it.copy(
+                    isWebAudioTestRunning = true,
+                    lastSmokeResult = "Streaming Test 3a (48kHz stereo WebAudio)...",
+                )
+            }
+            sendSmokeEvent("webaudio_test", "started", "48kHz stereo ${durationMs}ms")
+
+            try {
+                val samples = SyntheticAudioGenerator.generateWebAudioClip48kStereo(durationMs)
+                val samplesPerChunk = 960 * 2 // 20 ms stereo @ 48 kHz
+                var offset = 0
+                var chunksSent = 0
+                val startNs = System.nanoTime()
+
+                while (offset < samples.size && isActive && clientConnected.get()) {
+                    val count = minOf(samplesPerChunk, samples.size - offset)
+                    val isLast = (offset + count) >= samples.size
+                    val flags = WireFormat.FLAG_AUDIO_STEREO or
+                        if (isLast) WireFormat.FLAG_AUDIO_END else 0
+                    val tsUs = ((offset / 2).toLong() * 1_000_000L) / SyntheticAudioGenerator.SAMPLE_RATE_WEBAUDIO
+                    val frame = WireFormat.encodeAudioFrameFromShorts(
+                        streamId = WireFormat.AUDIO_STREAM_MEDIA,
+                        flags = flags,
+                        sampleRate = SyntheticAudioGenerator.SAMPLE_RATE_WEBAUDIO,
+                        timestampUs = tsUs,
+                        samples = samples,
+                        sampleOffset = offset,
+                        sampleCount = count,
+                    )
+                    if (wtBridge.sendAudio(handle, frame)) {
+                        telemetry.counters.audioFramesSent.incrementAndGet()
+                        telemetry.counters.audioBytesSent.addAndGet(frame.size.toLong())
+                        chunksSent++
+                    }
+                    offset += count
+                    val targetElapsedMs = chunksSent * 20L
+                    val actualElapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                    val sleepMs = targetElapsedMs - actualElapsedMs
+                    if (sleepMs > 1L) delay(sleepMs)
+                }
+
+                val summary = "Test 3a complete ($chunksSent chunks @ 48kHz stereo)"
+                telemetry.recordEvent("webaudio_test", summary)
+                sendSmokeEvent(
+                    event = "webaudio_test",
+                    status = "ok",
+                    detail = summary,
+                    metrics = buildJsonObject {
+                        put("chunksSent", chunksSent)
+                        put("sampleRate", SyntheticAudioGenerator.SAMPLE_RATE_WEBAUDIO)
+                        put("durationMs", durationMs)
+                    },
+                )
+                TesmapsRuntime.updateState {
+                    it.copy(isWebAudioTestRunning = false, lastSmokeResult = summary)
+                }
+            } catch (t: Throwable) {
+                val err = "Test 3a error: ${t.message}"
+                telemetry.recordEvent("webaudio_test_error", err)
+                sendSmokeEvent("webaudio_test", "error", err)
+                TesmapsRuntime.updateState {
+                    it.copy(isWebAudioTestRunning = false, lastSmokeResult = err)
+                }
+            }
+        }
+    }
+
+    /**
+     * Phase 0 Test 3b: Plays a 3-second 16 kHz mono clip over Bluetooth HFP SCO with
+     * configured leading silence padding, measuring SCO bring-up latency and releasing cleanly.
+     */
+    private fun runHfpScoTest(durationMs: Int = SyntheticAudioGenerator.DEFAULT_DURATION_MS) {
+        if (hfpJob?.isActive == true) return
+        hfpJob = serviceScope.launch {
+            val paddingMs = hfpScoManager.state.value.leadingSilenceMs
+            TesmapsRuntime.updateState {
+                it.copy(
+                    isHfpTestRunning = true,
+                    audioStage = StageHealth.PENDING,
+                    lastSmokeResult = "Running Test 3b (BT HFP SCO, ${paddingMs}ms pad)...",
+                )
+            }
+            telemetry.counters.scoActive.set(1L)
+            sendSmokeEvent("hfp_test", "started", "paddingMs=$paddingMs")
+
+            val result = hfpScoManager.playTestClip(paddingMs = paddingMs, durationMs = durationMs)
+            telemetry.counters.scoActive.set(0L)
+            if (result.scoSetupMs >= 0L) {
+                telemetry.counters.lastScoSetupMs.set(result.scoSetupMs)
+            }
+
+            val summary = if (result.success) {
+                "Test 3b OK: SCO ${result.scoSetupMs} ms (${result.deviceName ?: "BT SCO"}, pad ${result.leadingSilenceMs} ms)"
+            } else {
+                "Test 3b failed: ${result.error ?: "unknown"}"
+            }
+            val metrics = buildJsonObject {
+                put("success", result.success)
+                put("scoConnected", result.scoConnected)
+                put("scoSetupMs", result.scoSetupMs)
+                put("leadingSilenceMs", result.leadingSilenceMs)
+                put("durationMs", result.durationMs)
+                result.deviceName?.let { put("deviceName", it) }
+            }
+            telemetry.recordEvent("hfp_test", summary, metrics)
+            sendSmokeEvent(
+                event = "hfp_test",
+                status = if (result.success) "ok" else "error",
+                detail = summary,
+                metrics = metrics,
+                scoSetupMs = if (result.scoSetupMs >= 0L) result.scoSetupMs else null,
+                error = result.error,
+            )
+
+            TesmapsRuntime.updateState {
+                it.copy(
+                    isHfpTestRunning = false,
+                    audioStage = if (result.success) StageHealth.OK else StageHealth.ERROR,
+                    scoLatencyMs = if (result.scoSetupMs >= 0L) result.scoSetupMs else it.scoLatencyMs,
+                    lastSmokeResult = summary,
+                )
+            }
+            if (!serverRunning.get()) {
+                stopForegroundIfIdle()
+            }
+        }
+    }
+
+    /**
+     * Probes either BT HFP SCO cabin mic or Pixel built-in mic, safely promoting FGS type to
+     * include `microphone` while active and capturing any Android 15/16 `SecurityException`.
+     */
+    private fun runMicProbe(
+        mode: MicProbeManager.MicMode,
+        durationMs: Long = MicProbeManager.DEFAULT_PROBE_DURATION_MS,
+    ) {
+        if (micJob?.isActive == true) {
+            micProbeManager.stopProbe()
+            return
+        }
+        micJob = serviceScope.launch {
+            var fgsElevationError: String? = null
+            try {
+                promoteForeground(includeMicrophone = true, statusText = "Mic probe (${mode.displayName})...")
+            } catch (se: SecurityException) {
+                fgsElevationError = "FGS microphone SecurityException: ${se.message}"
+                Log.w(TAG, fgsElevationError, se)
+                telemetry.recordEvent("fgs_mic_security_exception", fgsElevationError)
+            } catch (t: Throwable) {
+                fgsElevationError = "FGS microphone elevation error: ${t.message}"
+                Log.w(TAG, fgsElevationError, t)
+            }
+
+            TesmapsRuntime.updateState {
+                it.copy(
+                    activeMicModeLabel = mode.displayName,
+                    lastSmokeResult = "Probing ${mode.displayName} (${durationMs / 1000}s)...",
+                )
+            }
+            sendSmokeEvent(mode.wireName, "started", fgsElevationError ?: mode.displayName)
+
+            val result = micProbeManager.runProbe(
+                mode = mode,
+                durationMs = durationMs,
+                onLiveLevel = { rmsDb, _ ->
+                    telemetry.counters.setMicRmsDbfs(rmsDb)
+                    TesmapsRuntime.updateState { it.copy(micRmsDbfs = rmsDb) }
+                },
+            )
+
+            if (result.startupLatencyMs >= 0L) {
+                telemetry.counters.lastMicStartupMs.set(result.startupLatencyMs)
+            }
+            telemetry.counters.setMicRmsDbfs(result.avgRmsDbfs)
+
+            val summary = if (result.success) {
+                String.format(
+                    Locale.US,
+                    "%s OK: RMS %.1f dBFS, peak %.1f dBFS, start %d ms [%s]",
+                    mode.displayName,
+                    result.avgRmsDbfs,
+                    result.maxPeakDbfs,
+                    result.startupLatencyMs,
+                    result.routedDeviceName ?: "default",
+                )
+            } else {
+                val secTag = if (result.securityExceptionCaptured) "[SecurityException] " else ""
+                "$secTag${mode.displayName} failed: ${result.error ?: fgsElevationError ?: "unknown"}"
+            }
+
+            val metrics = buildJsonObject {
+                put("mode", mode.wireName)
+                put("success", result.success)
+                put("startupLatencyMs", result.startupLatencyMs)
+                put("avgRmsDbfs", result.avgRmsDbfs)
+                put("maxPeakDbfs", result.maxPeakDbfs)
+                put("buffersRead", result.buffersRead)
+                put("securityExceptionCaptured", result.securityExceptionCaptured)
+                result.routedDeviceName?.let { put("routedDevice", it) }
+                fgsElevationError?.let { put("fgsElevationError", it) }
+            }
+            telemetry.recordEvent(mode.wireName, summary, metrics)
+            sendSmokeEvent(
+                event = mode.wireName,
+                status = if (result.success) "ok" else "error",
+                detail = summary,
+                metrics = metrics,
+                rmsDb = result.avgRmsDbfs,
+                peakDb = result.maxPeakDbfs,
+                micStartupMs = if (result.startupLatencyMs >= 0L) result.startupLatencyMs else null,
+                error = result.error ?: fgsElevationError,
+            )
+
+            TesmapsRuntime.updateState {
+                it.copy(
+                    activeMicModeLabel = null,
+                    micRmsDbfs = result.avgRmsDbfs,
+                    micStartupMs = result.startupLatencyMs,
+                    lastSmokeResult = summary,
+                )
+            }
+
+            if (serverRunning.get()) {
+                // Drop back to connectedDevice-only FGS once mic probe ends
+                promoteForeground(
+                    includeMicrophone = false,
+                    statusText = if (clientConnected.get()) {
+                        "Tesla connected"
+                    } else {
+                        "Ready on ${activeVirtualIp.ip}:$WT_PORT"
+                    },
+                )
+            } else {
+                stopForegroundIfIdle()
+            }
+        }
+    }
+
+    private fun observeSubsystems() {
+        serviceScope.launch {
+            TesmapsVpnService.state.collectLatest { vpn ->
+                telemetry.counters.vpnActive.set(if (vpn.isRunning) 1L else 0L)
+                TesmapsRuntime.updateState { current ->
+                    val vpnHealth = when {
+                        vpn.isRunning -> StageHealth.OK
+                        vpn.lastError != null -> StageHealth.ERROR
+                        current.isServerRunning -> StageHealth.PENDING
+                        else -> StageHealth.OFF
+                    }
+                    current.copy(
+                        vpnStage = vpnHealth,
+                        statusDetail = vpn.lastError ?: current.statusDetail,
+                    )
+                }
+            }
+        }
+
+        serviceScope.launch {
+            telemetry.latestSample.collectLatest { sample ->
+                if (sample == null) return@collectLatest
+                TesmapsRuntime.updateState {
+                    it.copy(
+                        videoSentFps = sample.videoSentFps,
+                        videoEncodedFps = sample.videoEncodedFps,
+                        videoDrops = sample.videoFramesDroppedTotal,
+                        scoLatencyMs = if (sample.hfpScoSetupMs >= 0L) sample.hfpScoSetupMs else it.scoLatencyMs,
+                        micRmsDbfs = sample.micRmsDbfs,
+                        micStartupMs = if (sample.micStartupMs >= 0L) sample.micStartupMs else it.micStartupMs,
+                        jvmHeapMb = sample.jvmHeapUsedMb,
+                        pssMb = sample.pssMb,
+                        batteryPct = sample.batteryPct,
+                        wakeLockHeld = sample.wakeLockHeld,
+                        wifiLockHeld = sample.wifiLockHeld,
+                        browserRttMs = sample.browserRttMs,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun sendControlMessage(message: WireFormat.ControlMessage) {
+        val handle = wtHandle.get()
+        if (handle == 0L || !clientConnected.get()) return
+        val bytes = WireFormat.encodeControlMessage(message)
+        if (wtBridge.sendControl(handle, bytes)) {
+            telemetry.counters.controlMessagesSent.incrementAndGet()
+        }
+    }
+
+    private fun sendSmokeEvent(
+        event: String,
+        status: String,
+        detail: String? = null,
+        metrics: kotlinx.serialization.json.JsonObject? = null,
+        scoSetupMs: Long? = null,
+        rmsDb: Double? = null,
+        peakDb: Double? = null,
+        micStartupMs: Long? = null,
+        error: String? = null,
+    ) {
+        sendControlMessage(
+            WireFormat.ControlMessage.SmokeEvent(
+                event = event,
+                status = status,
+                detail = detail,
+                metrics = metrics,
+                cmd = event,
+                scoSetupMs = scoSetupMs,
+                rmsDb = rmsDb,
+                peakDb = peakDb,
+                micStartupMs = micStartupMs,
+                error = error,
+            )
+        )
+    }
+
+    private fun acquirePowerAndWifiLocks() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null && wakeLock == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "tesmaps:SmokeTestWakeLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+                telemetry.counters.wakeLockHeld.set(1L)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to acquire WakeLock: ${t.message}")
+        }
+
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            if (wm != null && wifiLock == null) {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "tesmaps:SmokeTestWifiLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+                telemetry.counters.wifiLockHeld.set(1L)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to acquire WifiLock: ${t.message}")
+        }
+    }
+
+    private fun releasePowerAndWifiLocks() {
+        wakeLock?.let {
+            try {
+                if (it.isHeld) it.release()
+            } catch (_: Throwable) {
+            }
+        }
+        wakeLock = null
+        telemetry.counters.wakeLockHeld.set(0L)
+
+        wifiLock?.let {
+            try {
+                if (it.isHeld) it.release()
+            } catch (_: Throwable) {
+            }
+        }
+        wifiLock = null
+        telemetry.counters.wifiLockHeld.set(0L)
+    }
+
+    private fun promoteForeground(includeMicrophone: Boolean, statusText: String) {
+        val fgsType = if (includeMicrophone) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        } else {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        }
+        val notification = buildNotification(statusText)
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+        isInForeground = true
+    }
+
+    private fun stopForegroundIfIdle() {
+        if (!serverRunning.get() && isInForeground) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            isInForeground = false
+            stopSelf()
+        }
+    }
+
+    private fun updateNotification(statusText: String) {
+        if (!isInForeground) return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIFICATION_ID, buildNotification(statusText))
+    }
+
+    private fun buildNotification(statusText: String): Notification {
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPi = PendingIntent.getActivity(
+            this,
+            0,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopIntent = Intent(this, SmokeTestForegroundService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPi = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentTitle("tesmaps Phase 0")
+            .setContentText(statusText)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(contentPi)
+            .addAction(0, "Stop", stopPi)
+            .build()
+    }
+
+    private fun createNotificationChannel() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "tesmaps Smoke Server",
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = "Active WebTransport / VPN / H.264 / Audio smoke test session"
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    override fun onDestroy() {
+        stopSmokeServer()
+        hfpScoManager.release()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val TAG = "SmokeTestFgs"
+        private const val CHANNEL_ID = "tesmaps_smoke_channel"
+        private const val NOTIFICATION_ID = 4433
+        private const val WT_BIND_IP = "0.0.0.0"
+        const val WT_PORT = 4433
+
+        const val ACTION_START = "com.tesmaps.app.action.START"
+        const val ACTION_STOP = "com.tesmaps.app.action.STOP"
+        const val ACTION_UPDATE_VIDEO_PRESET = "com.tesmaps.app.action.UPDATE_VIDEO_PRESET"
+        const val ACTION_UPDATE_HFP_PADDING = "com.tesmaps.app.action.UPDATE_HFP_PADDING"
+        const val ACTION_FORCE_IDR = "com.tesmaps.app.action.FORCE_IDR"
+        const val ACTION_TEST_WEBAUDIO = "com.tesmaps.app.action.TEST_WEBAUDIO"
+        const val ACTION_TEST_HFP_SCO = "com.tesmaps.app.action.TEST_HFP_SCO"
+        const val ACTION_TEST_MIC_SCO = "com.tesmaps.app.action.TEST_MIC_SCO"
+        const val ACTION_TEST_MIC_PIXEL = "com.tesmaps.app.action.TEST_MIC_PIXEL"
+        const val ACTION_STOP_MIC = "com.tesmaps.app.action.STOP_MIC"
+
+        const val EXTRA_PAIRING_CODE = "extra_pairing_code"
+        const val EXTRA_VIRTUAL_IP = "extra_virtual_ip"
+        const val EXTRA_VIDEO_PRESET = "extra_video_preset"
+        const val EXTRA_HFP_PADDING_MS = "extra_hfp_padding_ms"
+
+        fun startServer(
+            context: Context,
+            pairingCode: String,
+            virtualIp: VirtualIpPreset,
+            videoPreset: VideoPreset,
+            hfpPaddingMs: Int,
+        ) {
+            val intent = Intent(context, SmokeTestForegroundService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_PAIRING_CODE, pairingCode)
+                putExtra(EXTRA_VIRTUAL_IP, virtualIp.ip)
+                putExtra(EXTRA_VIDEO_PRESET, videoPreset.id)
+                putExtra(EXTRA_HFP_PADDING_MS, hfpPaddingMs)
+            }
+            context.startForegroundService(intent)
+        }
+
+        fun sendAction(context: Context, action: String, extras: (Intent.() -> Unit)? = null) {
+            val intent = Intent(context, SmokeTestForegroundService::class.java).apply {
+                this.action = action
+                extras?.invoke(this)
+            }
+            context.startService(intent)
+        }
+    }
+}

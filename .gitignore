@@ -47,10 +47,11 @@ pnpm-debug.log*
 coverage/
 
 # Telemetry, packet/media captures, logs, and traces
-telemetry/
-captures/
-recordings/
-dumps/
+/telemetry/
+/captures/
+/recordings/
+/dumps/
+*.jsonl
 *.log
 *.pcap
 *.pcapng

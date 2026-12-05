@@ -1,0 +1,219 @@
+package com.tesmaps.app
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.getValue
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.tesmaps.app.ui.SmokeTestScreen
+import com.tesmaps.app.ui.theme.TesmapsTheme
+import com.tesmaps.net.TesmapsVpnService
+import com.tesmaps.net.VirtualIpPreset
+
+class MainActivity : ComponentActivity() {
+
+    private var pendingStartAfterPermissions = false
+
+    private val runtimePermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ ->
+        if (pendingStartAfterPermissions) {
+            pendingStartAfterPermissions = false
+            prepareVpnAndStart()
+        }
+    }
+
+    private val vpnPrepareLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            launchSmokeServer()
+        } else {
+            TesmapsRuntime.updateState {
+                it.copy(
+                    vpnStage = StageHealth.ERROR,
+                    statusDetail = "VPN permission denied by user",
+                )
+            }
+            Toast.makeText(this, "VPN permission required to bind local virtual IP", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        TesmapsRuntime.ensureInitialized(this)
+
+        setContent {
+            TesmapsTheme {
+                val uiState by TesmapsRuntime.uiState.collectAsStateWithLifecycle()
+                SmokeTestScreen(
+                    state = uiState,
+                    onToggleServer = ::handleToggleServer,
+                    onCopyPairingCode = ::handleCopyPairingCode,
+                    onRegeneratePairingCode = ::handleRegeneratePairingCode,
+                    onSelectVirtualIp = ::handleSelectVirtualIp,
+                    onSelectVideoPreset = ::handleSelectVideoPreset,
+                    onChangeHfpPadding = ::handleChangeHfpPadding,
+                    onTestWebAudio = {
+                        SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_TEST_WEBAUDIO)
+                    },
+                    onTestHfpSco = ::handleTestHfpSco,
+                    onTestMicSco = { handleMicProbe(SmokeTestForegroundService.ACTION_TEST_MIC_SCO) },
+                    onTestMicPixel = { handleMicProbe(SmokeTestForegroundService.ACTION_TEST_MIC_PIXEL) },
+                    onForceIdr = {
+                        SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_FORCE_IDR)
+                    },
+                    onExportTelemetry = ::handleExportTelemetry,
+                )
+            }
+        }
+    }
+
+    private fun handleToggleServer() {
+        val state = TesmapsRuntime.uiState.value
+        if (state.isServerRunning) {
+            SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_STOP)
+            return
+        }
+        val missing = missingRuntimePermissions()
+        if (missing.isNotEmpty()) {
+            pendingStartAfterPermissions = true
+            runtimePermissionsLauncher.launch(missing.toTypedArray())
+        } else {
+            prepareVpnAndStart()
+        }
+    }
+
+    private fun prepareVpnAndStart() {
+        val prepareIntent = TesmapsVpnService.prepareIntent(this)
+        if (prepareIntent != null) {
+            vpnPrepareLauncher.launch(prepareIntent)
+        } else {
+            launchSmokeServer()
+        }
+    }
+
+    private fun launchSmokeServer() {
+        val state = TesmapsRuntime.uiState.value
+        SmokeTestForegroundService.startServer(
+            context = this,
+            pairingCode = state.pairingCode,
+            virtualIp = state.virtualIpPreset,
+            videoPreset = state.videoPreset,
+            hfpPaddingMs = state.hfpPaddingMs,
+        )
+    }
+
+    private fun handleCopyPairingCode() {
+        val code = TesmapsRuntime.uiState.value.pairingCode
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("tesmaps pairing code", code))
+        Toast.makeText(this, "Copied $code", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun handleRegeneratePairingCode() {
+        if (TesmapsRuntime.uiState.value.isServerRunning) return
+        val fresh = TesmapsRuntime.store(this).regeneratePairingCode()
+        val ip = TesmapsRuntime.uiState.value.virtualIpPreset.ip
+        TesmapsRuntime.updateState {
+            it.copy(
+                pairingCode = fresh,
+                certSummary = TesmapsRuntime.queryCertSummary(fresh, ip),
+            )
+        }
+    }
+
+    private fun handleSelectVirtualIp(preset: VirtualIpPreset) {
+        if (TesmapsRuntime.uiState.value.isServerRunning) return
+        TesmapsRuntime.store(this).setVirtualIpPreset(preset)
+        val code = TesmapsRuntime.uiState.value.pairingCode
+        TesmapsRuntime.updateState {
+            it.copy(
+                virtualIpPreset = preset,
+                certSummary = TesmapsRuntime.queryCertSummary(code, preset.ip),
+            )
+        }
+    }
+
+    private fun handleSelectVideoPreset(preset: VideoPreset) {
+        TesmapsRuntime.store(this).setVideoPreset(preset)
+        TesmapsRuntime.updateState { it.copy(videoPreset = preset) }
+        if (TesmapsRuntime.uiState.value.isServerRunning) {
+            SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_UPDATE_VIDEO_PRESET) {
+                putExtra(SmokeTestForegroundService.EXTRA_VIDEO_PRESET, preset.id)
+            }
+        }
+    }
+
+    private fun handleChangeHfpPadding(paddingMs: Int) {
+        TesmapsRuntime.store(this).setHfpPaddingMs(paddingMs)
+        TesmapsRuntime.updateState { it.copy(hfpPaddingMs = paddingMs) }
+        if (TesmapsRuntime.uiState.value.isServerRunning) {
+            SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_UPDATE_HFP_PADDING) {
+                putExtra(SmokeTestForegroundService.EXTRA_HFP_PADDING_MS, paddingMs)
+            }
+        }
+    }
+
+    private fun handleTestHfpSco() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            !hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        ) {
+            runtimePermissionsLauncher.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT))
+            Toast.makeText(this, "Grant Nearby Devices (Bluetooth) permission and retry", Toast.LENGTH_SHORT).show()
+            return
+        }
+        SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_TEST_HFP_SCO)
+    }
+
+    private fun handleMicProbe(action: String) {
+        val needed = mutableListOf<String>()
+        if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            needed.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (action == SmokeTestForegroundService.ACTION_TEST_MIC_SCO &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            !hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        ) {
+            needed.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        if (needed.isNotEmpty()) {
+            runtimePermissionsLauncher.launch(needed.toTypedArray())
+            Toast.makeText(this, "Grant Microphone/Bluetooth permission and retry", Toast.LENGTH_SHORT).show()
+            return
+        }
+        SmokeTestForegroundService.sendAction(this, action)
+    }
+
+    private fun handleExportTelemetry() {
+        try {
+            val intent = TesmapsRuntime.telemetry(this).createShareIntent()
+            startActivity(intent)
+        } catch (t: Throwable) {
+            Toast.makeText(this, "Export failed: ${t.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun missingRuntimePermissions(): List<String> {
+        val required = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            required.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            required.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        return required.filterNot(::hasPermission)
+    }
+
+    private fun hasPermission(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+}

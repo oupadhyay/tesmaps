@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Tesmaps" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/tesmaps_bg</item>
+        <item name="android:statusBarColor">@color/tesmaps_bg</item>
+        <item name="android:navigationBarColor">@color/tesmaps_bg</item>
+    </style>
+    <color name="tesmaps_bg">#0A0A0A</color>
+</resources>

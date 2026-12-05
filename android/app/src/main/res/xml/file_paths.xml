@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path
+        name="telemetry_external"
+        path="telemetry/" />
+    <files-path
+        name="telemetry_internal"
+        path="telemetry/" />
+</paths>

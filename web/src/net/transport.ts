@@ -1,0 +1,506 @@
+import { buildWebTransportCertHashes } from "../crypto/cert.ts";
+import {
+  AUDIO_MAGIC,
+  CTRL_TYPE_AUDIO,
+  CTRL_TYPE_JSON,
+  ControlStreamParser,
+  decodeAudioPacket,
+  decodeControlJson,
+  decodeVideoPacket,
+  encodeControlJson,
+  encodeTouchFrame,
+  VIDEO_MAGIC,
+  VideoStreamParser,
+  type AudioPacket,
+  type ControlJsonMessage,
+  type TouchAction,
+  type TouchPointer,
+  type VideoPacket
+} from "../protocol/wire.ts";
+import { buildWebTransportUrl } from "./storage.ts";
+
+export type TransportState =
+  | "disconnected"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "error";
+
+export interface TransportConfig {
+  secret: string;
+  host: string;
+  port: number;
+}
+
+export interface TransportStatusInfo {
+  state: TransportState;
+  url: string;
+  epoch: number | null;
+  certHashHex: string | null;
+  detail: string;
+  rttMs: number | null;
+  reconnectAttempt: number;
+}
+
+export interface TransportCallbacks {
+  onStatusChange: (status: TransportStatusInfo) => void;
+  onConnected: () => void;
+  onDisconnected: (reason: string) => void;
+  onControlJson: (msg: ControlJsonMessage) => void;
+  onVideoPacket: (pkt: VideoPacket) => void;
+  onAudioPacket: (pkt: AudioPacket) => void;
+  onRttUpdate: (rttMs: number) => void;
+}
+
+const RECONNECT_DELAYS_MS = [1000, 1500, 2500, 4000, 5000] as const;
+const PING_INTERVAL_MS = 2000;
+
+export function isWebTransportSupported(): boolean {
+  return typeof globalThis.WebTransport === "function";
+}
+
+export class TesmapsTransport {
+  private readonly callbacks: TransportCallbacks;
+  private config: TransportConfig | null = null;
+  private transport: WebTransportInstance | null = null;
+  private controlWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  private writeChain: Promise<void> = Promise.resolve();
+  private generation = 0;
+  private autoReconnect = false;
+  private reconnectAttempt = 0;
+  private reconnectTimer: number | null = null;
+  private pingTimer: number | null = null;
+  private pingSeq = 0;
+  private readonly pendingPings = new Map<number, number>();
+
+  private status: TransportStatusInfo = {
+    state: "disconnected",
+    url: "",
+    epoch: null,
+    certHashHex: null,
+    detail: "Idle",
+    rttMs: null,
+    reconnectAttempt: 0
+  };
+
+  constructor(callbacks: TransportCallbacks) {
+    this.callbacks = callbacks;
+  }
+
+  getStatus(): TransportStatusInfo {
+    return { ...this.status };
+  }
+
+  isConnected(): boolean {
+    return this.status.state === "connected" && this.controlWriter !== null;
+  }
+
+  connect(config: TransportConfig): void {
+    this.config = { ...config };
+    this.autoReconnect = true;
+    this.reconnectAttempt = 0;
+    this.clearReconnectTimer();
+    void this.openConnection();
+  }
+
+  reconnect(): void {
+    if (!this.config) return;
+    this.autoReconnect = true;
+    this.reconnectAttempt = 0;
+    this.clearReconnectTimer();
+    void this.openConnection();
+  }
+
+  disconnect(reason = "Disconnected"): void {
+    this.autoReconnect = false;
+    this.reconnectAttempt = 0;
+    this.clearReconnectTimer();
+    this.teardownActiveSession();
+    this.emitStatus({
+      state: "disconnected",
+      detail: reason,
+      rttMs: null,
+      reconnectAttempt: 0
+    });
+    this.callbacks.onDisconnected(reason);
+  }
+
+  /** Trigger immediate retry if currently waiting on reconnect timer (e.g., on visibility/online). */
+  nudgeReconnect(): void {
+    if (this.autoReconnect && this.status.state === "reconnecting" && this.config) {
+      this.clearReconnectTimer();
+      void this.openConnection();
+    }
+  }
+
+  sendJson(msg: ControlJsonMessage): boolean {
+    if (!this.controlWriter) return false;
+    const bytes = encodeControlJson(msg);
+    this.enqueueControlWrite(bytes);
+    return true;
+  }
+
+  sendTouch(
+    action: TouchAction,
+    actionIndex: number,
+    pointers: readonly TouchPointer[]
+  ): boolean {
+    if (!this.controlWriter || pointers.length === 0) return false;
+    const bytes = encodeTouchFrame(action, actionIndex, pointers);
+    this.enqueueControlWrite(bytes);
+    return true;
+  }
+
+  private enqueueControlWrite(bytes: Uint8Array): void {
+    const writer = this.controlWriter;
+    if (!writer) return;
+    const gen = this.generation;
+    this.writeChain = this.writeChain
+      .then(async () => {
+        if (gen !== this.generation || this.controlWriter !== writer) return;
+        await writer.write(bytes);
+      })
+      .catch(() => {
+        // Stream closure is handled by the session lifecycle promise
+      });
+  }
+
+  private async openConnection(): Promise<void> {
+    this.teardownActiveSession();
+    const gen = ++this.generation;
+    const cfg = this.config;
+    if (!cfg || !cfg.secret.trim()) {
+      this.emitStatus({
+        state: "error",
+        detail: "Pairing code required"
+      });
+      return;
+    }
+
+    if (!isWebTransportSupported()) {
+      this.autoReconnect = false;
+      this.emitStatus({
+        state: "error",
+        detail: "WebTransport API unavailable (requires HTTPS SecureContext + Chromium 97+)"
+      });
+      return;
+    }
+
+    const url = buildWebTransportUrl(cfg.host, cfg.port);
+    let certBundle: ReturnType<typeof buildWebTransportCertHashes>;
+    try {
+      certBundle = buildWebTransportCertHashes(cfg.secret, cfg.host);
+    } catch (err) {
+      this.autoReconnect = false;
+      this.emitStatus({
+        state: "error",
+        url,
+        detail: err instanceof Error ? err.message : "Invalid host or pairing code"
+      });
+      return;
+    }
+
+    this.emitStatus({
+      state: this.reconnectAttempt > 0 ? "reconnecting" : "connecting",
+      url,
+      epoch: certBundle.epoch,
+      certHashHex: certBundle.current.sha256Hex,
+      detail:
+        this.reconnectAttempt > 0
+          ? `Reconnecting (attempt ${this.reconnectAttempt})...`
+          : `Connecting to ${cfg.host}:${cfg.port}...`,
+      rttMs: null,
+      reconnectAttempt: this.reconnectAttempt
+    });
+
+    const WT = globalThis.WebTransport!;
+    let wt: WebTransportInstance;
+    try {
+      wt = new WT(url, {
+        serverCertificateHashes: certBundle.hashes,
+        congestionControl: "low-latency"
+      });
+    } catch (err) {
+      this.handleSessionEnded(
+        gen,
+        err instanceof Error ? err.message : "WebTransport construction failed"
+      );
+      return;
+    }
+
+    this.transport = wt;
+
+    try {
+      await wt.ready;
+      if (gen !== this.generation) {
+        safeCloseTransport(wt);
+        return;
+      }
+
+      const bidi = await wt.createBidirectionalStream();
+      if (gen !== this.generation) {
+        safeCloseTransport(wt);
+        return;
+      }
+
+      this.controlWriter = bidi.writable.getWriter();
+      this.writeChain = Promise.resolve();
+      this.reconnectAttempt = 0;
+
+      this.emitStatus({
+        state: "connected",
+        url,
+        epoch: certBundle.epoch,
+        certHashHex: certBundle.current.sha256Hex,
+        detail: `Connected (${cfg.host}:${cfg.port})`,
+        reconnectAttempt: 0
+      });
+
+      this.startPingLoop(gen);
+      this.callbacks.onConnected();
+
+      void this.readControlStream(gen, bidi.readable);
+      void this.acceptIncomingUniStreams(gen, wt.incomingUnidirectionalStreams);
+
+      void wt.closed
+        .then((info) => {
+          const reason = info?.reason ? `Closed: ${info.reason}` : "Session closed";
+          this.handleSessionEnded(gen, reason);
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : "WebTransport closed with error";
+          this.handleSessionEnded(gen, msg);
+        });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "WebTransport handshake failed";
+      this.handleSessionEnded(gen, msg);
+    }
+  }
+
+  private async readControlStream(
+    gen: number,
+    readable: ReadableStream<Uint8Array>
+  ): Promise<void> {
+    const reader = readable.getReader();
+    const parser = new ControlStreamParser();
+    try {
+      while (gen === this.generation) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        parser.push(value, (frame) => {
+          if (gen !== this.generation) return;
+          if (frame.msgType === CTRL_TYPE_JSON) {
+            try {
+              const msg = decodeControlJson(frame.payload);
+              this.handleControlMessage(msg);
+            } catch {
+              // Ignore malformed JSON control packets
+            }
+          } else if (frame.msgType === CTRL_TYPE_AUDIO) {
+            try {
+              const audioPkt = decodeAudioPacket(frame.payload);
+              this.callbacks.onAudioPacket(audioPkt);
+            } catch {
+              // Ignore malformed audio packets
+            }
+          }
+        });
+      }
+    } catch (err) {
+      if (gen === this.generation) {
+        const msg = err instanceof Error ? err.message : "Control stream read error";
+        this.handleSessionEnded(gen, msg);
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore release errors
+      }
+    }
+  }
+
+  private handleControlMessage(msg: ControlJsonMessage): void {
+    if (msg.type === "pong" && typeof msg.seq === "number") {
+      const sentAt = this.pendingPings.get(msg.seq);
+      if (sentAt !== undefined) {
+        this.pendingPings.delete(msg.seq);
+        const rtt = Math.max(0, Math.round((performance.now() - sentAt) * 10) / 10);
+        this.status = { ...this.status, rttMs: rtt };
+        this.callbacks.onRttUpdate(rtt);
+      }
+      return;
+    }
+
+    if (msg.type === "ping" && typeof msg.seq === "number") {
+      this.sendJson({
+        type: "pong",
+        seq: msg.seq,
+        clientTsMs: typeof msg.clientTsMs === "number" ? msg.clientTsMs : Date.now()
+      });
+      return;
+    }
+
+    this.callbacks.onControlJson(msg);
+  }
+
+  private async acceptIncomingUniStreams(
+    gen: number,
+    streams: ReadableStream<ReadableStream<Uint8Array>>
+  ): Promise<void> {
+    const reader = streams.getReader();
+    try {
+      while (gen === this.generation) {
+        const { value: uniStream, done } = await reader.read();
+        if (done) break;
+        if (!uniStream) continue;
+        void this.readUniStream(gen, uniStream);
+      }
+    } catch {
+      // Closed session handles cleanup
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  private async readUniStream(
+    gen: number,
+    readable: ReadableStream<Uint8Array>
+  ): Promise<void> {
+    const reader = readable.getReader();
+    const parser = new VideoStreamParser();
+    try {
+      while (gen === this.generation) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        parser.push(value, (payload) => {
+          if (gen !== this.generation || payload.byteLength === 0) return;
+          const magic = payload[0];
+          if (magic === VIDEO_MAGIC) {
+            try {
+              this.callbacks.onVideoPacket(decodeVideoPacket(payload));
+            } catch {
+              // Ignore malformed video frame
+            }
+          } else if (magic === AUDIO_MAGIC) {
+            // Defensive fallback if a server ever routes audio over uni stream
+            try {
+              this.callbacks.onAudioPacket(decodeAudioPacket(payload));
+            } catch {
+              // Ignore
+            }
+          }
+        });
+      }
+    } catch {
+      // Stream reset or transport closed
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  private startPingLoop(gen: number): void {
+    this.clearPingTimer();
+    this.pendingPings.clear();
+    const sendPing = () => {
+      if (gen !== this.generation || !this.isConnected()) return;
+      const seq = ++this.pingSeq;
+      this.pendingPings.set(seq, performance.now());
+      if (this.pendingPings.size > 16) {
+        const oldest = this.pendingPings.keys().next().value;
+        if (oldest !== undefined) this.pendingPings.delete(oldest);
+      }
+      this.sendJson({ type: "ping", seq, clientTsMs: Date.now() });
+    };
+    sendPing();
+    this.pingTimer = window.setInterval(sendPing, PING_INTERVAL_MS);
+  }
+
+  private handleSessionEnded(gen: number, reason: string): void {
+    if (gen !== this.generation) return;
+    this.teardownActiveSession();
+    this.callbacks.onDisconnected(reason);
+
+    if (!this.autoReconnect || !this.config) {
+      this.emitStatus({
+        state: "disconnected",
+        detail: reason,
+        rttMs: null
+      });
+      return;
+    }
+
+    this.reconnectAttempt += 1;
+    const delayIdx = Math.min(this.reconnectAttempt - 1, RECONNECT_DELAYS_MS.length - 1);
+    const delayMs = RECONNECT_DELAYS_MS[delayIdx]!;
+
+    this.emitStatus({
+      state: "reconnecting",
+      detail: `${reason}; retrying in ${(delayMs / 1000).toFixed(1)}s`,
+      rttMs: null,
+      reconnectAttempt: this.reconnectAttempt
+    });
+
+    this.clearReconnectTimer();
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.autoReconnect && this.config) {
+        void this.openConnection();
+      }
+    }, delayMs);
+  }
+
+  private teardownActiveSession(): void {
+    this.clearPingTimer();
+    this.pendingPings.clear();
+    if (this.controlWriter) {
+      try {
+        this.controlWriter.releaseLock();
+      } catch {
+        // Ignore
+      }
+      this.controlWriter = null;
+    }
+    if (this.transport) {
+      safeCloseTransport(this.transport);
+      this.transport = null;
+    }
+  }
+
+  private clearPingTimer(): void {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private emitStatus(patch: Partial<TransportStatusInfo>): void {
+    this.status = { ...this.status, ...patch };
+    this.callbacks.onStatusChange(this.getStatus());
+  }
+}
+
+function safeCloseTransport(wt: WebTransportInstance): void {
+  try {
+    wt.close();
+  } catch {
+    // Ignore close errors
+  }
+}
