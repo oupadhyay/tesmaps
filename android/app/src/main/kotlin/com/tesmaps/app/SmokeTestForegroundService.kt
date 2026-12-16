@@ -73,6 +73,12 @@ class SmokeTestForegroundService : Service() {
     private var activeVirtualIp: VirtualIpPreset = VirtualIpPreset.DEFAULT
 
     @Volatile
+    private var activeTargetIp: String = VirtualIpPreset.DEFAULT.ip
+
+    @Volatile
+    private var activeUseVpn: Boolean = true
+
+    @Volatile
     private var activeVideoPreset: VideoPreset = VideoPreset.DEFAULT
 
     @Volatile
@@ -105,7 +111,8 @@ class SmokeTestForegroundService : Service() {
                     role = "server",
                     version = "phase0-1",
                     extra = buildJsonObject {
-                        put("virtualIp", activeVirtualIp.ip)
+                        put("virtualIp", activeTargetIp)
+                        put("useVpn", activeUseVpn)
                         put("width", activeVideoPreset.width)
                         put("height", activeVideoPreset.height)
                         put("fps", activeVideoPreset.fps)
@@ -118,7 +125,7 @@ class SmokeTestForegroundService : Service() {
                     height = activeVideoPreset.height,
                     fps = activeVideoPreset.fps,
                     audioMode = "hfp",
-                    virtualIp = activeVirtualIp.ip,
+                    virtualIp = activeTargetIp,
                     hfpPaddingMs = hfpScoManager.state.value.leadingSilenceMs,
                 )
             )
@@ -139,7 +146,7 @@ class SmokeTestForegroundService : Service() {
                 )
             }
             if (serverRunning.get()) {
-                updateNotification("Waiting for Tesla on ${activeVirtualIp.ip}:$WT_PORT")
+                updateNotification("Waiting for Tesla on $activeTargetIp:$WT_PORT")
             }
         }
 
@@ -255,6 +262,11 @@ class SmokeTestForegroundService : Service() {
                 activeVirtualIp = VirtualIpPreset.fromIp(
                     intent.getStringExtra(EXTRA_VIRTUAL_IP) ?: store.getVirtualIpPreset().ip
                 )
+                activeUseVpn = intent.getBooleanExtra(EXTRA_USE_VPN, activeVirtualIp.requiresVpn)
+                activeTargetIp = intent.getStringExtra(EXTRA_TARGET_IP)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: TesmapsRuntime.resolveHostForPreset(activeVirtualIp).first
+                        .ifBlank { VirtualIpPreset.DEFAULT.ip }
                 activeVideoPreset = VideoPreset.fromId(
                     intent.getStringExtra(EXTRA_VIDEO_PRESET) ?: store.getVideoPreset().id
                 )
@@ -320,29 +332,39 @@ class SmokeTestForegroundService : Service() {
         TesmapsRuntime.updateState {
             it.copy(
                 isServerRunning = true,
-                vpnStage = StageHealth.PENDING,
+                vpnStage = if (activeUseVpn) StageHealth.PENDING else StageHealth.OK,
                 wtStage = StageHealth.PENDING,
                 clientStage = StageHealth.PENDING,
                 videoStage = StageHealth.PENDING,
                 audioStage = StageHealth.OK,
-                statusDetail = "Bringing up local VPN (${activeVirtualIp.ip})...",
-                certSummary = TesmapsRuntime.queryCertSummary(activePairingCode, activeVirtualIp.ip),
+                resolvedHostIp = activeTargetIp,
+                showVpnRecoveryActions = false,
+                statusDetail = if (activeUseVpn) {
+                    "Bringing up local VPN ($activeTargetIp)..."
+                } else {
+                    "Starting Direct WebTransport on $activeTargetIp:$WT_PORT (No VPN)..."
+                },
+                certSummary = TesmapsRuntime.queryCertSummary(activePairingCode, activeTargetIp),
             )
         }
 
-        // 1. Start local /32 VPN interface
-        TesmapsVpnService.startVpn(this, activeVirtualIp.ip)
+        // 1. Start local /32 VPN interface (skipped in Direct Hotspot No-VPN mode)
+        if (activeUseVpn) {
+            TesmapsVpnService.startVpn(this, activeTargetIp)
+        }
 
         // 2. Start hardware synthetic H.264 encoder immediately
         startVideoEncoder(activeVideoPreset)
 
-        // 3. Start Rust WebTransport QUIC server bound to 0.0.0.0:4433 with cert SAN = activeVirtualIp
+        // 3. Start Rust WebTransport QUIC server bound to 0.0.0.0:4433 with cert SAN = activeTargetIp
         serviceScope.launch {
-            // Brief wait so TUN interface establishes before logging readiness
-            var waited = 0
-            while (!TesmapsVpnService.state.value.isRunning && waited < 15 && serverRunning.get()) {
-                delay(100L)
-                waited++
+            if (activeUseVpn) {
+                // Brief wait so TUN interface establishes before logging readiness
+                var waited = 0
+                while (!TesmapsVpnService.state.value.isRunning && waited < 15 && serverRunning.get()) {
+                    delay(100L)
+                    waited++
+                }
             }
             if (!serverRunning.get()) return@launch
 
@@ -350,20 +372,25 @@ class SmokeTestForegroundService : Service() {
                 bindIp = WT_BIND_IP,
                 port = WT_PORT,
                 secret = activePairingCode,
-                virtualIp = activeVirtualIp.ip,
+                virtualIp = activeTargetIp,
                 callback = nativeCallback,
             )
             wtHandle.set(handle)
             if (handle != 0L) {
                 telemetry.counters.wtServerActive.set(1L)
-                telemetry.recordEvent("wt_started", "$WT_BIND_IP:$WT_PORT (virtualIp=${activeVirtualIp.ip})")
+                val modeTag = if (activeUseVpn) "vpn" else "direct-no-vpn"
+                telemetry.recordEvent("wt_started", "$WT_BIND_IP:$WT_PORT (host=$activeTargetIp, mode=$modeTag)")
                 TesmapsRuntime.updateState {
                     it.copy(
                         wtStage = StageHealth.OK,
-                        statusDetail = "Listening on ${activeVirtualIp.ip}:$WT_PORT (QUIC/WebTransport)",
+                        statusDetail = if (activeUseVpn) {
+                            "Listening on $activeTargetIp:$WT_PORT (QUIC/WebTransport)"
+                        } else {
+                            "Direct (No VPN): connect Tesla to $activeTargetIp:$WT_PORT"
+                        },
                     )
                 }
-                updateNotification("Ready on ${activeVirtualIp.ip}:$WT_PORT")
+                updateNotification("Ready on $activeTargetIp:$WT_PORT")
             } else {
                 telemetry.counters.wtServerActive.set(0L)
                 TesmapsRuntime.updateState {
@@ -401,7 +428,9 @@ class SmokeTestForegroundService : Service() {
         telemetry.counters.clientConnected.set(0L)
         telemetry.counters.vpnActive.set(0L)
 
-        TesmapsVpnService.stopVpn(this)
+        if (activeUseVpn || TesmapsVpnService.state.value.isRunning) {
+            TesmapsVpnService.stopVpn(this)
+        }
         releasePowerAndWifiLocks()
         telemetry.stop()
 
@@ -792,7 +821,7 @@ class SmokeTestForegroundService : Service() {
                     statusText = if (clientConnected.get()) {
                         "Tesla connected"
                     } else {
-                        "Ready on ${activeVirtualIp.ip}:$WT_PORT"
+                        "Ready on $activeTargetIp:$WT_PORT"
                     },
                 )
             } else {
@@ -805,6 +834,7 @@ class SmokeTestForegroundService : Service() {
         serviceScope.launch {
             TesmapsVpnService.state.collectLatest { vpn ->
                 telemetry.counters.vpnActive.set(if (vpn.isRunning) 1L else 0L)
+                if (serverRunning.get() && !activeUseVpn) return@collectLatest
                 TesmapsRuntime.updateState { current ->
                     val vpnHealth = when {
                         vpn.isRunning -> StageHealth.OK
@@ -1029,6 +1059,8 @@ class SmokeTestForegroundService : Service() {
 
         const val EXTRA_PAIRING_CODE = "extra_pairing_code"
         const val EXTRA_VIRTUAL_IP = "extra_virtual_ip"
+        const val EXTRA_TARGET_IP = "extra_target_ip"
+        const val EXTRA_USE_VPN = "extra_use_vpn"
         const val EXTRA_VIDEO_PRESET = "extra_video_preset"
         const val EXTRA_HFP_PADDING_MS = "extra_hfp_padding_ms"
 
@@ -1036,6 +1068,8 @@ class SmokeTestForegroundService : Service() {
             context: Context,
             pairingCode: String,
             virtualIp: VirtualIpPreset,
+            targetIp: String = virtualIp.ip,
+            useVpn: Boolean = virtualIp.requiresVpn,
             videoPreset: VideoPreset,
             hfpPaddingMs: Int,
         ) {
@@ -1043,6 +1077,8 @@ class SmokeTestForegroundService : Service() {
                 action = ACTION_START
                 putExtra(EXTRA_PAIRING_CODE, pairingCode)
                 putExtra(EXTRA_VIRTUAL_IP, virtualIp.ip)
+                putExtra(EXTRA_TARGET_IP, targetIp)
+                putExtra(EXTRA_USE_VPN, useVpn)
                 putExtra(EXTRA_VIDEO_PRESET, videoPreset.id)
                 putExtra(EXTRA_HFP_PADDING_MS, hfpPaddingMs)
             }

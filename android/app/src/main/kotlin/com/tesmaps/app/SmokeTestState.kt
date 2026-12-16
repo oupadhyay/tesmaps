@@ -3,6 +3,7 @@ package com.tesmaps.app
 import android.content.Context
 import com.tesmaps.audio.AudioMetrics
 import com.tesmaps.audio.HfpScoAudioManager
+import com.tesmaps.net.LocalIpDetector
 import com.tesmaps.net.VirtualIpPreset
 import com.tesmaps.net.WebTransportBridge
 import com.tesmaps.telemetry.TelemetryRecorder
@@ -25,8 +26,11 @@ enum class StageHealth {
 
 data class SmokeTestUiState(
     val pairingCode: String = "",
-    val targetUrl: String = "https://ojasw.dev/tesmaps",
+    val targetUrl: String = "https://oupadhyay.github.io/tesmaps/",
     val virtualIpPreset: VirtualIpPreset = VirtualIpPreset.DEFAULT,
+    val resolvedHostIp: String = VirtualIpPreset.DEFAULT.ip,
+    val resolvedHostLabel: String = VirtualIpPreset.DEFAULT.ip,
+    val showVpnRecoveryActions: Boolean = false,
     val videoPreset: VideoPreset = VideoPreset.DEFAULT,
     val hfpPaddingMs: Int = HfpScoAudioManager.DEFAULT_PADDING_MS,
     val isServerRunning: Boolean = false,
@@ -88,14 +92,17 @@ object TesmapsRuntime {
                 val ip = store.getVirtualIpPreset()
                 val video = store.getVideoPreset()
                 val pad = store.getHfpPaddingMs()
+                val (resolvedIp, resolvedLabel) = resolveHostForPreset(ip)
                 _uiState.update {
                     it.copy(
                         pairingCode = code,
                         virtualIpPreset = ip,
+                        resolvedHostIp = resolvedIp,
+                        resolvedHostLabel = resolvedLabel,
                         videoPreset = video,
                         hfpPaddingMs = pad,
                         isNativeLibraryLoaded = WebTransportBridge.isNativeLoaded,
-                        certSummary = queryCertSummary(code, ip.ip),
+                        certSummary = queryCertSummary(code, resolvedIp),
                     )
                 }
             }
@@ -119,7 +126,22 @@ object TesmapsRuntime {
         _uiState.update(transform)
     }
 
+    fun resolveHostForPreset(preset: VirtualIpPreset): Pair<String, String> {
+        if (preset.requiresVpn) {
+            return preset.ip to preset.ip
+        }
+        val detected = LocalIpDetector.detectHotspotOrLanIp()
+        return if (detected != null) {
+            detected.ip to "${detected.ip} (${detected.interfaceName})"
+        } else {
+            "" to "Enable Hotspot"
+        }
+    }
+
     fun queryCertSummary(secret: String, virtualIp: String): String {
+        if (virtualIp.isBlank()) {
+            return "Turn on Pixel Wi-Fi Hotspot to detect host IP"
+        }
         if (!WebTransportBridge.isNativeLoaded) {
             return "Native libtesmaps_wt.so pending"
         }

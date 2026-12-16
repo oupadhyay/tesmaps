@@ -4,9 +4,11 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -36,15 +38,18 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         if (result.resultCode == RESULT_OK) {
-            launchSmokeServer()
+            val state = TesmapsRuntime.uiState.value
+            launchSmokeServer(useVpn = true, targetIp = state.virtualIpPreset.ip)
         } else {
+            val diag = VpnFailureDiagnostic.diagnose(this)
             TesmapsRuntime.updateState {
                 it.copy(
                     vpnStage = StageHealth.ERROR,
-                    statusDetail = "VPN permission denied by user",
+                    statusDetail = diag.userMessage,
+                    showVpnRecoveryActions = true,
                 )
             }
-            Toast.makeText(this, "VPN permission required to bind local virtual IP", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, diag.userMessage, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -73,8 +78,18 @@ class MainActivity : ComponentActivity() {
                         SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_FORCE_IDR)
                     },
                     onExportTelemetry = ::handleExportTelemetry,
+                    onOpenVpnSettings = ::handleOpenVpnSettings,
+                    onSwitchToHotspotMode = ::handleSwitchToHotspotMode,
                 )
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val state = TesmapsRuntime.uiState.value
+        if (!state.isServerRunning && !state.virtualIpPreset.requiresVpn) {
+            refreshResolvedHost(state.virtualIpPreset, state.pairingCode)
         }
     }
 
@@ -94,23 +109,82 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun prepareVpnAndStart() {
+        val state = TesmapsRuntime.uiState.value
+        if (!state.virtualIpPreset.requiresVpn) {
+            val (resolvedIp, resolvedLabel) = TesmapsRuntime.resolveHostForPreset(state.virtualIpPreset)
+            if (resolvedIp.isBlank()) {
+                val msg = "No active Hotspot or Wi-Fi IPv4 found. Turn on Pixel Wi-Fi Hotspot and tap Start again."
+                TesmapsRuntime.updateState {
+                    it.copy(
+                        vpnStage = StageHealth.ERROR,
+                        resolvedHostIp = "",
+                        resolvedHostLabel = resolvedLabel,
+                        certSummary = TesmapsRuntime.queryCertSummary(state.pairingCode, ""),
+                        statusDetail = msg,
+                        showVpnRecoveryActions = false,
+                    )
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                return
+            }
+            TesmapsRuntime.updateState {
+                it.copy(
+                    resolvedHostIp = resolvedIp,
+                    resolvedHostLabel = resolvedLabel,
+                    certSummary = TesmapsRuntime.queryCertSummary(state.pairingCode, resolvedIp),
+                    showVpnRecoveryActions = false,
+                )
+            }
+            launchSmokeServer(useVpn = false, targetIp = resolvedIp)
+            return
+        }
+
         val prepareIntent = TesmapsVpnService.prepareIntent(this)
         if (prepareIntent != null) {
             vpnPrepareLauncher.launch(prepareIntent)
         } else {
-            launchSmokeServer()
+            launchSmokeServer(useVpn = true, targetIp = state.virtualIpPreset.ip)
         }
     }
 
-    private fun launchSmokeServer() {
+    private fun launchSmokeServer(useVpn: Boolean, targetIp: String) {
         val state = TesmapsRuntime.uiState.value
+        TesmapsRuntime.updateState { it.copy(showVpnRecoveryActions = false) }
         SmokeTestForegroundService.startServer(
             context = this,
             pairingCode = state.pairingCode,
             virtualIp = state.virtualIpPreset,
+            targetIp = targetIp,
+            useVpn = useVpn,
             videoPreset = state.videoPreset,
             hfpPaddingMs = state.hfpPaddingMs,
         )
+    }
+
+    private fun handleOpenVpnSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+        } catch (t: Throwable) {
+            Toast.makeText(this, "Could not open VPN Settings: ${t.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun handleSwitchToHotspotMode() {
+        if (TesmapsRuntime.uiState.value.isServerRunning) return
+        handleSelectVirtualIp(VirtualIpPreset.DIRECT_HOTSPOT)
+        handleToggleServer()
+    }
+
+    private fun refreshResolvedHost(preset: VirtualIpPreset, pairingCode: String) {
+        val (resolvedIp, resolvedLabel) = TesmapsRuntime.resolveHostForPreset(preset)
+        TesmapsRuntime.updateState {
+            it.copy(
+                virtualIpPreset = preset,
+                resolvedHostIp = resolvedIp,
+                resolvedHostLabel = resolvedLabel,
+                certSummary = TesmapsRuntime.queryCertSummary(pairingCode, resolvedIp),
+            )
+        }
     }
 
     private fun handleCopyPairingCode() {
@@ -123,11 +197,14 @@ class MainActivity : ComponentActivity() {
     private fun handleRegeneratePairingCode() {
         if (TesmapsRuntime.uiState.value.isServerRunning) return
         val fresh = TesmapsRuntime.store(this).regeneratePairingCode()
-        val ip = TesmapsRuntime.uiState.value.virtualIpPreset.ip
+        val state = TesmapsRuntime.uiState.value
+        val (resolvedIp, resolvedLabel) = TesmapsRuntime.resolveHostForPreset(state.virtualIpPreset)
         TesmapsRuntime.updateState {
             it.copy(
                 pairingCode = fresh,
-                certSummary = TesmapsRuntime.queryCertSummary(fresh, ip),
+                resolvedHostIp = resolvedIp,
+                resolvedHostLabel = resolvedLabel,
+                certSummary = TesmapsRuntime.queryCertSummary(fresh, resolvedIp),
             )
         }
     }
@@ -136,10 +213,16 @@ class MainActivity : ComponentActivity() {
         if (TesmapsRuntime.uiState.value.isServerRunning) return
         TesmapsRuntime.store(this).setVirtualIpPreset(preset)
         val code = TesmapsRuntime.uiState.value.pairingCode
+        val (resolvedIp, resolvedLabel) = TesmapsRuntime.resolveHostForPreset(preset)
         TesmapsRuntime.updateState {
             it.copy(
                 virtualIpPreset = preset,
-                certSummary = TesmapsRuntime.queryCertSummary(code, preset.ip),
+                resolvedHostIp = resolvedIp,
+                resolvedHostLabel = resolvedLabel,
+                showVpnRecoveryActions = false,
+                vpnStage = StageHealth.OFF,
+                statusDetail = null,
+                certSummary = TesmapsRuntime.queryCertSummary(code, resolvedIp),
             )
         }
     }

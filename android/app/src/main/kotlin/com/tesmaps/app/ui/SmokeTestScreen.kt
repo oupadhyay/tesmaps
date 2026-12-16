@@ -66,6 +66,8 @@ fun SmokeTestScreen(
     onTestMicPixel: () -> Unit,
     onForceIdr: () -> Unit,
     onExportTelemetry: () -> Unit,
+    onOpenVpnSettings: () -> Unit,
+    onSwitchToHotspotMode: () -> Unit,
 ) {
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -84,6 +86,7 @@ fun SmokeTestScreen(
             PairingCard(
                 pairingCode = state.pairingCode,
                 targetUrl = state.targetUrl,
+                hostLabel = state.resolvedHostLabel,
                 certSummary = state.certSummary,
                 isNativeLoaded = state.isNativeLibraryLoaded,
                 isServerRunning = state.isServerRunning,
@@ -96,7 +99,11 @@ fun SmokeTestScreen(
                 onClick = onToggleServer,
             )
 
-            StatusStripCard(state = state)
+            StatusStripCard(
+                state = state,
+                onOpenVpnSettings = onOpenVpnSettings,
+                onSwitchToHotspotMode = onSwitchToHotspotMode,
+            )
 
             ConfigCard(
                 virtualIpPreset = state.virtualIpPreset,
@@ -181,6 +188,7 @@ private fun HeaderBar(state: SmokeTestUiState) {
 private fun PairingCard(
     pairingCode: String,
     targetUrl: String,
+    hostLabel: String,
     certSummary: String,
     isNativeLoaded: Boolean,
     isServerRunning: Boolean,
@@ -195,10 +203,12 @@ private fun PairingCard(
         ) {
             SectionLabel("PAIRING CODE")
             Text(
-                text = targetUrl,
+                text = targetUrl.removePrefix("https://").trimEnd('/'),
                 color = TesmapsColors.AccentBlue,
                 fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
 
@@ -235,7 +245,7 @@ private fun PairingCard(
             ) {
                 StatusDot(if (isNativeLoaded) StageHealth.OK else StageHealth.PENDING)
                 Text(
-                    text = certSummary,
+                    text = "$hostLabel:4433  |  $certSummary",
                     color = TesmapsColors.TextSecondary,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
@@ -294,16 +304,26 @@ private fun PrimaryServerButton(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun StatusStripCard(state: SmokeTestUiState) {
+private fun StatusStripCard(
+    state: SmokeTestUiState,
+    onOpenVpnSettings: () -> Unit,
+    onSwitchToHotspotMode: () -> Unit,
+) {
     HairlineCard {
         SectionLabel("PIPELINE STATUS")
         Spacer(modifier = Modifier.height(10.dp))
+        val transportChipLabel = if (state.virtualIpPreset.requiresVpn) {
+            "VPN (${state.resolvedHostIp})"
+        } else {
+            val host = state.resolvedHostIp.ifBlank { "No IP" }
+            "Direct ($host)"
+        }
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            StageChip("VPN (${state.virtualIpPreset.ip})", state.vpnStage)
+            StageChip(transportChipLabel, state.vpnStage)
             StageChip("WebTransport :4433", state.wtStage)
             StageChip("Tesla Client", state.clientStage)
             StageChip("H.264 ${state.videoPreset.fps}fps", state.videoStage)
@@ -319,9 +339,29 @@ private fun StatusStripCard(state: SmokeTestUiState) {
                 color = TesmapsColors.TextSecondary,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
-                maxLines = 2,
+                maxLines = 4,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+        if (state.showVpnRecoveryActions && !state.isServerRunning) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ActionGridButton(
+                    label = "Open VPN Settings",
+                    active = false,
+                    modifier = Modifier.weight(1f),
+                    onClick = onOpenVpnSettings,
+                )
+                ActionGridButton(
+                    label = "Use Hotspot (No VPN)",
+                    active = true,
+                    modifier = Modifier.weight(1f),
+                    onClick = onSwitchToHotspotMode,
+                )
+            }
         }
     }
 }
@@ -362,16 +402,17 @@ private fun ConfigCard(
         Spacer(modifier = Modifier.height(10.dp))
 
         Text(
-            text = if (isServerRunning) "Virtual IP (stop server to change)" else "Virtual IP Preset",
+            text = if (isServerRunning) "Host Mode (stop server to change)" else "Host / Virtual IP Preset",
             color = TesmapsColors.TextSecondary,
             fontSize = 12.sp,
         )
         Spacer(modifier = Modifier.height(6.dp))
+        val vpnPresets = VirtualIpPreset.entries.filter { it.requiresVpn }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            VirtualIpPreset.entries.forEach { preset ->
+            vpnPresets.forEach { preset ->
                 SegmentedOption(
                     label = preset.label,
                     selected = preset == virtualIpPreset,
@@ -381,6 +422,14 @@ private fun ConfigCard(
                 )
             }
         }
+        Spacer(modifier = Modifier.height(8.dp))
+        SegmentedOption(
+            label = "Hotspot (No VPN) — Direct Pixel IP",
+            selected = virtualIpPreset == VirtualIpPreset.DIRECT_HOTSPOT,
+            enabled = !isServerRunning,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = { onSelectVirtualIp(VirtualIpPreset.DIRECT_HOTSPOT) },
+        )
 
         Spacer(modifier = Modifier.height(12.dp))
 
