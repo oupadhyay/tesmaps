@@ -5,7 +5,7 @@ Purpose: Validate every high-risk transport, decode, audio, mic, touch, and Driv
 Hardware under test:
 - Car: 2026 Tesla Model Y Premium (Juniper, MCU3 AMD Ryzen, Chromium 148)
 - Phone: Stock Pixel 9 Pro XL or Pixel 11 Pro Fold (Android 15/16/17, non-rooted)
-- Web Client: Static build deployed to `https://ojasw.dev/tesmaps/` (or local HTTPS dev host)
+- Web Client: Static build deployed to `https://oupadhyay.github.io/tesmaps/` via `.github/workflows/pages.yml` (or local HTTPS dev host)
 
 ---
 
@@ -17,12 +17,13 @@ Hardware under test:
    - Confirm Pixel Bluetooth is paired to the Tesla for media + phone calls (HFP).
    - Enable Pixel Wi-Fi Hotspot (5 GHz preferred) and connect Tesla Wi-Fi to the Pixel hotspot with **"Remain connected in Drive"** checked.
 2. **Prime Offline Service Worker Cache (One-Time Online Load)**:
-   - While Tesla has connectivity (home Wi-Fi or Tesla cellular), open `https://ojasw.dev/tesmaps/` in the Tesla browser.
+   - While Tesla has connectivity (home Wi-Fi or Tesla cellular), open `https://oupadhyay.github.io/tesmaps/` in the Tesla browser.
    - Wait 3 seconds for `sw.js` to precache `index.html`, JS/CSS bundles, and `audio-worklet.js`.
-   - Switch Tesla Wi-Fi strictly to the Pixel hotspot (no external internet needed afterward) and reload `https://ojasw.dev/tesmaps/` to confirm **offline launch succeeds**.
+   - Switch Tesla Wi-Fi strictly to the Pixel hotspot (no external internet needed afterward) and reload `https://oupadhyay.github.io/tesmaps/` to confirm **offline launch succeeds**.
 3. **Pair Once**:
    - In the Android app, leave Virtual IP at `9.9.0.1`, tap **Start Smoke Server**, accept the Android VPN prompt, and note the 8-character **Pairing Code** and cert SHA-256 prefix.
-   - In the Tesla browser pairing modal, enter the 8-character code (`9.9.0.1:4433`), confirm the SHA-256 prefix matches the Pixel screen, and tap **Save & Connect**.
+   - If Android silently auto-cancels the VPN prompt (`DISALLOW_CONFIG_VPN` policy or an Always-on VPN like VPN by Google), check the inline diagnostic message: either tap **Open VPN Settings** to disable Always-on VPN, or tap **Use Hotspot (No VPN)** to bind directly to the detected Pixel hotspot IPv4 address (`ap0`/`ap_br_*`/`wlan1`) without `VpnService`.
+   - In the Tesla browser pairing modal, enter the 8-character code and displayed host IP (`9.9.0.1:4433` in VPN mode, or the detected `<hotspot-ip>:4433` in Direct mode), confirm the SHA-256 prefix matches the Pixel screen, and tap **Save & Connect**.
 
 ---
 
