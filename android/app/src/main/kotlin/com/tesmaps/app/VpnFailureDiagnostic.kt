@@ -11,8 +11,8 @@ import android.os.UserManager
  * Per AOSP `com.android.vpndialogs.ConfirmDialog.onCreate()`, the dialog silently calls
  * `finish()` (returning `RESULT_CANCELED` with zero UI) in two cases:
  * 1. `UserManager.DISALLOW_CONFIG_VPN` (`no_config_vpn`) user restriction is active.
- * 2. `VpnManager.getAlwaysOnVpnPackageForUser()` is non-null for another package (e.g. Pixel's
- *    built-in VPN by Google left as Always-on even while paused).
+ * 2. `VpnManager.getAlwaysOnVpnPackageForUser()` is non-null for another package (e.g.
+ *    Proton VPN or VPN by Google set as Always-on, even while disconnected).
  */
 object VpnFailureDiagnostic {
 
@@ -66,7 +66,7 @@ object VpnFailureDiagnostic {
             )
             else -> Result(
                 cause = Cause.HIDDEN_ALWAYS_ON_OR_CANCELED,
-                userMessage = "VPN prompt canceled (check for an Always-on VPN like VPN by Google in VPN Settings, or use Hotspot (No VPN)).",
+                userMessage = "VPN prompt canceled. If no prompt appeared, turn off Always-on for other VPN apps in VPN Settings (even if disconnected), or use Hotspot (No VPN).",
             )
         }
     }

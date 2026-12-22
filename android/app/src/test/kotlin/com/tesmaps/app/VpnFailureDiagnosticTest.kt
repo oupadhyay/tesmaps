@@ -46,7 +46,7 @@ class VpnFailureDiagnosticTest {
 
         // Assert
         assertEquals(VpnFailureDiagnostic.Cause.HIDDEN_ALWAYS_ON_OR_CANCELED, diag.cause)
-        assertTrue(diag.userMessage.contains("VPN by Google"))
+        assertTrue(diag.userMessage.contains("Always-on for other VPN apps"))
         assertTrue(diag.userMessage.contains("Hotspot (No VPN)"))
     }
 }

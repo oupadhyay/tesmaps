@@ -22,7 +22,7 @@ Hardware under test:
    - Switch Tesla Wi-Fi strictly to the Pixel hotspot (no external internet needed afterward) and reload `https://oupadhyay.github.io/tesmaps/` to confirm **offline launch succeeds**.
 3. **Pair Once**:
    - In the Android app, leave Virtual IP at `9.9.0.1`, tap **Start Smoke Server**, accept the Android VPN prompt, and note the 8-character **Pairing Code** and cert SHA-256 prefix.
-   - If Android silently auto-cancels the VPN prompt (`DISALLOW_CONFIG_VPN` policy or an Always-on VPN like VPN by Google), check the inline diagnostic message: either tap **Open VPN Settings** to disable Always-on VPN, or tap **Use Hotspot (No VPN)** to bind directly to the detected Pixel hotspot IPv4 address (`ap0`/`ap_br_*`/`wlan1`) without `VpnService`.
+   - If Android silently auto-cancels the VPN prompt (`DISALLOW_CONFIG_VPN` policy or another VPN app set as Always-on, even while disconnected), check the inline diagnostic message: either tap **Open VPN Settings** to disable Always-on VPN, or tap **Use Hotspot (No VPN)** to bind directly to the detected Pixel hotspot IPv4 address (`ap0`/`ap_br_*`/`wlan1`) without `VpnService`.
    - In the Tesla browser pairing modal, enter the 8-character code and displayed host IP (`9.9.0.1:4433` in VPN mode, or the detected `<hotspot-ip>:4433` in Direct mode), confirm the SHA-256 prefix matches the Pixel screen, and tap **Save & Connect**.
 
 ---
