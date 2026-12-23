@@ -126,6 +126,8 @@ fun main(args: Array<String>) {
         source.stop()
         done.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
     })
+    println("type q and Enter to stop")
+    Thread { while (true) if ((readlnOrNull() ?: break).trim() == "q") exitProcess(0) }.apply { isDaemon = true }.start()
     while (done.count > 0) {
         if (done.await(5, java.util.concurrent.TimeUnit.SECONDS)) break
         println("video: ${sent.getAndSet(0) / 5.0} fps sent, ${dropped.getAndSet(0)} not sent")
