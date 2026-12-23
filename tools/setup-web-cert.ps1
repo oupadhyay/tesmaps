@@ -30,7 +30,9 @@ Write-Host "$domain -> $Address"
 
 $server = if ($Staging) { 'letsencrypt-staging' } else { 'letsencrypt' }
 $store = Join-Path $DataDir $server
-& $Lego run --accept-tos --account-id tesmaps --server $server --path $store --key-type EC256 --dns duckdns --domains $domain
+# DuckDNS can take more than lego's default of one minute to publish a record.
+$env:DUCKDNS_PROPAGATION_TIMEOUT = '240'
+& $Lego run --accept-tos --account-id tesmaps --server $server --path $store --key-type EC256 --dns duckdns --dns.resolvers 8.8.8.8:53 --dns.resolvers 9.9.9.9:53 --domains $domain
 if ($LASTEXITCODE -ne 0) { throw 'Certificate request failed.' }
 
 $chain = Get-ChildItem $store -Recurse -Filter "$domain.crt" | Select-Object -First 1
