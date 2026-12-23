@@ -152,12 +152,12 @@ export class VideoPipeline {
   }
 
   private initRenderer(): void {
+    // No `desynchronized`: it can put a half-drawn frame on screen, which shows as flicker.
     const gl = this.canvas.getContext("webgl2", {
       alpha: false,
       antialias: false,
       depth: false,
       stencil: false,
-      desynchronized: true,
       powerPreference: "high-performance",
       preserveDrawingBuffer: false
     });
@@ -172,8 +172,7 @@ export class VideoPipeline {
     }
 
     const ctx2d = this.canvas.getContext("2d", {
-      alpha: false,
-      desynchronized: true
+      alpha: false
     });
     if (ctx2d) {
       this.ctx2d = ctx2d;
