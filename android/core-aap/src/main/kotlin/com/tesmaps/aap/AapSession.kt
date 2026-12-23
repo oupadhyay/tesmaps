@@ -41,6 +41,7 @@ class AapSession(
     @Volatile private var stopReason: String? = null
     @Volatile private var ignoreNativeRequestsUntil = 0L
     private var lastFocusCycleMs = Long.MIN_VALUE / 2 // Guarded by this.
+    @Volatile private var awaitingKeyframe = false
     private var codecConfig = ByteArray(0)
     private var videoSeen = false
     private val mediaSessions = HashMap<Int, Int>()
@@ -96,8 +97,11 @@ class AapSession(
         if (!videoSeen) return
         val now = nowMs()
         synchronized(this) {
-            if (now - lastFocusCycleMs < FOCUS_CYCLE_INTERVAL_MS) return
+            // A page that joins just after another one needs its own keyframe, so wait long only for a missing answer.
+            val interval = if (awaitingKeyframe) KEYFRAME_TIMEOUT_MS else FOCUS_CYCLE_INTERVAL_MS
+            if (now - lastFocusCycleMs < interval) return
             lastFocusCycleMs = now
+            awaitingKeyframe = true
         }
         ignoreNativeRequestsUntil = now + FOCUS_CYCLE_GAP_MS + 2_000
         sendLater(AapChannel.VIDEO, AapId.VIDEO_FOCUS_NOTIFICATION) { int(1, 2).bool(2, false) }
@@ -253,6 +257,7 @@ class AapSession(
         val frame = body.copyOfRange(8, body.size)
         val types = AnnexBHelper.findNalus(frame).map { it.naluType }
         val isKeyframe = AnnexBHelper.NALU_TYPE_IDR in types
+        if (isKeyframe) awaitingKeyframe = false
         if (!videoSeen) {
             videoSeen = true
             listener.onStatus("Android Auto is on screen")
@@ -297,7 +302,8 @@ class AapSession(
         const val READ_TIMEOUT_MS = 15_000 // The phone pings about once a second.
         const val GOODBYE_TIMEOUT_MS = 1_000L
         const val FOCUS_CYCLE_GAP_MS = 400L
-        const val FOCUS_CYCLE_INTERVAL_MS = 5_000L
+        const val FOCUS_CYCLE_INTERVAL_MS = 1_000L
+        const val KEYFRAME_TIMEOUT_MS = 5_000L
         const val VIDEO_WINDOW = 10
         const val AUDIO_WINDOW = 16
     }

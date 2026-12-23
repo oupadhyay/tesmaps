@@ -76,4 +76,36 @@ describe("VideoPipeline bursts", () => {
     video.enqueuePacket(packet(true));
     expect(video.sampleStats().waitingForKeyframe).toBe(false);
   });
+
+  it("draws frames that arrive together on separate refreshes", () => {
+    let output: (frame: unknown) => void = () => {};
+    const refreshes: (() => void)[] = [];
+    vi.stubGlobal("window", {
+      devicePixelRatio: 1,
+      innerWidth: 1920,
+      innerHeight: 1080,
+      requestAnimationFrame: (cb: () => void) => refreshes.push(cb)
+    });
+    vi.stubGlobal(
+      "VideoDecoder",
+      class extends FakeVideoDecoder {
+        constructor(init: { output: (frame: unknown) => void }) {
+          super();
+          output = init.output;
+        }
+      }
+    );
+    const video = pipeline(() => {});
+    video.enqueuePacket(packet(true));
+    const frames = [1, 2, 3].map(() => ({ displayWidth: 1920, displayHeight: 1080, close: vi.fn() }));
+    for (const frame of frames) output(frame);
+
+    // Only the oldest of three is skipped.
+    expect(frames.map((f) => f.close.mock.calls.length)).toEqual([1, 0, 0]);
+    refreshes.shift()!();
+    expect(frames.map((f) => f.close.mock.calls.length)).toEqual([1, 1, 0]);
+    refreshes.shift()!();
+    expect(video.sampleStats().totalRenderedFrames).toBe(2);
+    expect(refreshes).toHaveLength(0);
+  });
 });

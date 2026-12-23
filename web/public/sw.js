@@ -1,5 +1,10 @@
-/* tesmaps Phase 0 — Cache-first Service Worker scoped to ./ for 100% offline launch */
-const CACHE_NAME = "tesmaps-shell-v2";
+/*
+ * tesmaps offline shell, scoped to ./
+ * The phone that serves the page also runs the stream, so the network copy wins: a cached page would be one app
+ * update behind. Only hashed ./assets/ files, which never change, come from the cache first.
+ */
+const CACHE_NAME = "tesmaps-shell-v3";
+const NETWORK_TIMEOUT_MS = 3000;
 const STATIC_PRECACHE_URLS = [
   "./",
   "./index.html",
@@ -73,6 +78,7 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {
       const cached = await cache.match(req, { ignoreSearch: req.mode === "navigate" });
+      if (cached && url.pathname.includes("/assets/")) return cached;
 
       const networkFetch = fetch(req)
         .then((resp) => {
@@ -82,14 +88,13 @@ self.addEventListener("fetch", (event) => {
           return resp;
         })
         .catch(() => null);
+      event.waitUntil(networkFetch);
 
-      if (cached) {
-        event.waitUntil(networkFetch);
-        return cached;
-      }
-
-      const fresh = await networkFetch;
-      if (fresh) return fresh;
+      const fresh = await (cached
+        ? Promise.race([networkFetch, new Promise((resolve) => setTimeout(resolve, NETWORK_TIMEOUT_MS, null))])
+        : networkFetch);
+      if (fresh && (fresh.ok || !cached)) return fresh;
+      if (cached) return cached;
 
       if (req.mode === "navigate") {
         const fallback = await cache.match("./index.html");

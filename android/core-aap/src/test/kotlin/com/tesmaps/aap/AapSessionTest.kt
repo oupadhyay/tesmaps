@@ -147,6 +147,15 @@ class AapSessionTest {
         assertEquals(1, link.expect(AapChannel.VIDEO, AapId.VIDEO_FOCUS_NOTIFICATION).int(1))
         link.send(0, AapId.PING_REQUEST, proto { int(1, 5) })
         link.expect(0, AapId.PING_RESPONSE)
+        assertNull("no other cycle was queued", frames.poll())
+
+        // Once the keyframe has arrived, a page that joins next must not wait for the long timeout.
+        link.send(AapChannel.VIDEO, AapId.MEDIA_DATA, data(2, nal(0x65)))
+        link.expect(AapChannel.VIDEO, AapId.MEDIA_ACK)
+        Thread.sleep(700)
+        session.requestKeyframe()
+        assertEquals(2, link.expect(AapChannel.VIDEO, AapId.VIDEO_FOCUS_NOTIFICATION).int(1))
+        assertEquals(1, link.expect(AapChannel.VIDEO, AapId.VIDEO_FOCUS_NOTIFICATION).int(1))
     }
 
     @Test

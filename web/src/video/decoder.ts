@@ -65,6 +65,12 @@ const IDR_THROTTLE_MS = 500;
  */
 export const MAX_DECODE_QUEUE = 12;
 
+/**
+ * Decoded frames held for drawing, one per display refresh. Android Auto frames often arrive in pairs; drawing only
+ * the newer one makes motion uneven. Two frames add at most one refresh of latency.
+ */
+export const MAX_PENDING_FRAMES = 2;
+
 export function isWebCodecsSupported(): boolean {
   return (
     typeof globalThis.VideoDecoder === "function" &&
@@ -99,7 +105,7 @@ export class VideoPipeline {
   private renderer: VideoRendererKind = "none";
   private contextLost = false;
 
-  private pendingFrame: VideoFrame | null = null;
+  private readonly pendingFrames: VideoFrame[] = [];
   private rafId: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
 
@@ -338,23 +344,25 @@ export class VideoPipeline {
   }
 
   private handleDecodedFrame(frame: VideoFrame): void {
-    // Latest-frame wins: immediately release any unrendered previous VideoFrame
-    if (this.pendingFrame !== null) {
-      this.pendingFrame.close();
+    this.pendingFrames.push(frame);
+    if (this.pendingFrames.length > MAX_PENDING_FRAMES) {
+      this.pendingFrames.shift()!.close();
       this.droppedFrames++;
     }
-    this.pendingFrame = frame;
-    if (this.rafId === null) {
-      this.rafId = window.requestAnimationFrame(() => {
-        this.rafId = null;
-        this.renderPendingFrame();
-      });
-    }
+    this.scheduleRender();
+  }
+
+  private scheduleRender(): void {
+    if (this.rafId !== null || this.pendingFrames.length === 0) return;
+    this.rafId = window.requestAnimationFrame(() => {
+      this.rafId = null;
+      this.renderPendingFrame();
+      this.scheduleRender();
+    });
   }
 
   private renderPendingFrame(): void {
-    const frame = this.pendingFrame;
-    this.pendingFrame = null;
+    const frame = this.pendingFrames.shift();
     if (!frame) return;
 
     try {
@@ -422,10 +430,7 @@ export class VideoPipeline {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
-    if (this.pendingFrame !== null) {
-      this.pendingFrame.close();
-      this.pendingFrame = null;
-    }
+    for (const frame of this.pendingFrames.splice(0)) frame.close();
     this.closeDecoderOnly();
     this.waitingForKeyframe = true;
     this.cachedSpsPps = null;
