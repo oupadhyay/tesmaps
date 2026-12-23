@@ -3,6 +3,7 @@ import {
   normalizeSecret
 } from "../crypto/cert.ts";
 import type { AudioStatsSnapshot } from "../audio/worklet.ts";
+import { webSocketUrl, type TransportMode } from "../net/mode.ts";
 import {
   HOST_PRESETS,
   isValidIpv4,
@@ -584,6 +585,7 @@ export class TesmapsHud {
 
     // Status dots
     this.standbyDot.dataset.state = transport.state;
+    this.updateStandbyTarget(transport.mode);
     this.pillDot.dataset.state = transport.state;
     this.panelDot.dataset.state = transport.state;
 
@@ -648,9 +650,10 @@ export class TesmapsHud {
       lastMark ? `${markCount} (last #${lastMark.id})` : "0";
   }
 
-  private updateStandbyTarget(): void {
+  private updateStandbyTarget(mode: TransportMode = "wt"): void {
     const codeHint = this.settings.secret ? `code ${this.settings.secret}` : "unpaired";
-    this.standbyTarget.textContent = `https://${this.settings.host}:${this.settings.port}/wt · ${codeHint}`;
+    const endpoint = mode === "ws" ? webSocketUrl(location) : `https://${this.settings.host}:${this.settings.port}/wt`;
+    this.standbyTarget.textContent = `${endpoint} · ${codeHint}`;
   }
 
   private syncHostChips(): void {

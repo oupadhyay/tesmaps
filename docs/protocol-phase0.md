@@ -147,6 +147,16 @@ Repeated length-prefixed frames:
 | `14..15` | `u16 LE` | `height` (pixels) |
 | `16..` | `u8[]` | Raw H.264 Annex-B NALUs (`00 00 00 01 ...`); SPS+PPS prepended on every IDR |
 
+### 2.3 WebSocket Fallback (`wss://<page host>:8443/ws`)
+
+For networks that block UDP. It uses the page's own origin, port and CA-issued certificate, so section 1 does not apply.
+
+- **Selection**: the page fetches `./transport.json` (`{"transport":"wt"}` or `{"transport":"ws"}`) before every connection attempt. When the app setting changes, a connected client also receives a `config` message with `transport`, and reconnects.
+- **Authentication**: `/ws?auth=<hex SHA-256 of "tesmaps-ws-auth-v1|" + secretNorm>`. A wrong value gets HTTP 403.
+- **Framing**: each binary message is one payload from section 2.1 or 2.2 without the outer envelope or length prefix. The first byte selects the type: `0x01` video, `0x02` audio, `0x10` touch, `{` JSON.
+- **Backpressure**: the phone queues at most 4 video frames. After a dropped frame it sends nothing until the next keyframe. The WebTransport queue follows the same rule.
+- **Timeouts**: the client gives up on a connection after 8 s without an opening or without data.
+
 ---
 
 ## 3. URL Fragment Overrides (Local Dev & Fast Re-Pairing)
