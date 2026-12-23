@@ -33,7 +33,12 @@ class WebSocketHubTest {
 
     private class Client : WebSocket.Listener {
         val received = LinkedBlockingQueue<ByteArray>()
+        val closeCodes = LinkedBlockingQueue<Int>()
         private var partial = ByteArray(0)
+        override fun onClose(ws: WebSocket, statusCode: Int, reason: String): CompletionStage<*>? {
+            closeCodes.add(statusCode)
+            return null
+        }
         override fun onBinary(ws: WebSocket, data: ByteBuffer, last: Boolean): CompletionStage<*>? {
             partial += ByteArray(data.remaining()).also(data::get)
             if (last) {
@@ -92,7 +97,8 @@ class WebSocketHubTest {
 
     @Test
     fun aNewClientReplacesTheOldOne() {
-        connect(Client(), "TESMAPS1")
+        val first = Client()
+        connect(first, "TESMAPS1")
         assertEquals("connected", nextEvent())
         val second = Client()
         connect(second, "TESMAPS1")
@@ -100,6 +106,7 @@ class WebSocketHubTest {
         assertEquals("connected", nextEvent())
         assertTrue(hub.sendControl("{}".toByteArray()))
         assertEquals(2, second.received.poll(5, SECONDS)?.size)
+        assertEquals(WebSocketHub.CLOSE_REPLACED, first.closeCodes.poll(5, SECONDS))
         // The old reader must not report the new client as gone.
         assertNull(events.poll(300, java.util.concurrent.TimeUnit.MILLISECONDS))
     }

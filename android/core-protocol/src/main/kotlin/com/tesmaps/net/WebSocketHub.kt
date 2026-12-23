@@ -75,7 +75,7 @@ class WebSocketHub(
         val session = Session(raw, out)
         val previous = synchronized(lock) { active.also { active = session } }
         if (previous != null) {
-            previous.close()
+            previous.closeAsReplaced()
             callback.onClientDisconnected("replaced by new client")
         }
         callback.onClientConnected("${raw.inetAddress.hostAddress}:${raw.port}")
@@ -103,6 +103,7 @@ class WebSocketHub(
         private val audio = ArrayDeque<ByteArray>()
         private val video = VideoBacklog(VIDEO_CAPACITY)
         private var closed = false
+        private var replaced = false
 
         fun offer(message: ByteArray, isAudio: Boolean): Boolean = synchronized(monitor) {
             val queue = if (isAudio) audio else control
@@ -127,6 +128,22 @@ class WebSocketHub(
             runCatching { raw.close() }
         }
 
+        /**
+         * Tells the old page why, so that it does not reconnect and take the stream back. Its answer ends the
+         * read loop; the timer covers a page that no longer answers.
+         */
+        fun closeAsReplaced() {
+            synchronized(monitor) {
+                closed = true
+                replaced = true
+                monitor.notifyAll()
+            }
+            Thread({
+                Thread.sleep(CLOSE_TIMEOUT_MS)
+                close()
+            }, "tesmaps-ws-close").apply { isDaemon = true }.start()
+        }
+
         fun writeLoop() {
             try {
                 while (true) {
@@ -138,8 +155,11 @@ class WebSocketHub(
                             monitor.wait()
                         }
                         next
-                    } ?: return
+                    } ?: break
                     writeFrame(OP_BINARY, message)
+                }
+                if (synchronized(monitor) { replaced }) {
+                    writeFrame(OP_CLOSE, byteArrayOf((CLOSE_REPLACED shr 8).toByte(), CLOSE_REPLACED.toByte()))
                 }
             } catch (t: Throwable) {
                 log("websocket write ended: ${t.message}")
@@ -174,7 +194,8 @@ class WebSocketHub(
 
                 when (val opcode = first and 0x0F) {
                     OP_CLOSE -> {
-                        runCatching { writeFrame(OP_CLOSE, payload.copyOf(minOf(payload.size, 2))) }
+                        // Chrome treats a second close frame as a protocol error and hides the first one's code.
+                        if (!synchronized(monitor) { replaced }) runCatching { writeFrame(OP_CLOSE, payload.copyOf(minOf(payload.size, 2))) }
                         return "closed by client"
                     }
                     OP_PING -> writeFrame(OP_PONG, payload)
@@ -207,6 +228,9 @@ class WebSocketHub(
 
     companion object {
         const val PATH = "/ws"
+        /** Must match `WS_CLOSE_REPLACED` in the web client. */
+        const val CLOSE_REPLACED = 4001
+        private const val CLOSE_TIMEOUT_MS = 1_000L
         private const val VIDEO_CAPACITY = 4
         private const val AUDIO_CAPACITY = 32
         private const val CONTROL_CAPACITY = 64
