@@ -60,11 +60,8 @@ const PING_INTERVAL_MS = 2000;
 const CONNECT_TIMEOUT_MS = 8000;
 /** TCP does not report a vanished phone for minutes, so treat a silent WebSocket as closed. */
 const WS_SILENCE_TIMEOUT_MS = 8000;
-/** Close code and reason for "another page took over". Must match `WebSocketHub.CLOSE_REPLACED` and server.rs. */
+/** "Another page took over", as a WebSocket close code. WebTransport sends a `replaced` message instead. */
 const WS_CLOSE_REPLACED = 4001;
-const WT_CLOSE_REPLACED = "session_replaced";
-/** A stream error can arrive just before the session's close reason. */
-const CLOSE_REASON_GRACE_MS = 250;
 const JSON_OPEN_BRACE = 0x7b;
 
 export function isWebTransportSupported(): boolean {
@@ -377,7 +374,6 @@ export class TesmapsTransport {
 
       void wt.closed
         .then((info) => {
-          if (info?.reason === WT_CLOSE_REPLACED) return this.handleReplaced(gen);
           const reason = info?.reason ? `Closed: ${info.reason}` : "Session closed";
           this.handleSessionEnded(gen, reason);
         })
@@ -424,7 +420,7 @@ export class TesmapsTransport {
     } catch (err) {
       if (gen === this.generation) {
         const msg = err instanceof Error ? err.message : "Control stream read error";
-        window.setTimeout(() => this.handleSessionEnded(gen, msg), CLOSE_REASON_GRACE_MS);
+        this.handleSessionEnded(gen, msg);
       }
     } finally {
       try {
@@ -453,6 +449,11 @@ export class TesmapsTransport {
         seq: msg.seq,
         clientTsMs: typeof msg.clientTsMs === "number" ? msg.clientTsMs : Date.now()
       });
+      return;
+    }
+
+    if (msg.type === "replaced") {
+      this.handleReplaced(this.generation);
       return;
     }
 
@@ -558,6 +559,7 @@ export class TesmapsTransport {
 
   private handleSessionEnded(gen: number, reason: string): void {
     if (gen !== this.generation) return;
+    this.generation++; // Closing the session makes more of its promises settle; only the first reason counts.
     this.teardownActiveSession();
     this.callbacks.onDisconnected(reason);
 

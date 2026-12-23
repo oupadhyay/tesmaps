@@ -82,6 +82,10 @@ impl ServerParams {
     }
 }
 
+/// The web client stops reconnecting when it receives this.
+const REPLACED_JSON: &[u8] = br#"{"type":"replaced"}"#;
+const REPLACED_GRACE: Duration = Duration::from_millis(500);
+
 struct ActiveSession {
     id: u64,
     control_tx: mpsc::Sender<Vec<u8>>,
@@ -487,10 +491,16 @@ async fn handle_incoming_session(
         shared
             .total_dropped_video
             .fetch_add(old.video_queue.dropped_count(), Ordering::Relaxed);
-        let _ = old.cancel_tx.send(true);
         old.video_queue.close();
-        old.connection
-            .close(VarInt::from_u32(0), b"session_replaced");
+        // Chrome does not expose the QUIC close reason, so tell the old page first. Without this it would reconnect
+        // and take the stream back.
+        let _ = old.control_tx.try_send(REPLACED_JSON.to_vec());
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(REPLACED_GRACE, old.connection.closed()).await;
+            let _ = old.cancel_tx.send(true);
+            old.connection
+                .close(VarInt::from_u32(0), b"session_replaced");
+        });
         callbacks.on_client_disconnected("replaced by new client");
     }
 
@@ -876,7 +886,22 @@ mod tests {
             .expect("reconnect after epoch reload");
         assert_eq!(cb.connected.load(Ordering::SeqCst), 2);
 
-        conn2.close(VarInt::from_u32(0), b"done");
+        // A second page takes over: the first one is told why, and only then loses its connection.
+        let (mut send2, mut recv2) = conn2.open_bi().await.unwrap().await.unwrap();
+        write_control_frame(&mut send2, MSG_TYPE_CONTROL_JSON, ping_json)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let conn3 = client2_ep.connect(&url).await.expect("second page");
+        let (t3, p3) = read_control_frame(&mut recv2).await.unwrap().unwrap();
+        assert_eq!((t3, p3.as_slice()), (MSG_TYPE_CONTROL_JSON, REPLACED_JSON));
+        tokio::time::timeout(Duration::from_secs(2), conn2.closed())
+            .await
+            .expect("the replaced connection is closed");
+        assert_eq!(cb.connected.load(Ordering::SeqCst), 3);
+        assert_eq!(cb.disconnected.load(Ordering::SeqCst), 2);
+
+        conn3.close(VarInt::from_u32(0), b"done");
         server.stop_async().await;
     }
 
