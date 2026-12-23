@@ -19,6 +19,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.tesmaps.app.ui.SmokeTestScreen
 import com.tesmaps.app.ui.theme.TesmapsTheme
 import com.tesmaps.net.TesmapsVpnService
+import com.tesmaps.net.TransportMode
 import com.tesmaps.net.VirtualIpPreset
 
 class MainActivity : ComponentActivity() {
@@ -67,6 +68,7 @@ class MainActivity : ComponentActivity() {
                     onRegeneratePairingCode = ::handleRegeneratePairingCode,
                     onSelectVirtualIp = ::handleSelectVirtualIp,
                     onSelectVideoPreset = ::handleSelectVideoPreset,
+                    onSelectTransport = ::handleSelectTransport,
                     onChangeHfpPadding = ::handleChangeHfpPadding,
                     onTestWebAudio = {
                         SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_TEST_WEBAUDIO)
@@ -234,6 +236,14 @@ class MainActivity : ComponentActivity() {
             SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_UPDATE_VIDEO_PRESET) {
                 putExtra(SmokeTestForegroundService.EXTRA_VIDEO_PRESET, preset.id)
             }
+        }
+    }
+
+    private fun handleSelectTransport(mode: TransportMode) {
+        TesmapsRuntime.store(this).setTransportMode(mode)
+        TesmapsRuntime.updateState { it.copy(transportMode = mode) }
+        if (TesmapsRuntime.uiState.value.isServerRunning) {
+            SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_UPDATE_TRANSPORT)
         }
     }
 

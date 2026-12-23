@@ -15,6 +15,7 @@ pub struct VideoPacket {
 struct QueueState {
     packets: VecDeque<VideoPacket>,
     closed: bool,
+    waiting_for_keyframe: bool,
 }
 
 /// Bounded low-latency video frame queue with IDR (keyframe) prioritization.
@@ -25,7 +26,8 @@ struct QueueState {
 ///     frames first so the IDR jumps ahead with minimal latency (if still full of keyframes,
 ///     evicts the oldest keyframe).
 ///   - Incoming delta (`is_keyframe == false`): drops queued/incoming delta to keep latency
-///     strictly bounded without evicting any queued keyframe.
+///     strictly bounded without evicting any queued keyframe. Later deltas depend on the dropped
+///     one, so they are refused too until the next keyframe.
 pub struct VideoQueue {
     capacity: usize,
     state: Mutex<QueueState>,
@@ -41,6 +43,7 @@ impl VideoQueue {
             state: Mutex::new(QueueState {
                 packets: VecDeque::with_capacity(cap),
                 closed: false,
+                waiting_for_keyframe: false,
             }),
             notify: Notify::new(),
             dropped_frames: AtomicU64::new(0),
@@ -53,6 +56,20 @@ impl VideoQueue {
             Err(poisoned) => poisoned.into_inner(),
         };
         if guard.closed {
+            return false;
+        }
+
+        if is_keyframe {
+            if std::mem::take(&mut guard.waiting_for_keyframe) {
+                // The queued deltas are now stale and would only crowd out the frames after this IDR.
+                let before = guard.packets.len();
+                guard.packets.retain(|p| p.is_keyframe);
+                let removed = before - guard.packets.len();
+                self.dropped_frames
+                    .fetch_add(removed as u64, Ordering::Relaxed);
+            }
+        } else if guard.waiting_for_keyframe {
+            self.dropped_frames.fetch_add(1, Ordering::Relaxed);
             return false;
         }
 
@@ -74,6 +91,7 @@ impl VideoQueue {
             } else {
                 // Queue is full and incoming frame is a delta frame: drop it rather than
                 // evicting keyframes or corrupting an already-queued P-frame chain.
+                guard.waiting_for_keyframe = true;
                 self.dropped_frames.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
@@ -158,6 +176,22 @@ mod tests {
 
         assert_eq!(q.pop().await.unwrap().data, vec![10]);
         assert_eq!(q.pop().await.unwrap().data, vec![20]);
+    }
+
+    #[tokio::test]
+    async fn refuses_deltas_after_a_drop_until_the_next_keyframe() {
+        let q = VideoQueue::new(2);
+        assert!(q.push(vec![1], true));
+        assert!(q.push(vec![2], false));
+        assert!(!q.push(vec![3], false));
+        assert_eq!(q.pop().await.unwrap().data, vec![1]);
+        // There is room again, but frame 4 depends on the dropped frame 3.
+        assert!(!q.push(vec![4], false));
+        assert!(q.push(vec![5], true));
+        assert!(q.push(vec![6], false));
+        assert_eq!(q.dropped_count(), 3);
+        assert_eq!(q.pop().await.unwrap().data, vec![5]);
+        assert_eq!(q.pop().await.unwrap().data, vec![6]);
     }
 
     #[tokio::test]

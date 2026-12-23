@@ -47,6 +47,7 @@ import com.tesmaps.app.StageHealth
 import com.tesmaps.app.VideoPreset
 import com.tesmaps.app.ui.theme.TesmapsColors
 import com.tesmaps.audio.HfpScoAudioManager
+import com.tesmaps.net.TransportMode
 import com.tesmaps.net.VirtualIpPreset
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -59,6 +60,7 @@ fun SmokeTestScreen(
     onRegeneratePairingCode: () -> Unit,
     onSelectVirtualIp: (VirtualIpPreset) -> Unit,
     onSelectVideoPreset: (VideoPreset) -> Unit,
+    onSelectTransport: (TransportMode) -> Unit,
     onChangeHfpPadding: (Int) -> Unit,
     onTestWebAudio: () -> Unit,
     onTestHfpSco: () -> Unit,
@@ -108,10 +110,12 @@ fun SmokeTestScreen(
             ConfigCard(
                 virtualIpPreset = state.virtualIpPreset,
                 videoPreset = state.videoPreset,
+                transportMode = state.transportMode,
                 hfpPaddingMs = state.hfpPaddingMs,
                 isServerRunning = state.isServerRunning,
                 onSelectVirtualIp = onSelectVirtualIp,
                 onSelectVideoPreset = onSelectVideoPreset,
+                onSelectTransport = onSelectTransport,
                 onChangeHfpPadding = onChangeHfpPadding,
             )
 
@@ -325,6 +329,7 @@ private fun StatusStripCard(
         ) {
             StageChip(transportChipLabel, state.vpnStage)
             StageChip("WebTransport :4433", state.wtStage)
+            StageChip("Web + wss :8443", state.webStage)
             StageChip("Tesla Client", state.clientStage)
             StageChip("H.264 ${state.videoPreset.fps}fps", state.videoStage)
             StageChip("Audio/SCO", state.audioStage)
@@ -391,10 +396,12 @@ private fun StageChip(label: String, health: StageHealth) {
 private fun ConfigCard(
     virtualIpPreset: VirtualIpPreset,
     videoPreset: VideoPreset,
+    transportMode: TransportMode,
     hfpPaddingMs: Int,
     isServerRunning: Boolean,
     onSelectVirtualIp: (VirtualIpPreset) -> Unit,
     onSelectVideoPreset: (VideoPreset) -> Unit,
+    onSelectTransport: (TransportMode) -> Unit,
     onChangeHfpPadding: (Int) -> Unit,
 ) {
     HairlineCard {
@@ -430,6 +437,29 @@ private fun ConfigCard(
             modifier = Modifier.fillMaxWidth(),
             onClick = { onSelectVirtualIp(VirtualIpPreset.DIRECT_HOTSPOT) },
         )
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Text(
+            text = "Stream Transport (can change while running)",
+            color = TesmapsColors.TextSecondary,
+            fontSize = 12.sp,
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TransportMode.entries.forEach { mode ->
+                SegmentedOption(
+                    label = mode.label,
+                    selected = mode == transportMode,
+                    enabled = true,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onSelectTransport(mode) },
+                )
+            }
+        }
 
         Spacer(modifier = Modifier.height(12.dp))
 

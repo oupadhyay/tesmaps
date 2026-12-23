@@ -3,6 +3,7 @@ package com.tesmaps.app
 import android.content.Context
 import android.content.SharedPreferences
 import com.tesmaps.audio.HfpScoAudioManager
+import com.tesmaps.net.TransportMode
 import com.tesmaps.net.VirtualIpPreset
 import java.security.SecureRandom
 
@@ -69,6 +70,12 @@ class PairingStore(context: Context) {
         prefs.edit().putString(KEY_VIDEO_PRESET, preset.id).apply()
     }
 
+    fun getTransportMode(): TransportMode = TransportMode.fromId(prefs.getString(KEY_TRANSPORT, null))
+
+    fun setTransportMode(mode: TransportMode) {
+        prefs.edit().putString(KEY_TRANSPORT, mode.id).apply()
+    }
+
     fun getHfpPaddingMs(): Int =
         prefs.getInt(KEY_HFP_PADDING_MS, HfpScoAudioManager.DEFAULT_PADDING_MS)
             .coerceIn(HfpScoAudioManager.MIN_PADDING_MS, HfpScoAudioManager.MAX_PADDING_MS)
@@ -86,6 +93,7 @@ class PairingStore(context: Context) {
         private const val KEY_PAIRING_CODE = "pairing_code"
         private const val KEY_VIRTUAL_IP = "virtual_ip"
         private const val KEY_VIDEO_PRESET = "video_preset"
+        private const val KEY_TRANSPORT = "transport"
         private const val KEY_HFP_PADDING_MS = "hfp_padding_ms"
     }
 }

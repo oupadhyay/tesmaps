@@ -21,7 +21,9 @@ import com.tesmaps.audio.MicProbeManager
 import com.tesmaps.audio.SyntheticAudioGenerator
 import com.tesmaps.net.LocalWebServer
 import com.tesmaps.net.TesmapsVpnService
+import com.tesmaps.net.TransportMode
 import com.tesmaps.net.VirtualIpPreset
+import com.tesmaps.net.WebSocketHub
 import com.tesmaps.net.WebTransportBridge
 import com.tesmaps.net.WireFormat
 import com.tesmaps.telemetry.TelemetryRecorder
@@ -39,6 +41,7 @@ import kotlinx.serialization.json.put
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Phase 0 orchestrator Foreground Service (`connectedDevice|microphone`).
@@ -54,8 +57,19 @@ class SmokeTestForegroundService : Service() {
     private val wtHandle = AtomicLong(0L)
     private val clientConnected = AtomicBoolean(false)
     private val serverRunning = AtomicBoolean(false)
-    private val webServer = LocalWebServer { path ->
-        runCatching { assets.open("web/$path").use { it.readBytes() } }.getOrNull()
+    // The server that the current client connected through; it can differ from the selected mode during a switch.
+    private val activeLink = AtomicReference<TransportMode?>(null)
+    private val lastDropIdrMs = AtomicLong(0L)
+    private val webSockets = WebSocketHub(
+        callback = LinkCallback(TransportMode.WEBSOCKET),
+        log = { Log.d(TAG, it) },
+    ) { WebSocketHub.authToken(activePairingCode) }
+    private val webServer = LocalWebServer(log = { Log.d(TAG, it) }, webSockets = webSockets) { path ->
+        if (path == TransportMode.CONFIG_PATH) {
+            TesmapsRuntime.store(this).getTransportMode().configJson()
+        } else {
+            runCatching { assets.open("web/$path").use { it.readBytes() } }.getOrNull()
+        }
     }
 
     private lateinit var telemetry: TelemetryRecorder
@@ -93,18 +107,19 @@ class SmokeTestForegroundService : Service() {
     private var micJob: Job? = null
     private var isInForeground: Boolean = false
 
-    private val nativeCallback = object : WebTransportBridge.NativeCallback {
+    private inner class LinkCallback(private val link: TransportMode) : WebTransportBridge.NativeCallback {
         override fun onClientConnected(remoteAddr: String) {
-            Log.i(TAG, "Tesla client connected: $remoteAddr")
+            Log.i(TAG, "Tesla client connected over ${link.id}: $remoteAddr")
+            activeLink.set(link)
             clientConnected.set(true)
             telemetry.counters.clientConnected.set(1L)
-            telemetry.recordEvent("client_connected", remoteAddr)
+            telemetry.recordEvent("client_connected", "${link.id} $remoteAddr")
 
             TesmapsRuntime.updateState {
                 it.copy(
                     clientStage = StageHealth.OK,
                     clientAddress = remoteAddr,
-                    statusDetail = "Client connected: $remoteAddr",
+                    statusDetail = "Client connected over ${link.label}: $remoteAddr",
                 )
             }
             updateNotification("Tesla connected ($remoteAddr)")
@@ -137,10 +152,12 @@ class SmokeTestForegroundService : Service() {
         }
 
         override fun onClientDisconnected(reason: String) {
-            Log.i(TAG, "Tesla client disconnected: $reason")
+            Log.i(TAG, "Tesla client disconnected from ${link.id}: $reason")
+            // After a transport switch, the old link times out while the new one is already streaming.
+            if (!activeLink.compareAndSet(link, null)) return
             clientConnected.set(false)
             telemetry.counters.clientConnected.set(0L)
-            telemetry.recordEvent("client_disconnected", reason)
+            telemetry.recordEvent("client_disconnected", "${link.id} $reason")
 
             TesmapsRuntime.updateState {
                 it.copy(
@@ -293,6 +310,7 @@ class SmokeTestForegroundService : Service() {
                 )
                 updateHfpPadding(padMs)
             }
+            ACTION_UPDATE_TRANSPORT -> switchTransport()
             ACTION_FORCE_IDR -> {
                 encoder?.requestIdr()
                 telemetry.recordEvent("manual_idr", "Triggered from Android UI")
@@ -378,7 +396,7 @@ class SmokeTestForegroundService : Service() {
                 port = WT_PORT,
                 secret = activePairingCode,
                 virtualIp = activeTargetIp,
-                callback = nativeCallback,
+                callback = LinkCallback(TransportMode.WEBTRANSPORT),
             )
             wtHandle.set(handle)
             if (handle != 0L) {
@@ -419,6 +437,7 @@ class SmokeTestForegroundService : Service() {
             val identity = TesmapsRuntime.webIdentity(this)
             if (identity == null) {
                 telemetry.recordEvent("web_server", "no certificate installed")
+                TesmapsRuntime.updateState { it.copy(lastSmokeResult = "No web certificate: phone page and wss are off") }
                 return
             }
             check(!identity.isExpired()) { "certificate expired on ${identity.expiresAt}" }
@@ -427,16 +446,18 @@ class SmokeTestForegroundService : Service() {
         } catch (t: Throwable) {
             Log.e(TAG, "Web client server failed", t)
             telemetry.recordEvent("web_server_error", t.message)
-            TesmapsRuntime.updateState { it.copy(lastSmokeResult = "Web page server failed: ${t.message}") }
+            TesmapsRuntime.updateState { it.copy(webStage = StageHealth.ERROR, lastSmokeResult = "Web page server failed: ${t.message}") }
             return
         }
         telemetry.recordEvent("web_server", url)
+        TesmapsRuntime.updateState { it.copy(webStage = StageHealth.OK, targetUrl = url) }
     }
 
     private fun stopSmokeServer() {
         serverRunning.set(false)
         clientConnected.set(false)
         webServer.stop()
+        activeLink.set(null)
 
         webAudioJob?.cancel()
         hfpJob?.cancel()
@@ -465,6 +486,7 @@ class SmokeTestForegroundService : Service() {
                 isServerRunning = false,
                 vpnStage = StageHealth.OFF,
                 wtStage = StageHealth.OFF,
+                webStage = StageHealth.OFF,
                 clientStage = StageHealth.OFF,
                 videoStage = StageHealth.OFF,
                 audioStage = StageHealth.OFF,
@@ -498,10 +520,8 @@ class SmokeTestForegroundService : Service() {
             preset = preset,
             onEncodedWireFrame = { wireFrame, isKeyframe ->
                 telemetry.counters.videoFramesEncoded.incrementAndGet()
-                val handle = wtHandle.get()
-                if (handle != 0L && clientConnected.get()) {
-                    val sent = wtBridge.sendVideo(handle, wireFrame, isKeyframe)
-                    if (sent) {
+                if (clientConnected.get()) {
+                    if (sendVideo(wireFrame, isKeyframe)) {
                         telemetry.counters.videoFramesSent.incrementAndGet()
                         telemetry.counters.videoBytesSent.addAndGet(wireFrame.size.toLong())
                         if (isKeyframe) {
@@ -509,6 +529,7 @@ class SmokeTestForegroundService : Service() {
                         }
                     } else {
                         telemetry.counters.videoFramesDropped.incrementAndGet()
+                        requestIdrAfterDrop()
                     }
                 }
             },
@@ -524,6 +545,36 @@ class SmokeTestForegroundService : Service() {
             TesmapsRuntime.updateState {
                 it.copy(videoPreset = preset, videoStage = StageHealth.OK)
             }
+        }
+    }
+
+    private fun sendVideo(frame: ByteArray, isKeyframe: Boolean): Boolean = when (activeLink.get()) {
+        TransportMode.WEBSOCKET -> webSockets.sendVideo(frame, isKeyframe)
+        TransportMode.WEBTRANSPORT -> wtBridge.sendVideo(wtHandle.get(), frame, isKeyframe)
+        null -> false
+    }
+
+    private fun sendAudio(frame: ByteArray): Boolean = when (activeLink.get()) {
+        TransportMode.WEBSOCKET -> webSockets.sendAudio(frame)
+        TransportMode.WEBTRANSPORT -> wtBridge.sendAudio(wtHandle.get(), frame)
+        null -> false
+    }
+
+    /** A full send queue refuses frames until the next keyframe, so ask for one, at most twice a second. */
+    private fun requestIdrAfterDrop() {
+        val now = SystemClock.elapsedRealtime()
+        val last = lastDropIdrMs.get()
+        if (now - last >= DROP_IDR_INTERVAL_MS && lastDropIdrMs.compareAndSet(last, now)) encoder?.requestIdr()
+    }
+
+    /** Tells a connected client to reconnect. A client that lost its link reads the new mode on its next retry. */
+    private fun switchTransport() {
+        val mode = TesmapsRuntime.store(this).getTransportMode()
+        telemetry.recordEvent("transport_selected", mode.id)
+        if (activeLink.get() != mode) {
+            sendControlMessage(
+                WireFormat.ControlMessage.Config(width = null, height = null, fps = null, transport = mode.id)
+            )
         }
     }
 
@@ -609,9 +660,8 @@ class SmokeTestForegroundService : Service() {
     private fun runWebAudioTest(durationMs: Int = SyntheticAudioGenerator.DEFAULT_DURATION_MS) {
         if (webAudioJob?.isActive == true) return
         webAudioJob = serviceScope.launch {
-            val handle = wtHandle.get()
-            if (handle == 0L || !clientConnected.get()) {
-                val msg = "Test 3a skipped: no Tesla WebTransport client connected"
+            if (!clientConnected.get()) {
+                val msg = "Test 3a skipped: no Tesla client connected"
                 TesmapsRuntime.updateState { it.copy(lastSmokeResult = msg) }
                 telemetry.recordEvent("webaudio_test", msg)
                 return@launch
@@ -647,7 +697,7 @@ class SmokeTestForegroundService : Service() {
                         sampleOffset = offset,
                         sampleCount = count,
                     )
-                    if (wtBridge.sendAudio(handle, frame)) {
+                    if (sendAudio(frame)) {
                         telemetry.counters.audioFramesSent.incrementAndGet()
                         telemetry.counters.audioBytesSent.addAndGet(frame.size.toLong())
                         chunksSent++
@@ -900,10 +950,14 @@ class SmokeTestForegroundService : Service() {
     }
 
     private fun sendControlMessage(message: WireFormat.ControlMessage) {
-        val handle = wtHandle.get()
-        if (handle == 0L || !clientConnected.get()) return
+        if (!clientConnected.get()) return
         val bytes = WireFormat.encodeControlMessage(message)
-        if (wtBridge.sendControl(handle, bytes)) {
+        val sent = when (activeLink.get()) {
+            TransportMode.WEBSOCKET -> webSockets.sendControl(bytes)
+            TransportMode.WEBTRANSPORT -> wtBridge.sendControl(wtHandle.get(), bytes)
+            null -> false
+        }
+        if (sent) {
             telemetry.counters.controlMessagesSent.incrementAndGet()
         }
     }
@@ -1069,6 +1123,7 @@ class SmokeTestForegroundService : Service() {
         private const val TAG = "SmokeTestFgs"
         private const val CHANNEL_ID = "tesmaps_smoke_channel"
         private const val NOTIFICATION_ID = 4433
+        private const val DROP_IDR_INTERVAL_MS = 500L
         private const val WT_BIND_IP = "0.0.0.0"
         const val WT_PORT = 4433
 
@@ -1076,6 +1131,7 @@ class SmokeTestForegroundService : Service() {
         const val ACTION_STOP = "com.tesmaps.app.action.STOP"
         const val ACTION_UPDATE_VIDEO_PRESET = "com.tesmaps.app.action.UPDATE_VIDEO_PRESET"
         const val ACTION_UPDATE_HFP_PADDING = "com.tesmaps.app.action.UPDATE_HFP_PADDING"
+        const val ACTION_UPDATE_TRANSPORT = "com.tesmaps.app.action.UPDATE_TRANSPORT"
         const val ACTION_FORCE_IDR = "com.tesmaps.app.action.FORCE_IDR"
         const val ACTION_TEST_WEBAUDIO = "com.tesmaps.app.action.TEST_WEBAUDIO"
         const val ACTION_TEST_HFP_SCO = "com.tesmaps.app.action.TEST_HFP_SCO"

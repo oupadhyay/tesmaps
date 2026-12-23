@@ -14,11 +14,7 @@ class WebTransportBridge(
 ) {
 
     @Keep
-    interface NativeCallback {
-        fun onClientConnected(remoteAddr: String)
-        fun onClientDisconnected(reason: String)
-        fun onControlMessage(jsonUtf8: ByteArray)
-        fun onTouchEvent(touchBytes: ByteArray)
+    interface NativeCallback : ClientCallback {
         fun onServerError(message: String)
     }
 

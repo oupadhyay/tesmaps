@@ -9,6 +9,7 @@ import {
   decodeVideoPacket,
   encodeControlJson,
   encodeTouchFrame,
+  encodeTouchPayload,
   VIDEO_MAGIC,
   VideoStreamParser,
   type AudioPacket,
@@ -17,6 +18,7 @@ import {
   type TouchPointer,
   type VideoPacket
 } from "../protocol/wire.ts";
+import { fetchTransportMode, webSocketAuthToken, webSocketUrl, type TransportMode } from "./mode.ts";
 import { buildWebTransportUrl } from "./storage.ts";
 
 export type TransportState =
@@ -34,6 +36,7 @@ export interface TransportConfig {
 
 export interface TransportStatusInfo {
   state: TransportState;
+  mode: TransportMode;
   url: string;
   epoch: number | null;
   certHashHex: string | null;
@@ -54,6 +57,10 @@ export interface TransportCallbacks {
 
 const RECONNECT_DELAYS_MS = [1000, 1500, 2500, 4000, 5000] as const;
 const PING_INTERVAL_MS = 2000;
+const CONNECT_TIMEOUT_MS = 8000;
+/** TCP does not report a vanished phone for minutes, so treat a silent WebSocket as closed. */
+const WS_SILENCE_TIMEOUT_MS = 8000;
+const JSON_OPEN_BRACE = 0x7b;
 
 export function isWebTransportSupported(): boolean {
   return typeof globalThis.WebTransport === "function";
@@ -63,6 +70,10 @@ export class TesmapsTransport {
   private readonly callbacks: TransportCallbacks;
   private config: TransportConfig | null = null;
   private transport: WebTransportInstance | null = null;
+  private socket: WebSocket | null = null;
+  private lastSocketRxAt = 0;
+  private connectTimer: number | null = null;
+  private mode: TransportMode = "wt";
   private controlWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private writeChain: Promise<void> = Promise.resolve();
   private generation = 0;
@@ -75,6 +86,7 @@ export class TesmapsTransport {
 
   private status: TransportStatusInfo = {
     state: "disconnected",
+    mode: "wt",
     url: "",
     epoch: null,
     certHashHex: null,
@@ -92,7 +104,7 @@ export class TesmapsTransport {
   }
 
   isConnected(): boolean {
-    return this.status.state === "connected" && this.controlWriter !== null;
+    return this.status.state === "connected" && (this.controlWriter !== null || this.socket !== null);
   }
 
   connect(config: TransportConfig): void {
@@ -134,6 +146,7 @@ export class TesmapsTransport {
   }
 
   sendJson(msg: ControlJsonMessage): boolean {
+    if (this.socket) return this.sendOnSocket(new TextEncoder().encode(JSON.stringify(msg)));
     if (!this.controlWriter) return false;
     const bytes = encodeControlJson(msg);
     this.enqueueControlWrite(bytes);
@@ -145,9 +158,17 @@ export class TesmapsTransport {
     actionIndex: number,
     pointers: readonly TouchPointer[]
   ): boolean {
-    if (!this.controlWriter || pointers.length === 0) return false;
+    if (pointers.length === 0) return false;
+    if (this.socket) return this.sendOnSocket(encodeTouchPayload(action, actionIndex, pointers));
+    if (!this.controlWriter) return false;
     const bytes = encodeTouchFrame(action, actionIndex, pointers);
     this.enqueueControlWrite(bytes);
+    return true;
+  }
+
+  private sendOnSocket(payload: Uint8Array): boolean {
+    if (this.socket?.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(payload as Uint8Array<ArrayBuffer>);
     return true;
   }
 
@@ -177,6 +198,88 @@ export class TesmapsTransport {
       return;
     }
 
+    // Asked before every attempt, so a switch in the phone app also reaches a client that lost its link.
+    const selected = await fetchTransportMode();
+    if (gen !== this.generation) return;
+    if (selected) this.mode = selected;
+    // Only the phone's own page has a WebSocket endpoint to fall back to.
+    if (selected && !isWebTransportSupported()) this.mode = "ws";
+
+    if (this.mode === "ws") {
+      this.openWebSocket(gen, cfg);
+    } else {
+      await this.openWebTransport(gen, cfg);
+    }
+  }
+
+  private startConnectTimer(gen: number): void {
+    this.clearConnectTimer();
+    this.connectTimer = window.setTimeout(
+      () => this.handleSessionEnded(gen, "Connection timed out"),
+      CONNECT_TIMEOUT_MS
+    );
+  }
+
+  private openWebSocket(gen: number, cfg: TransportConfig): void {
+    const url = webSocketUrl(window.location);
+    this.emitStatus({
+      state: this.reconnectAttempt > 0 ? "reconnecting" : "connecting",
+      mode: "ws",
+      url,
+      epoch: null,
+      certHashHex: null,
+      detail:
+        this.reconnectAttempt > 0
+          ? `Reconnecting over TCP (attempt ${this.reconnectAttempt})...`
+          : `Connecting over TCP to ${window.location.host}...`,
+      rttMs: null,
+      reconnectAttempt: this.reconnectAttempt
+    });
+
+    const socket = new WebSocket(`${url}?auth=${webSocketAuthToken(cfg.secret)}`);
+    socket.binaryType = "arraybuffer";
+    this.socket = socket;
+    this.startConnectTimer(gen);
+    let opened = false;
+
+    socket.onopen = () => {
+      if (gen !== this.generation) return;
+      opened = true;
+      this.clearConnectTimer();
+      this.lastSocketRxAt = performance.now();
+      this.reconnectAttempt = 0;
+      this.emitStatus({
+        state: "connected",
+        detail: `Connected over TCP (${window.location.host})`,
+        reconnectAttempt: 0
+      });
+      this.startPingLoop(gen);
+      this.callbacks.onConnected();
+    };
+    socket.onmessage = (event: MessageEvent<ArrayBuffer>) => {
+      if (gen !== this.generation) return;
+      this.lastSocketRxAt = performance.now();
+      this.handleSocketPayload(new Uint8Array(event.data));
+    };
+    // The browser hides why a WebSocket failed; onclose always follows onerror.
+    socket.onclose = () =>
+      this.handleSessionEnded(
+        gen,
+        opened ? "TCP connection closed" : "TCP connection refused (check the pairing code)"
+      );
+  }
+
+  private handleSocketPayload(payload: Uint8Array): void {
+    try {
+      if (payload[0] === VIDEO_MAGIC) this.callbacks.onVideoPacket(decodeVideoPacket(payload));
+      else if (payload[0] === AUDIO_MAGIC) this.callbacks.onAudioPacket(decodeAudioPacket(payload));
+      else if (payload[0] === JSON_OPEN_BRACE) this.handleControlMessage(decodeControlJson(payload));
+    } catch {
+      // Ignore malformed packets
+    }
+  }
+
+  private async openWebTransport(gen: number, cfg: TransportConfig): Promise<void> {
     if (!isWebTransportSupported()) {
       this.autoReconnect = false;
       this.emitStatus({
@@ -202,6 +305,7 @@ export class TesmapsTransport {
 
     this.emitStatus({
       state: this.reconnectAttempt > 0 ? "reconnecting" : "connecting",
+      mode: "wt",
       url,
       epoch: certBundle.epoch,
       certHashHex: certBundle.current.sha256Hex,
@@ -229,6 +333,7 @@ export class TesmapsTransport {
     }
 
     this.transport = wt;
+    this.startConnectTimer(gen);
 
     try {
       await wt.ready;
@@ -243,6 +348,7 @@ export class TesmapsTransport {
         return;
       }
 
+      this.clearConnectTimer();
       this.controlWriter = bidi.writable.getWriter();
       this.writeChain = Promise.resolve();
       this.reconnectAttempt = 0;
@@ -342,6 +448,11 @@ export class TesmapsTransport {
       return;
     }
 
+    if (msg.type === "config" && (msg.transport === "ws" || msg.transport === "wt") && msg.transport !== this.mode) {
+      this.reconnect();
+      return;
+    }
+
     this.callbacks.onControlJson(msg);
   }
 
@@ -414,6 +525,10 @@ export class TesmapsTransport {
     this.pendingPings.clear();
     const sendPing = () => {
       if (gen !== this.generation || !this.isConnected()) return;
+      if (this.socket && performance.now() - this.lastSocketRxAt > WS_SILENCE_TIMEOUT_MS) {
+        this.handleSessionEnded(gen, "TCP connection went silent");
+        return;
+      }
       const seq = ++this.pingSeq;
       this.pendingPings.set(seq, performance.now());
       if (this.pendingPings.size > 16) {
@@ -462,7 +577,13 @@ export class TesmapsTransport {
 
   private teardownActiveSession(): void {
     this.clearPingTimer();
+    this.clearConnectTimer();
     this.pendingPings.clear();
+    if (this.socket) {
+      this.socket.onclose = null;
+      this.socket.close();
+      this.socket = null;
+    }
     if (this.controlWriter) {
       try {
         this.controlWriter.releaseLock();
@@ -481,6 +602,13 @@ export class TesmapsTransport {
     if (this.pingTimer !== null) {
       window.clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+  }
+
+  private clearConnectTimer(): void {
+    if (this.connectTimer !== null) {
+      window.clearTimeout(this.connectTimer);
+      this.connectTimer = null;
     }
   }
 

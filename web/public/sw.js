@@ -1,5 +1,5 @@
 /* tesmaps Phase 0 — Cache-first Service Worker scoped to ./ for 100% offline launch */
-const CACHE_NAME = "tesmaps-shell-v1";
+const CACHE_NAME = "tesmaps-shell-v2";
 const STATIC_PRECACHE_URLS = [
   "./",
   "./index.html",
@@ -67,6 +67,8 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+  // Live setting from the phone app: a cached copy would undo a transport switch.
+  if (url.pathname.endsWith("/transport.json")) return;
 
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {

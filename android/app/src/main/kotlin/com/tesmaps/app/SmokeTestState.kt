@@ -5,6 +5,7 @@ import com.tesmaps.audio.AudioMetrics
 import com.tesmaps.audio.HfpScoAudioManager
 import com.tesmaps.net.LocalIpDetector
 import com.tesmaps.net.TlsIdentity
+import com.tesmaps.net.TransportMode
 import com.tesmaps.net.VirtualIpPreset
 import com.tesmaps.net.WebTransportBridge
 import com.tesmaps.telemetry.TelemetryRecorder
@@ -34,6 +35,7 @@ data class SmokeTestUiState(
     val resolvedHostLabel: String = VirtualIpPreset.DEFAULT.ip,
     val showVpnRecoveryActions: Boolean = false,
     val videoPreset: VideoPreset = VideoPreset.DEFAULT,
+    val transportMode: TransportMode = TransportMode.WEBTRANSPORT,
     val hfpPaddingMs: Int = HfpScoAudioManager.DEFAULT_PADDING_MS,
     val isServerRunning: Boolean = false,
     val isNativeLibraryLoaded: Boolean = WebTransportBridge.isNativeLoaded,
@@ -42,6 +44,7 @@ data class SmokeTestUiState(
     // 5-stage live status strip
     val vpnStage: StageHealth = StageHealth.OFF,
     val wtStage: StageHealth = StageHealth.OFF,
+    val webStage: StageHealth = StageHealth.OFF,
     val clientStage: StageHealth = StageHealth.OFF,
     val videoStage: StageHealth = StageHealth.OFF,
     val audioStage: StageHealth = StageHealth.OFF,
@@ -111,6 +114,7 @@ object TesmapsRuntime {
                         resolvedHostIp = resolvedIp,
                         resolvedHostLabel = resolvedLabel,
                         videoPreset = video,
+                        transportMode = store.getTransportMode(),
                         hfpPaddingMs = pad,
                         isNativeLibraryLoaded = WebTransportBridge.isNativeLoaded,
                         certSummary = queryCertSummary(code, resolvedIp),

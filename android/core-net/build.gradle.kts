@@ -34,6 +34,7 @@ android {
 }
 
 dependencies {
+    api(project(":core-protocol"))
     implementation(libs.androidx.annotation)
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.core)

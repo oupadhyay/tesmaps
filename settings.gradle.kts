@@ -22,11 +22,13 @@ dependencyResolutionManagement {
 
 rootProject.name = "tesmaps"
 
+include(":core-protocol")
 include(":core-net")
 include(":core-audio")
 include(":core-telemetry")
 include(":app")
 
+project(":core-protocol").projectDir = file("android/core-protocol")
 project(":core-net").projectDir = file("android/core-net")
 project(":core-audio").projectDir = file("android/core-audio")
 project(":core-telemetry").projectDir = file("android/core-telemetry")

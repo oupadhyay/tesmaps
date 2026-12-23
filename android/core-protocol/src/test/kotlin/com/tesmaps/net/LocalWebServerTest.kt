@@ -15,7 +15,7 @@ import java.util.Base64
 
 class LocalWebServerTest {
 
-    private val server = LocalWebServer { path -> if (path == "index.html") "<p>hi</p>".toByteArray() else null }
+    private val server = LocalWebServer(webSockets = null) { path -> if (path == "index.html") "<p>hi</p>".toByteArray() else null }
 
     @Before
     fun start() = server.serve(ServerSocket(0, 50, InetAddress.getLoopbackAddress()))

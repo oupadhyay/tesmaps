@@ -169,6 +169,7 @@ object WireFormat {
             val videoPreset: String? = null,
             val virtualIp: String? = null,
             val hfpPaddingMs: Int? = null,
+            val transport: String? = null,
         ) : ControlMessage()
 
         data class IdrRequest(val reason: String? = null) : ControlMessage()
@@ -465,6 +466,7 @@ object WireFormat {
                 message.videoPreset?.let { put("videoPreset", it) }
                 message.virtualIp?.let { put("virtualIp", it) }
                 message.hfpPaddingMs?.let { put("hfpPaddingMs", it) }
+                message.transport?.let { put("transport", it) }
             }
             is ControlMessage.IdrRequest -> buildJsonObject {
                 put("type", "idr_request")
@@ -536,6 +538,7 @@ object WireFormat {
                 videoPreset = root["videoPreset"]?.jsonPrimitive?.content,
                 virtualIp = root["virtualIp"]?.jsonPrimitive?.content,
                 hfpPaddingMs = root["hfpPaddingMs"]?.jsonPrimitive?.intOrNull,
+                transport = root["transport"]?.jsonPrimitive?.content,
             )
             "idr_request" -> ControlMessage.IdrRequest(
                 reason = root["reason"]?.jsonPrimitive?.content,

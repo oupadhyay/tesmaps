@@ -1,0 +1,270 @@
+package com.tesmaps.net
+
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.Socket
+import java.security.MessageDigest
+import java.util.ArrayDeque
+import java.util.Base64
+import java.util.Locale
+
+/** Events from the connected browser. The WebTransport and WebSocket servers both report through this. */
+interface ClientCallback {
+    fun onClientConnected(remoteAddr: String)
+    fun onClientDisconnected(reason: String)
+    fun onControlMessage(jsonUtf8: ByteArray)
+    fun onTouchEvent(touchBytes: ByteArray)
+}
+
+/**
+ * TCP fallback for WebTransport: the same payloads over one WebSocket on the web page's own port.
+ *
+ * Each binary message is one [WireFormat] payload. Its first byte tells them apart: 0x01 video, 0x02 audio,
+ * 0x10 touch, `{` JSON. One client is active at a time; a new client replaces the old one.
+ */
+class WebSocketHub(
+    private val callback: ClientCallback,
+    private val log: (String) -> Unit = {},
+    private val token: () -> String?,
+) {
+    private val lock = Any()
+    private var active: Session? = null
+
+    fun sendVideo(frame: ByteArray, isKeyframe: Boolean): Boolean = current()?.offerVideo(frame, isKeyframe) ?: false
+    fun sendAudio(frame: ByteArray): Boolean = current()?.offer(frame, isAudio = true) ?: false
+    fun sendControl(jsonUtf8: ByteArray): Boolean = current()?.offer(jsonUtf8, isAudio = false) ?: false
+
+    fun disconnect(reason: String) {
+        val session = synchronized(lock) { active.also { active = null } } ?: return
+        session.close()
+        callback.onClientDisconnected(reason)
+    }
+
+    private fun current(): Session? = synchronized(lock) { active }
+
+    /** Completes the upgrade on [socket] and serves it until it closes. [raw] is the TCP socket below TLS. */
+    internal fun serve(raw: Socket, socket: Socket, input: InputStream, head: RequestHead) {
+        val out = BufferedOutputStream(socket.getOutputStream(), WRITE_BUFFER_BYTES)
+        val key = head.headers["sec-websocket-key"]
+        val status = when {
+            head.method != "GET" || head.headers["upgrade"]?.lowercase(Locale.ROOT) != "websocket" ||
+                head.headers["sec-websocket-version"] != "13" || key == null -> "400 Bad Request"
+            !isAuthorized(head.target) -> "403 Forbidden"
+            else -> null
+        }
+        if (status != null || key == null) {
+            log("websocket refused: $status")
+            out.write("HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            out.flush()
+            return
+        }
+        out.write(
+            (
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                    "Sec-WebSocket-Accept: ${acceptKey(key)}\r\n\r\n"
+                ).toByteArray(Charsets.US_ASCII),
+        )
+        out.flush()
+        raw.tcpNoDelay = true
+        // The browser pings every 2 s, so a silent socket is a dead one.
+        socket.soTimeout = IDLE_TIMEOUT_MS
+
+        val session = Session(raw, out)
+        val previous = synchronized(lock) { active.also { active = session } }
+        if (previous != null) {
+            previous.close()
+            callback.onClientDisconnected("replaced by new client")
+        }
+        callback.onClientConnected("${raw.inetAddress.hostAddress}:${raw.port}")
+        Thread(session::writeLoop, "tesmaps-ws-write").apply { isDaemon = true }.start()
+        val reason = try {
+            session.readLoop(DataInputStream(input))
+        } catch (t: Throwable) {
+            t.message ?: t.javaClass.simpleName
+        }
+        session.close()
+        val wasActive = synchronized(lock) { (active === session).also { if (it) active = null } }
+        if (wasActive) callback.onClientDisconnected(reason)
+    }
+
+    private fun isAuthorized(target: String): Boolean {
+        val expected = token() ?: return false
+        val given = target.substringAfter('?', "").split('&').firstOrNull { it.startsWith("auth=") }?.drop(5) ?: return false
+        return MessageDigest.isEqual(expected.toByteArray(), given.toByteArray())
+    }
+
+    private inner class Session(private val raw: Socket, private val out: OutputStream) {
+        // Guarded by [monitor].
+        private val monitor = Object()
+        private val control = ArrayDeque<ByteArray>()
+        private val audio = ArrayDeque<ByteArray>()
+        private val video = VideoBacklog(VIDEO_CAPACITY)
+        private var closed = false
+
+        fun offer(message: ByteArray, isAudio: Boolean): Boolean = synchronized(monitor) {
+            val queue = if (isAudio) audio else control
+            if (closed || queue.size >= if (isAudio) AUDIO_CAPACITY else CONTROL_CAPACITY) return false
+            queue.add(message)
+            monitor.notifyAll()
+            true
+        }
+
+        fun offerVideo(frame: ByteArray, isKeyframe: Boolean): Boolean = synchronized(monitor) {
+            if (closed || !video.offer(frame, isKeyframe)) return false
+            monitor.notifyAll()
+            true
+        }
+
+        /** Closes the TCP socket directly: closing TLS could block behind a stalled write. */
+        fun close() {
+            synchronized(monitor) {
+                closed = true
+                monitor.notifyAll()
+            }
+            runCatching { raw.close() }
+        }
+
+        fun writeLoop() {
+            try {
+                while (true) {
+                    val message = synchronized(monitor) {
+                        var next: ByteArray? = null
+                        while (!closed) {
+                            next = control.poll() ?: audio.poll() ?: video.poll()
+                            if (next != null) break
+                            monitor.wait()
+                        }
+                        next
+                    } ?: return
+                    writeFrame(OP_BINARY, message)
+                }
+            } catch (t: Throwable) {
+                log("websocket write ended: ${t.message}")
+                close()
+            }
+        }
+
+        private fun writeFrame(opcode: Int, payload: ByteArray) = synchronized(out) {
+            out.write(frameHeader(opcode, payload.size))
+            out.write(payload)
+            out.flush()
+        }
+
+        fun readLoop(input: DataInputStream): String {
+            var message = ByteArray(0)
+            var inMessage = false
+            while (true) {
+                val first = input.readUnsignedByte()
+                val second = input.readUnsignedByte()
+                if (second and 0x80 == 0) throw IOException("client frame is not masked")
+                val length = when (val short = second and 0x7F) {
+                    126 -> input.readUnsignedShort().toLong()
+                    127 -> input.readLong()
+                    else -> short.toLong()
+                }
+                if (length !in 0..MAX_MESSAGE_BYTES || message.size + length > MAX_MESSAGE_BYTES) {
+                    throw IOException("client message too large")
+                }
+                val mask = ByteArray(4).also(input::readFully)
+                val payload = ByteArray(length.toInt()).also(input::readFully)
+                for (i in payload.indices) payload[i] = (payload[i].toInt() xor mask[i and 3].toInt()).toByte()
+
+                when (val opcode = first and 0x0F) {
+                    OP_CLOSE -> {
+                        runCatching { writeFrame(OP_CLOSE, payload.copyOf(minOf(payload.size, 2))) }
+                        return "closed by client"
+                    }
+                    OP_PING -> writeFrame(OP_PONG, payload)
+                    OP_PONG -> Unit
+                    OP_CONTINUATION, OP_TEXT, OP_BINARY -> {
+                        if ((opcode == OP_CONTINUATION) != inMessage) throw IOException("bad fragmentation")
+                        message += payload
+                        inMessage = first and 0x80 == 0
+                        if (!inMessage) {
+                            dispatch(message)
+                            message = ByteArray(0)
+                        }
+                    }
+                    else -> throw IOException("unknown opcode $opcode")
+                }
+            }
+        }
+
+        private fun dispatch(message: ByteArray) {
+            if (synchronized(lock) { active !== this }) return
+            when (message.firstOrNull()?.toInt()) {
+                '{'.code -> callback.onControlMessage(message)
+                WireFormat.TYPE_TOUCH -> callback.onTouchEvent(message)
+                else -> log("ignored websocket message of ${message.size} bytes")
+            }
+        }
+    }
+
+    class RequestHead(val method: String, val target: String, val headers: Map<String, String>)
+
+    companion object {
+        const val PATH = "/ws"
+        private const val VIDEO_CAPACITY = 4
+        private const val AUDIO_CAPACITY = 32
+        private const val CONTROL_CAPACITY = 64
+        private const val MAX_MESSAGE_BYTES = 1L shl 20
+        private const val IDLE_TIMEOUT_MS = 20_000
+        private const val WRITE_BUFFER_BYTES = 256 * 1024
+        private const val OP_CONTINUATION = 0
+        private const val OP_TEXT = 1
+        private const val OP_BINARY = 2
+        private const val OP_CLOSE = 8
+        private const val OP_PING = 9
+        private const val OP_PONG = 10
+        private const val ACCEPT_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+        /** Proves that the browser knows the pairing code without sending the code itself. */
+        fun authToken(secret: String): String {
+            val normalized = secret.trim().uppercase(Locale.ROOT).replace(Regex("[^A-Z0-9]"), "")
+            return MessageDigest.getInstance("SHA-256")
+                .digest("tesmaps-ws-auth-v1|$normalized".toByteArray())
+                .joinToString("") { "%02x".format(it) }
+        }
+
+        internal fun acceptKey(key: String): String = Base64.getEncoder()
+            .encodeToString(MessageDigest.getInstance("SHA-1").digest((key + ACCEPT_GUID).toByteArray()))
+
+        internal fun frameHeader(opcode: Int, size: Int): ByteArray {
+            val first = (0x80 or opcode).toByte()
+            return when {
+                size < 126 -> byteArrayOf(first, size.toByte())
+                size <= 0xFFFF -> byteArrayOf(first, 126, (size shr 8).toByte(), size.toByte())
+                else -> byteArrayOf(
+                    first, 127, 0, 0, 0, 0,
+                    (size ushr 24).toByte(), (size ushr 16).toByte(), (size ushr 8).toByte(), size.toByte(),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Small frame backlog that never blocks the encoder. After it drops one delta frame, every later delta is
+ * undecodable, so it refuses them until the next keyframe. The caller should request that keyframe.
+ */
+internal class VideoBacklog(private val capacity: Int) {
+    private val frames = ArrayDeque<ByteArray>()
+    private var waitingForKeyframe = false
+
+    fun offer(frame: ByteArray, isKeyframe: Boolean): Boolean {
+        if (isKeyframe) {
+            if (frames.size >= capacity || waitingForKeyframe) frames.clear()
+            waitingForKeyframe = false
+        } else if (waitingForKeyframe || frames.size >= capacity) {
+            waitingForKeyframe = true
+            return false
+        }
+        frames.add(frame)
+        return true
+    }
+
+    fun poll(): ByteArray? = frames.poll()
+}

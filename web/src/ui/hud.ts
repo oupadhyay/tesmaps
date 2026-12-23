@@ -629,7 +629,7 @@ export class TesmapsHud {
 
     // Telemetry overlay rows
     const rttStr = transport.rttMs !== null ? `${transport.rttMs.toFixed(1)}ms` : "-";
-    this.telLinkVal.textContent = `${transport.state} · ${rttStr}`;
+    this.telLinkVal.textContent = `${transport.mode === "ws" ? "tcp" : "udp"} · ${transport.state} · ${rttStr}`;
 
     const dimStr = video.width > 0 ? `${video.width}x${video.height}` : "-";
     this.telVideoVal.textContent = `${dimStr} · ${video.rxFps}/${video.renderFps}fps · q:${video.decodeQueueSize} · drop:${video.droppedFrames} · ${video.renderer}`;
@@ -640,7 +640,9 @@ export class TesmapsHud {
     this.telCertVal.textContent =
       transport.epoch !== null && transport.certHashHex
         ? `ep:${transport.epoch} · ${transport.certHashHex.slice(0, 12)}`
-        : "unpaired";
+        : transport.mode === "ws"
+          ? "page TLS"
+          : "unpaired";
 
     this.telMarksVal.textContent =
       lastMark ? `${markCount} (last #${lastMark.id})` : "0";

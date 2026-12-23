@@ -115,6 +115,8 @@ export interface ConfigControlMessage extends ControlJsonBase {
   readonly height?: number;
   readonly fps?: number;
   readonly nightMode?: boolean;
+  /** Sent by the phone when the transport is switched in its app. */
+  readonly transport?: "wt" | "ws";
 }
 
 export interface IdrRequestMessage extends ControlJsonBase {
