@@ -28,7 +28,7 @@ Hardware under test:
 
 ---
 
-## Car Visit Order (one visit, about 45 min)
+## Car Visit Order (one visit)
 
 At home, do the preparation above once with a laptop on the Pixel hotspot in place of the car.
 
