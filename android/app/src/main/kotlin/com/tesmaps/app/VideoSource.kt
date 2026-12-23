@@ -1,0 +1,134 @@
+package com.tesmaps.app
+
+import com.tesmaps.aap.AapResolution
+import com.tesmaps.aap.AapSession
+import com.tesmaps.aap.AapVideoConfig
+import com.tesmaps.aap.HeadUnitIdentity
+import com.tesmaps.net.WireFormat
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+enum class VideoSourceKind(val id: String, val label: String) {
+    ANDROID_AUTO("android_auto", "Android Auto"),
+    TEST_PATTERN("test_pattern", "Test pattern");
+
+    companion object {
+        fun fromId(id: String?): VideoSourceKind = entries.firstOrNull { it.id == id } ?: TEST_PATTERN
+    }
+}
+
+/** Produces encoded wire frames for the browser and takes its touches. */
+interface VideoSource {
+    fun start(): Boolean
+    fun stop()
+    fun requestIdr()
+    fun onTouch(event: WireFormat.TouchEvent)
+}
+
+/**
+ * Android Auto on this phone, through its own head unit server. Reconnects by itself after an error, but not after
+ * the user leaves Android Auto from its screen.
+ */
+class AndroidAutoSource(
+    private val identityDir: File,
+    private val preset: VideoPreset,
+    private val onEncodedWireFrame: (wireFrame: ByteArray, isKeyframe: Boolean) -> Unit,
+    private val onStatus: (message: String, health: StageHealth) -> Unit,
+) : VideoSource {
+    private val stopped = CountDownLatch(1)
+    private val sequence = AtomicInteger()
+
+    @Volatile private var session: AapSession? = null
+
+    override fun start(): Boolean {
+        val identity = try {
+            HeadUnitIdentity.load(identityDir)
+        } catch (t: Throwable) {
+            onStatus("Head unit certificate is not usable: ${t.message}", StageHealth.ERROR)
+            return false
+        }
+        if (identity == null) {
+            onStatus("No head unit certificate. Run tools/fetch-aa-identity.ps1", StageHealth.ERROR)
+            return false
+        }
+        Thread({ run(identity) }, "tesmaps-aa-source").apply { isDaemon = true }.start()
+        return true
+    }
+
+    private fun run(identity: HeadUnitIdentity) {
+        // Android Auto serves one head unit at a time, so let an earlier source say goodbye first.
+        synchronized(turn) {
+            while (stopped.count > 0) {
+                if (!runSession(identity)) return
+                stopped.await(RETRY_MS, TimeUnit.MILLISECONDS)
+            }
+        }
+    }
+
+    /** Returns false if the session must not be retried. */
+    private fun runSession(identity: HeadUnitIdentity): Boolean {
+        val ended = CountDownLatch(1)
+        var retry = true
+        var videoSeen = false
+        val current = AapSession(
+            identity,
+            AapVideoConfig(if (preset == VideoPreset.P720_60) AapResolution.P720 else AapResolution.P1080, preset.fps),
+            object : AapSession.Listener {
+                override fun onStatus(message: String) {
+                    if (!videoSeen) onStatus(message, StageHealth.PENDING)
+                }
+
+                override fun onVideo(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean) {
+                    if (!videoSeen) {
+                        videoSeen = true
+                        onStatus("Android Auto is streaming", StageHealth.OK)
+                    }
+                    val frame = WireFormat.encodeVideoFrame(
+                        flags = if (isKeyframe) WireFormat.FLAG_VIDEO_KEYFRAME else 0,
+                        seq = sequence.getAndIncrement() and 0xFFFF,
+                        timestampUs = timestampUs,
+                        width = preset.width,
+                        height = preset.height,
+                        payload = annexB,
+                    )
+                    onEncodedWireFrame(frame, isKeyframe)
+                }
+
+                override fun onEnded(reason: String, byUser: Boolean) {
+                    retry = !byUser
+                    if (stopped.count > 0) {
+                        val next = if (byUser) "Tap Android Auto to start it again" else "Retrying"
+                        onStatus("$reason. $next", if (byUser) StageHealth.OFF else StageHealth.ERROR)
+                    }
+                    ended.countDown()
+                }
+            },
+        )
+        session = current
+        current.start()
+        if (stopped.count == 0L) current.stop() // stop() came before the session was published.
+        ended.await()
+        session = null
+        return retry
+    }
+
+    override fun stop() {
+        stopped.countDown()
+        session?.stop()
+    }
+
+    override fun requestIdr() {
+        session?.requestKeyframe()
+    }
+
+    override fun onTouch(event: WireFormat.TouchEvent) {
+        session?.sendTouch(event)
+    }
+
+    private companion object {
+        const val RETRY_MS = 5_000L
+        val turn = Any()
+    }
+}

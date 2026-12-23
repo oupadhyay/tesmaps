@@ -32,7 +32,7 @@ class AapSessionTest {
         override fun onVideo(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean) {
             frames.add(Triple(annexB, timestampUs, isKeyframe))
         }
-        override fun onEnded(reason: String) { events.add("ended: $reason") }
+        override fun onEnded(reason: String, byUser: Boolean) { events.add("ended: $reason${if (byUser) " (user)" else ""}") }
     }
     private val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
     private val session = AapSession(identity, AapVideoConfig(AapResolution.P720), listener, port = server.localPort)
@@ -167,7 +167,7 @@ class AapSessionTest {
         link.send(AapChannel.VIDEO, AapId.VIDEO_FOCUS_REQUEST, proto { int(2, 2).int(3, 2) })
         link.expect(0, AapId.BYEBYE_REQUEST)
         phone!!.close()
-        assertEquals("ended: closed from the Android Auto screen", waitFor("ended"))
+        assertEquals("ended: closed from the Android Auto screen (user)", waitFor("ended"))
     }
 
     @Test

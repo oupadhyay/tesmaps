@@ -36,6 +36,7 @@ data class SmokeTestUiState(
     val showVpnRecoveryActions: Boolean = false,
     val videoPreset: VideoPreset = VideoPreset.DEFAULT,
     val transportMode: TransportMode = TransportMode.WEBTRANSPORT,
+    val videoSource: VideoSourceKind = VideoSourceKind.TEST_PATTERN,
     val hfpPaddingMs: Int = HfpScoAudioManager.DEFAULT_PADDING_MS,
     val isServerRunning: Boolean = false,
     val isNativeLibraryLoaded: Boolean = WebTransportBridge.isNativeLoaded,
@@ -92,6 +93,9 @@ object TesmapsRuntime {
     /** Certificate for the phone-hosted page, installed by `tools/setup-web-cert.ps1`. */
     fun webIdentity(context: Context): TlsIdentity? = TlsIdentity.load(File(context.filesDir, "tls"))
 
+    /** Head unit certificate for Android Auto, installed by `tools/fetch-aa-identity.ps1`. */
+    fun headUnitIdentityDir(context: Context): File = File(context.filesDir, "headunit")
+
     fun webClientUrl(identity: TlsIdentity): String = "https://${identity.hostName}:$WEB_PORT/"
 
     fun ensureInitialized(context: Context) {
@@ -115,6 +119,7 @@ object TesmapsRuntime {
                         resolvedHostLabel = resolvedLabel,
                         videoPreset = video,
                         transportMode = store.getTransportMode(),
+                        videoSource = store.getVideoSource(),
                         hfpPaddingMs = pad,
                         isNativeLibraryLoaded = WebTransportBridge.isNativeLoaded,
                         certSummary = queryCertSummary(code, resolvedIp),

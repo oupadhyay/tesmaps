@@ -69,6 +69,7 @@ class MainActivity : ComponentActivity() {
                     onSelectVirtualIp = ::handleSelectVirtualIp,
                     onSelectVideoPreset = ::handleSelectVideoPreset,
                     onSelectTransport = ::handleSelectTransport,
+                    onSelectVideoSource = ::handleSelectVideoSource,
                     onChangeHfpPadding = ::handleChangeHfpPadding,
                     onTestWebAudio = {
                         SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_TEST_WEBAUDIO)
@@ -244,6 +245,14 @@ class MainActivity : ComponentActivity() {
         TesmapsRuntime.updateState { it.copy(transportMode = mode) }
         if (TesmapsRuntime.uiState.value.isServerRunning) {
             SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_UPDATE_TRANSPORT)
+        }
+    }
+
+    private fun handleSelectVideoSource(source: VideoSourceKind) {
+        TesmapsRuntime.store(this).setVideoSource(source)
+        TesmapsRuntime.updateState { it.copy(videoSource = source) }
+        if (TesmapsRuntime.uiState.value.isServerRunning) {
+            SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_UPDATE_VIDEO_SOURCE)
         }
     }
 

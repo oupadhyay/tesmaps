@@ -76,6 +76,12 @@ class PairingStore(context: Context) {
         prefs.edit().putString(KEY_TRANSPORT, mode.id).apply()
     }
 
+    fun getVideoSource(): VideoSourceKind = VideoSourceKind.fromId(prefs.getString(KEY_VIDEO_SOURCE, null))
+
+    fun setVideoSource(source: VideoSourceKind) {
+        prefs.edit().putString(KEY_VIDEO_SOURCE, source.id).apply()
+    }
+
     fun getHfpPaddingMs(): Int =
         prefs.getInt(KEY_HFP_PADDING_MS, HfpScoAudioManager.DEFAULT_PADDING_MS)
             .coerceIn(HfpScoAudioManager.MIN_PADDING_MS, HfpScoAudioManager.MAX_PADDING_MS)
@@ -94,6 +100,7 @@ class PairingStore(context: Context) {
         private const val KEY_VIRTUAL_IP = "virtual_ip"
         private const val KEY_VIDEO_PRESET = "video_preset"
         private const val KEY_TRANSPORT = "transport"
+        private const val KEY_VIDEO_SOURCE = "video_source"
         private const val KEY_HFP_PADDING_MS = "hfp_padding_ms"
     }
 }

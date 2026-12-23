@@ -30,8 +30,8 @@ class AapSession(
         /** One Annex-B access unit. A keyframe always starts with SPS and PPS. */
         fun onVideo(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean)
 
-        /** The last call of a session. */
-        fun onEnded(reason: String)
+        /** The last call of a session. [byUser] means that Android Auto was closed on purpose, not that it failed. */
+        fun onEnded(reason: String, byUser: Boolean)
     }
 
     private val sender = Executors.newSingleThreadScheduledExecutor { Thread(it, "tesmaps-aap-send").apply { isDaemon = true } }
@@ -39,6 +39,7 @@ class AapSession(
     @Volatile private var socket: Socket? = null
     @Volatile private var connection: AapConnection? = null
     @Volatile private var stopReason: String? = null
+    @Volatile private var closedByUser = false
     @Volatile private var ignoreNativeRequestsUntil = 0L
     private var lastFocusCycleMs = Long.MIN_VALUE / 2 // Guarded by this.
     @Volatile private var awaitingKeyframe = false
@@ -134,7 +135,7 @@ class AapSession(
         connection = null
         closeSocket()
         sender.shutdownNow()
-        listener.onEnded(stopReason ?: reason)
+        listener.onEnded(stopReason ?: reason, closedByUser)
     }
 
     private fun serve(): String {
@@ -210,6 +211,7 @@ class AapSession(
             }
             AapId.BYEBYE_REQUEST -> {
                 live.send(0, AapId.BYEBYE_RESPONSE, ByteArray(0))
+                closedByUser = true
                 return "Android Auto ended the session"
             }
             AapId.BYEBYE_RESPONSE -> return "stopped"
@@ -242,6 +244,7 @@ class AapSession(
                 val userLeft = request.int(2) == 2 && request.int(3) != 1 // native screen, not "phone screen off"
                 // The phone also sends this at startup and in answer to our own focus cycle.
                 if (userLeft && videoSeen && nowMs() > ignoreNativeRequestsUntil) {
+                    closedByUser = true
                     stop("closed from the Android Auto screen")
                 } else {
                     live.send(message.channel, AapId.VIDEO_FOCUS_NOTIFICATION, proto { int(1, 1).bool(2, false) })

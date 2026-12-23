@@ -8,10 +8,16 @@ publishes one that was issued to a JVC Kenwood head unit. This script downloads 
 stores the key as PKCS#8. It belongs to a third party: keep it out of git and use it only with your own phone.
 
 .EXAMPLE
-pwsh tools/fetch-aa-identity.ps1
+pwsh tools/fetch-aa-identity.ps1 -Install [-Serial <adb serial>]
 #>
 #Requires -Version 7
-param([string]$OutDir = (Join-Path $HOME '.tesmaps/headunit'))
+param(
+    [string]$OutDir = (Join-Path $HOME '.tesmaps/headunit'),
+    # Also copies the pair into the debug app on the connected phone.
+    [switch]$Install,
+    [string]$Serial,
+    [string]$Adb = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
+)
 
 $ErrorActionPreference = 'Stop'
 $source = 'https://raw.githubusercontent.com/opencardev/aasdk/9bf6adf933665dee26532201719fac14a047ccf1/cert'
@@ -33,3 +39,13 @@ $OutDir = (New-Item -ItemType Directory -Force $OutDir).FullName
 [IO.File]::WriteAllText((Join-Path $OutDir 'headunit.crt'), $cert.ExportCertificatePem())
 [IO.File]::WriteAllText((Join-Path $OutDir 'headunit.key'), $rsa.ExportPkcs8PrivateKeyPem())
 "Installed in $OutDir. Issuer: $($cert.Issuer). Valid until $($cert.NotAfter.ToString('yyyy-MM-dd'))."
+
+if ($Install) {
+    $device = if ($Serial) { @('-s', $Serial) } else { @() }
+    foreach ($file in 'headunit.crt', 'headunit.key') {
+        Get-Content -Raw (Join-Path $OutDir $file) |
+            & $Adb @device shell "run-as com.tesmaps.app sh -c 'umask 077; mkdir -p files/headunit && cat > files/headunit/$file'"
+        if ($LASTEXITCODE -ne 0) { throw "Could not install $file. Is the debug app installed?" }
+    }
+    'Installed in the app.'
+}

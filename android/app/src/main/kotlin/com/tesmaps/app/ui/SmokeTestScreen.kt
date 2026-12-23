@@ -45,6 +45,7 @@ import com.tesmaps.app.PairingCodeGenerator
 import com.tesmaps.app.SmokeTestUiState
 import com.tesmaps.app.StageHealth
 import com.tesmaps.app.VideoPreset
+import com.tesmaps.app.VideoSourceKind
 import com.tesmaps.app.ui.theme.TesmapsColors
 import com.tesmaps.audio.HfpScoAudioManager
 import com.tesmaps.net.TransportMode
@@ -61,6 +62,7 @@ fun SmokeTestScreen(
     onSelectVirtualIp: (VirtualIpPreset) -> Unit,
     onSelectVideoPreset: (VideoPreset) -> Unit,
     onSelectTransport: (TransportMode) -> Unit,
+    onSelectVideoSource: (VideoSourceKind) -> Unit,
     onChangeHfpPadding: (Int) -> Unit,
     onTestWebAudio: () -> Unit,
     onTestHfpSco: () -> Unit,
@@ -111,11 +113,13 @@ fun SmokeTestScreen(
                 virtualIpPreset = state.virtualIpPreset,
                 videoPreset = state.videoPreset,
                 transportMode = state.transportMode,
+                videoSource = state.videoSource,
                 hfpPaddingMs = state.hfpPaddingMs,
                 isServerRunning = state.isServerRunning,
                 onSelectVirtualIp = onSelectVirtualIp,
                 onSelectVideoPreset = onSelectVideoPreset,
                 onSelectTransport = onSelectTransport,
+                onSelectVideoSource = onSelectVideoSource,
                 onChangeHfpPadding = onChangeHfpPadding,
             )
 
@@ -331,7 +335,7 @@ private fun StatusStripCard(
             StageChip("WebTransport :4433", state.wtStage)
             StageChip("Web + wss :8443", state.webStage)
             StageChip("Tesla Client", state.clientStage)
-            StageChip("H.264 ${state.videoPreset.fps}fps", state.videoStage)
+            StageChip("${state.videoSource.label} ${state.videoPreset.label}", state.videoStage)
             StageChip("Audio/SCO", state.audioStage)
         }
         val detail = state.statusDetail
@@ -397,11 +401,13 @@ private fun ConfigCard(
     virtualIpPreset: VirtualIpPreset,
     videoPreset: VideoPreset,
     transportMode: TransportMode,
+    videoSource: VideoSourceKind,
     hfpPaddingMs: Int,
     isServerRunning: Boolean,
     onSelectVirtualIp: (VirtualIpPreset) -> Unit,
     onSelectVideoPreset: (VideoPreset) -> Unit,
     onSelectTransport: (TransportMode) -> Unit,
+    onSelectVideoSource: (VideoSourceKind) -> Unit,
     onChangeHfpPadding: (Int) -> Unit,
 ) {
     HairlineCard {
@@ -441,6 +447,29 @@ private fun ConfigCard(
         Spacer(modifier = Modifier.height(12.dp))
 
         Text(
+            text = "Video Source (can change while running)",
+            color = TesmapsColors.TextSecondary,
+            fontSize = 12.sp,
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            VideoSourceKind.entries.forEach { source ->
+                SegmentedOption(
+                    label = source.label,
+                    selected = source == videoSource,
+                    enabled = true,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onSelectVideoSource(source) },
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Text(
             text = "Stream Transport (can change while running)",
             color = TesmapsColors.TextSecondary,
             fontSize = 12.sp,
@@ -464,7 +493,7 @@ private fun ConfigCard(
         Spacer(modifier = Modifier.height(12.dp))
 
         Text(
-            text = "Synthetic Video Preset",
+            text = "Video Resolution",
             color = TesmapsColors.TextSecondary,
             fontSize = 12.sp,
         )

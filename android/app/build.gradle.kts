@@ -62,6 +62,7 @@ android {
 
 dependencies {
     implementation(project(":core-net"))
+    implementation(project(":core-aap"))
     implementation(project(":core-audio"))
     implementation(project(":core-telemetry"))
 

@@ -35,8 +35,9 @@ At home, do the preparation above once with a laptop on the Pixel hotspot in pla
 1. **Park, page**: open `https://<name>.duckdns.org:8443/` in the Tesla browser. If it does not load, note the browser error. `DNS_PROBE` or "not found" means the name did not resolve; a timeout means the Tesla cannot reach `169.254.77.1`.
 2. **Park, WebTransport**: in the app, set **Stream Transport** to WebTransport. Pair. HUD telemetry must show `udp · connected`. Do rows 1a, 2a-2c, 3a, 3b, 4a, 4b.
 3. **Park, wss**: set **Stream Transport** to the `wss` option while the stream runs. The page reconnects by itself and telemetry shows `tcp · connected`. Repeat 1a, 2a, 2c.
-4. **Drive**: a passenger operates the browser. Do rows 1b and 2a on WebTransport first. If the stream stops, switch to `wss` in the app and wait 10 s before touching the page.
-5. **Export**: download the browser report and export the JSONL before stopping the smoke server.
+4. **Park, Android Auto**: in Android Auto settings, open **⋮ > Start head unit server** (again after each phone reboot). In the app, set **Video Source** to Android Auto. Check the map, touch, and that guidance and music play over Bluetooth. This needs `tools/fetch-aa-identity.ps1 -Install` once.
+5. **Drive**: a passenger operates the browser. Do rows 1b and 2a on WebTransport first. If the stream stops, switch to `wss` in the app and wait 10 s before touching the page.
+6. **Export**: download the browser report and export the JSONL before stopping the smoke server.
 
 If neither transport connects but the page loads, export the logs and stop: the page server and `wss` share one port, so this result points to the pairing code or the app, not the network.
 

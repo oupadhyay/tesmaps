@@ -79,7 +79,7 @@ class SmokeTestForegroundService : Service() {
     private val encoderLock = Any()
 
     @Volatile
-    private var encoder: SyntheticH264Encoder? = null
+    private var encoder: VideoSource? = null
 
     @Volatile
     private var wakeLock: PowerManager.WakeLock? = null
@@ -236,7 +236,7 @@ class SmokeTestForegroundService : Service() {
             telemetry.counters.lastTouchYNorm.set(primary.yNorm.toLong())
             telemetry.counters.lastTouchAction.set(event.action.toLong())
 
-            encoder?.updateTouchOverlay(primary.xNorm, primary.yNorm, event.actionLabel)
+            encoder?.onTouch(event)
 
             val summary = String.format(
                 Locale.US,
@@ -311,6 +311,7 @@ class SmokeTestForegroundService : Service() {
                 updateHfpPadding(padMs)
             }
             ACTION_UPDATE_TRANSPORT -> switchTransport()
+            ACTION_UPDATE_VIDEO_SOURCE -> switchVideoSource()
             ACTION_FORCE_IDR -> {
                 encoder?.requestIdr()
                 telemetry.recordEvent("manual_idr", "Triggered from Android UI")
@@ -516,36 +517,51 @@ class SmokeTestForegroundService : Service() {
         telemetry.counters.videoHeight.set(preset.height.toLong())
         telemetry.counters.videoTargetFps.set(preset.fps.toLong())
 
-        val newEncoder = SyntheticH264Encoder(
-            preset = preset,
-            onEncodedWireFrame = { wireFrame, isKeyframe ->
-                telemetry.counters.videoFramesEncoded.incrementAndGet()
-                if (clientConnected.get()) {
-                    if (sendVideo(wireFrame, isKeyframe)) {
-                        telemetry.counters.videoFramesSent.incrementAndGet()
-                        telemetry.counters.videoBytesSent.addAndGet(wireFrame.size.toLong())
-                        if (isKeyframe) {
-                            telemetry.counters.videoKeyframesSent.incrementAndGet()
-                        }
-                    } else {
-                        telemetry.counters.videoFramesDropped.incrementAndGet()
-                        requestIdrAfterDrop()
-                    }
-                }
-            },
-            onError = { msg ->
-                telemetry.recordEvent("encoder_error", msg)
-                TesmapsRuntime.updateState {
-                    it.copy(videoStage = StageHealth.ERROR, statusDetail = msg)
-                }
-            },
-        )
-        if (newEncoder.start()) {
-            encoder = newEncoder
-            TesmapsRuntime.updateState {
-                it.copy(videoPreset = preset, videoStage = StageHealth.OK)
-            }
+        val kind = TesmapsRuntime.store(this).getVideoSource()
+        TesmapsRuntime.updateState { it.copy(videoPreset = preset, videoSource = kind, videoStage = StageHealth.PENDING) }
+        val source = when (kind) {
+            VideoSourceKind.TEST_PATTERN -> SyntheticH264Encoder(
+                preset = preset,
+                onEncodedWireFrame = ::onEncodedFrame,
+                onError = { msg ->
+                    telemetry.recordEvent("encoder_error", msg)
+                    TesmapsRuntime.updateState { it.copy(videoStage = StageHealth.ERROR, statusDetail = msg) }
+                },
+            )
+            VideoSourceKind.ANDROID_AUTO -> AndroidAutoSource(
+                identityDir = TesmapsRuntime.headUnitIdentityDir(this),
+                preset = preset,
+                onEncodedWireFrame = ::onEncodedFrame,
+                onStatus = { msg, health ->
+                    telemetry.recordEvent("android_auto", msg)
+                    TesmapsRuntime.updateState { it.copy(videoStage = health, statusDetail = msg) }
+                },
+            )
         }
+        encoder = source
+        if (!source.start()) {
+            encoder = null
+        } else if (kind == VideoSourceKind.TEST_PATTERN) {
+            TesmapsRuntime.updateState { it.copy(videoStage = StageHealth.OK) }
+        }
+    }
+
+    private fun onEncodedFrame(wireFrame: ByteArray, isKeyframe: Boolean) {
+        telemetry.counters.videoFramesEncoded.incrementAndGet()
+        if (!clientConnected.get()) return
+        if (sendVideo(wireFrame, isKeyframe)) {
+            telemetry.counters.videoFramesSent.incrementAndGet()
+            telemetry.counters.videoBytesSent.addAndGet(wireFrame.size.toLong())
+            if (isKeyframe) telemetry.counters.videoKeyframesSent.incrementAndGet()
+        } else {
+            telemetry.counters.videoFramesDropped.incrementAndGet()
+            requestIdrAfterDrop()
+        }
+    }
+
+    /** Also restarts Android Auto after the user closed it. */
+    private fun switchVideoSource() {
+        serviceScope.launch { startVideoEncoder(activeVideoPreset) }
     }
 
     private fun sendVideo(frame: ByteArray, isKeyframe: Boolean): Boolean = when (activeLink.get()) {
@@ -1132,6 +1148,7 @@ class SmokeTestForegroundService : Service() {
         const val ACTION_UPDATE_VIDEO_PRESET = "com.tesmaps.app.action.UPDATE_VIDEO_PRESET"
         const val ACTION_UPDATE_HFP_PADDING = "com.tesmaps.app.action.UPDATE_HFP_PADDING"
         const val ACTION_UPDATE_TRANSPORT = "com.tesmaps.app.action.UPDATE_TRANSPORT"
+        const val ACTION_UPDATE_VIDEO_SOURCE = "com.tesmaps.app.action.UPDATE_VIDEO_SOURCE"
         const val ACTION_FORCE_IDR = "com.tesmaps.app.action.FORCE_IDR"
         const val ACTION_TEST_WEBAUDIO = "com.tesmaps.app.action.TEST_WEBAUDIO"
         const val ACTION_TEST_HFP_SCO = "com.tesmaps.app.action.TEST_HFP_SCO"

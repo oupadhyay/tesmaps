@@ -30,7 +30,7 @@ class SyntheticH264Encoder(
     private val preset: VideoPreset,
     private val onEncodedWireFrame: (wireFrame: ByteArray, isKeyframe: Boolean) -> Unit,
     private val onError: (String) -> Unit,
-) {
+) : VideoSource {
     data class TouchOverlayPoint(
         val xNorm: Int,
         val yNorm: Int,
@@ -56,7 +56,7 @@ class SyntheticH264Encoder(
     private var renderThread: Thread? = null
     private var drainThread: Thread? = null
 
-    fun start(): Boolean {
+    override fun start(): Boolean {
         if (!running.compareAndSet(false, true)) return true
         return try {
             val encoder = configureEncoder(preset)
@@ -87,7 +87,7 @@ class SyntheticH264Encoder(
         }
     }
 
-    fun requestIdr() {
+    override fun requestIdr() {
         synchronized(codecLock) {
             val c = codec ?: return
             if (!running.get()) return
@@ -103,7 +103,12 @@ class SyntheticH264Encoder(
         }
     }
 
-    fun updateTouchOverlay(xNorm: Int, yNorm: Int, actionLabel: String) {
+    override fun onTouch(event: WireFormat.TouchEvent) {
+        val primary = event.pointers.getOrNull(event.actionIndex) ?: event.pointers.first()
+        updateTouchOverlay(primary.xNorm, primary.yNorm, event.actionLabel)
+    }
+
+    private fun updateTouchOverlay(xNorm: Int, yNorm: Int, actionLabel: String) {
         lastTouch.set(
             TouchOverlayPoint(
                 xNorm = xNorm,
@@ -114,7 +119,7 @@ class SyntheticH264Encoder(
         )
     }
 
-    fun stop() {
+    override fun stop() {
         if (!running.compareAndSet(true, false)) return
         renderThread?.interrupt()
         drainThread?.interrupt()

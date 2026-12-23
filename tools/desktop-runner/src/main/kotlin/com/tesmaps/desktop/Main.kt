@@ -149,7 +149,7 @@ private class AndroidAutoSource(
         object : AapSession.Listener {
             override fun onStatus(message: String) = println("android auto: $message")
             override fun onVideo(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean) = send(annexB, timestampUs, isKeyframe)
-            override fun onEnded(reason: String) {
+            override fun onEnded(reason: String, byUser: Boolean) {
                 println("android auto ended: $reason")
                 onEnded()
             }
