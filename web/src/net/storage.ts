@@ -1,13 +1,13 @@
 import { normalizeSecret, parseIpv4 } from "../crypto/cert.ts";
 import type { AudioMode, ThemeMode, VideoPreset } from "../protocol/wire.ts";
 
-export const DEFAULT_HOST = "9.9.0.1";
+export const DEFAULT_HOST = "169.254.77.1";
 export const DEFAULT_PORT = 4433;
 export const DEFAULT_AUDIO_MODE: AudioMode = "hfp";
 export const DEFAULT_VIDEO_PRESET: VideoPreset = "1080p60";
 export const DEFAULT_THEME_MODE: ThemeMode = "dark";
 
-export const HOST_PRESETS = ["9.9.0.1", "198.18.0.1", "169.254.77.1", "127.0.0.1"] as const;
+export const HOST_PRESETS = ["169.254.77.1", "9.9.0.1", "198.18.0.1", "127.0.0.1"] as const;
 
 const STORAGE_KEY = "tesmaps.phase0.settings.v1";
 

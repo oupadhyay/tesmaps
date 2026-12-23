@@ -5,8 +5,22 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+// Bundles the built web client (`pnpm build` in web/) so the phone can serve it.
+val webAssets = layout.buildDirectory.dir("generated/webAssets")
+val bundleWebClient by tasks.registering(Sync::class) {
+    val dist = rootProject.file("web/dist")
+    from(dist)
+    into(webAssets.map { it.dir("web") })
+    doFirst {
+        if (!dist.resolve("index.html").isFile) logger.warn("web/dist is missing: the APK will not contain the web client")
+    }
+}
+tasks.named("preBuild") { dependsOn(bundleWebClient) }
+
 android {
     namespace = "com.tesmaps.app"
+
+    sourceSets.getByName("main").assets.srcDir(webAssets)
     compileSdk = 35
 
     defaultConfig {

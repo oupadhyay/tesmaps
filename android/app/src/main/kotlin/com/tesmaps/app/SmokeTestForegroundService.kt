@@ -19,6 +19,7 @@ import androidx.core.app.ServiceCompat
 import com.tesmaps.audio.HfpScoAudioManager
 import com.tesmaps.audio.MicProbeManager
 import com.tesmaps.audio.SyntheticAudioGenerator
+import com.tesmaps.net.LocalWebServer
 import com.tesmaps.net.TesmapsVpnService
 import com.tesmaps.net.VirtualIpPreset
 import com.tesmaps.net.WebTransportBridge
@@ -53,6 +54,9 @@ class SmokeTestForegroundService : Service() {
     private val wtHandle = AtomicLong(0L)
     private val clientConnected = AtomicBoolean(false)
     private val serverRunning = AtomicBoolean(false)
+    private val webServer = LocalWebServer { path ->
+        runCatching { assets.open("web/$path").use { it.readBytes() } }.getOrNull()
+    }
 
     private lateinit var telemetry: TelemetryRecorder
     private lateinit var hfpScoManager: HfpScoAudioManager
@@ -368,6 +372,7 @@ class SmokeTestForegroundService : Service() {
             }
             if (!serverRunning.get()) return@launch
 
+            startWebClientServer()
             val handle = wtBridge.start(
                 bindIp = WT_BIND_IP,
                 port = WT_PORT,
@@ -408,9 +413,30 @@ class SmokeTestForegroundService : Service() {
         }
     }
 
+    /** Serves the web client over HTTPS when a certificate is installed; WebTransport works without it. */
+    private fun startWebClientServer() {
+        val url = try {
+            val identity = TesmapsRuntime.webIdentity(this)
+            if (identity == null) {
+                telemetry.recordEvent("web_server", "no certificate installed")
+                return
+            }
+            check(!identity.isExpired()) { "certificate expired on ${identity.expiresAt}" }
+            webServer.start(identity, activeTargetIp, TesmapsRuntime.WEB_PORT)
+            TesmapsRuntime.webClientUrl(identity)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Web client server failed", t)
+            telemetry.recordEvent("web_server_error", t.message)
+            TesmapsRuntime.updateState { it.copy(lastSmokeResult = "Web page server failed: ${t.message}") }
+            return
+        }
+        telemetry.recordEvent("web_server", url)
+    }
+
     private fun stopSmokeServer() {
         serverRunning.set(false)
         clientConnected.set(false)
+        webServer.stop()
 
         webAudioJob?.cancel()
         hfpJob?.cancel()

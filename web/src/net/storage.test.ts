@@ -45,7 +45,7 @@ describe("settings persistence and URL fragment overrides", () => {
     saveSettings(storage, {
       ...initial.settings,
       secret: "MYCODE99",
-      host: "9.9.0.1",
+      host: "169.254.77.1",
       port: 4433,
       videoPreset: "720p60"
     });

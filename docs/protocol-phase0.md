@@ -2,7 +2,7 @@
 
 Status: Locked for Phase 0 (Day-1 Hardware Smoke Test)
 Target: 2026 Tesla Model Y Premium (Juniper, MCU3 AMD Ryzen, Chromium 148) + Stock Pixel 9 Pro XL / Pixel 11 Pro Fold
-Transport: Static web client (`https://oupadhyay.github.io/tesmaps/`, offline Service Worker) connecting via WebTransport (QUIC/HTTP3) to `https://<ip>:<port>/wt` (default `https://9.9.0.1:4433/wt`, or direct Pixel hotspot IPv4 in No-VPN fallback mode).
+Transport: Static web client (served by the phone at `https://<name>.duckdns.org:8443/`, or `https://oupadhyay.github.io/tesmaps/` with local-network permission; offline Service Worker) connecting via WebTransport (QUIC/HTTP3) to `https://<ip>:<port>/wt` (default `https://169.254.77.1:4433/wt`, or direct Pixel hotspot IPv4 in No-VPN fallback mode).
 
 ---
 
@@ -69,8 +69,8 @@ Both the Rust WebTransport server (`native/tesmaps-cert`) and the browser client
 
 ## 2. WebTransport Stream Framing
 
-Endpoint: `https://<host>:<port>/wt` (default `https://9.9.0.1:4433/wt`).
-Why `9.9.0.1`? Chromium 147+ Local Network Access (LNA) classifies RFC 1918, `169.254.0.0/16`, `100.64.0.0/10`, and `198.18.0.0/15` as non-public (`kLocal`), triggering permission prompts from public origin `https://oupadhyay.github.io/tesmaps/`. Binding `VpnService` to `9.9.0.1/32` keeps both origin and endpoint in `kPublic` and avoids Tesla's in-Drive RFC 1918 block.
+Endpoint: `https://<host>:<port>/wt` (default `https://169.254.77.1:4433/wt`).
+Why `169.254.77.1`? Android drops LAN and hotspot packets sent to a `VpnService` address unless the address is link-local, and WebMirror's car tests found that the Tesla browser refuses RFC 1918 addresses. Chromium 147+ Local Network Access (LNA) counts `169.254.0.0/16` as local and requires permission when a public page connects to it, so the phone serves the page itself: local page to local endpoint needs no permission.
 
 ### 2.1 Control Bidirectional Stream (Client Opens on `transport.ready`)
 

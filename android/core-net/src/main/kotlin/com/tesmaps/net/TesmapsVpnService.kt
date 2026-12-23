@@ -13,7 +13,7 @@ import java.io.IOException
 
 /**
  * Local-only [VpnService] that binds a configurable non-RFC1918 IPv4 /32 address
- * (default `9.9.0.1`, presets `198.18.0.1` and `169.254.77.1`) with MTU 1500 and
+ * (default `169.254.77.1`, presets `9.9.0.1` and `198.18.0.1`) with MTU 1500 and
  * intentionally NO `0.0.0.0/0` default route so Pixel cellular data stays completely untouched.
  */
 class TesmapsVpnService : VpnService() {

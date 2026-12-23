@@ -5,25 +5,26 @@ Purpose: Validate every high-risk transport, decode, audio, mic, touch, and Driv
 Hardware under test:
 - Car: 2026 Tesla Model Y Premium (Juniper, MCU3 AMD Ryzen, Chromium 148)
 - Phone: Stock Pixel 9 Pro XL or Pixel 11 Pro Fold (Android 15/16/17, non-rooted)
-- Web Client: Static build deployed to `https://oupadhyay.github.io/tesmaps/` via `.github/workflows/pages.yml` (or local HTTPS dev host)
+- Web Client: Served by the phone at `https://<name>.duckdns.org:8443/` (certificate from `tools/setup-web-cert.ps1`). The GitHub Pages copy (`https://oupadhyay.github.io/tesmaps/`) works only if the browser grants local-network permission.
 
 ---
 
 ## Pre-Drive Preparation (Home Wi-Fi / Park)
 
 1. **Install & Launch Android Smoke App**:
-   - Install debug APK built from `android/` with `libtesmaps_wt.so` (`arm64-v8a`).
+   - Run `pnpm build` in `web/` first, then install the debug APK built from `android/` with `libtesmaps_wt.so` (`arm64-v8a`). The APK bundles `web/dist`.
+   - Run `tools/setup-web-cert.ps1` once, and again before the certificate expires.
    - Grant runtime permissions: `BLUETOOTH_CONNECT`, `RECORD_AUDIO`, `POST_NOTIFICATIONS`.
    - Confirm Pixel Bluetooth is paired to the Tesla for media + phone calls (HFP).
    - Enable Pixel Wi-Fi Hotspot (5 GHz preferred) and connect Tesla Wi-Fi to the Pixel hotspot with **"Remain connected in Drive"** checked.
 2. **Prime Offline Service Worker Cache (One-Time Online Load)**:
-   - While Tesla has connectivity (home Wi-Fi or Tesla cellular), open `https://oupadhyay.github.io/tesmaps/` in the Tesla browser.
+   - Start the smoke server (step 3). With the Tesla on the Pixel hotspot and mobile data on (needed for DNS), open `https://<name>.duckdns.org:8443/` in the Tesla browser.
    - Wait 3 seconds for `sw.js` to precache `index.html`, JS/CSS bundles, and `audio-worklet.js`.
-   - Switch Tesla Wi-Fi strictly to the Pixel hotspot (no external internet needed afterward) and reload `https://oupadhyay.github.io/tesmaps/` to confirm **offline launch succeeds**.
+   - Turn off mobile data on the Pixel and reload the page to confirm **offline launch succeeds**.
 3. **Pair Once**:
-   - In the Android app, leave Virtual IP at `9.9.0.1`, tap **Start Smoke Server**, accept the Android VPN prompt, and note the 8-character **Pairing Code** and cert SHA-256 prefix.
+   - In the Android app, leave Virtual IP at `169.254.77.1` (Android drops hotspot packets sent to `9.9.0.1` and `198.18.0.1`), tap **Start Smoke Server**, accept the Android VPN prompt, and note the 8-character **Pairing Code** and cert SHA-256 prefix.
    - If Android silently auto-cancels the VPN prompt (`DISALLOW_CONFIG_VPN` policy or another VPN app set as Always-on, even while disconnected), check the inline diagnostic message: either tap **Open VPN Settings** to disable Always-on VPN, or tap **Use Hotspot (No VPN)** to bind directly to the detected Pixel hotspot IPv4 address (`ap0`/`ap_br_*`/`wlan1`) without `VpnService`.
-   - In the Tesla browser pairing modal, enter the 8-character code and displayed host IP (`9.9.0.1:4433` in VPN mode, or the detected `<hotspot-ip>:4433` in Direct mode), confirm the SHA-256 prefix matches the Pixel screen, and tap **Save & Connect**.
+   - In the Tesla browser pairing modal, enter the 8-character code and displayed host IP (`169.254.77.1:4433` in VPN mode, or the detected `<hotspot-ip>:4433` in Direct mode), confirm the SHA-256 prefix matches the Pixel screen, and tap **Save & Connect**.
 
 ---
 
@@ -33,7 +34,7 @@ Enable **Telemetry** in the top-right HUD before running tests. Tap **Mark** bef
 
 | # | Test | Procedure | Pass Criteria | Fallback / Action on Fail |
 | :--- | :--- | :--- | :--- | :--- |
-| **1a** | **WebTransport in Park (LNA + Cert Hash)** | Connect to `https://9.9.0.1:4433/wt` in Park. | Green status dot, RTT `< 20 ms`, zero LNA permission prompt, cert hash accepted cleanly. | Try `198.18.0.1` or `169.254.77.1` preset to isolate LNA vs VPN routing; inspect browser error string in standby card. |
+| **1a** | **WebTransport in Park (LNA + Cert Hash)** | From the phone-hosted page, connect to `https://169.254.77.1:4433/wt` in Park. | Green status dot, RTT `< 20 ms`, zero LNA permission prompt, cert hash accepted cleanly. | If the page does not load, check DNS and the certificate. If the page loads but the stream does not, inspect the browser error string in the standby card. |
 | **1b** | **WebTransport in Drive (UDP 4433)** | Shift into Drive and drive a short loop (5 min) while watching Telemetry overlay. | Connection stays alive in Drive, UDP `:4433` not blocked, RTT stable, reconnects cleanly after Wi-Fi toggle. | If Juniper blocks UDP `:4433` or cross-origin WebTransport in Drive, pivot to Option B/C (`wss://` TCP `:8443`). |
 | **2a** | **H.264 1080p60 WebCodecs + WebGL2** | Observe moving bar + frame counter at `1080p60` in Park and Drive. | `renderFps` ~58-60 fps, `renderer: webgl2`, `decodeQueueSize <= 2`, zero stutter or growing memory over 10 min. | Toggle `720p60` in HUD to verify resolution switching and thermal/CPU headroom. |
 | **2b** | **IDR Keyframe Recovery** | Tap **IDR** in HUD (and toggle Wi-Fi briefly). | Stream recovers within `< 500 ms` with no stuck/corrupted macroblocks. | Verify Android `SyntheticH264Encoder` prepends SPS/PPS on every IDR. |

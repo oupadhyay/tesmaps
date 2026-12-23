@@ -4,6 +4,7 @@ import android.content.Context
 import com.tesmaps.audio.AudioMetrics
 import com.tesmaps.audio.HfpScoAudioManager
 import com.tesmaps.net.LocalIpDetector
+import com.tesmaps.net.TlsIdentity
 import com.tesmaps.net.VirtualIpPreset
 import com.tesmaps.net.WebTransportBridge
 import com.tesmaps.telemetry.TelemetryRecorder
@@ -16,6 +17,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import java.io.File
 
 enum class StageHealth {
     OFF,
@@ -82,6 +84,13 @@ object TesmapsRuntime {
 
     private val initLock = Any()
 
+    const val WEB_PORT = 8443
+
+    /** Certificate for the phone-hosted page, installed by `tools/setup-web-cert.ps1`. */
+    fun webIdentity(context: Context): TlsIdentity? = TlsIdentity.load(File(context.filesDir, "tls"))
+
+    fun webClientUrl(identity: TlsIdentity): String = "https://${identity.hostName}:$WEB_PORT/"
+
     fun ensureInitialized(context: Context) {
         if (pairingStore != null && telemetryRecorder != null) return
         synchronized(initLock) {
@@ -93,8 +102,10 @@ object TesmapsRuntime {
                 val video = store.getVideoPreset()
                 val pad = store.getHfpPaddingMs()
                 val (resolvedIp, resolvedLabel) = resolveHostForPreset(ip)
+                val webUrl = runCatching { webIdentity(context)?.let(::webClientUrl) }.getOrNull()
                 _uiState.update {
                     it.copy(
+                        targetUrl = webUrl ?: it.targetUrl,
                         pairingCode = code,
                         virtualIpPreset = ip,
                         resolvedHostIp = resolvedIp,

@@ -668,7 +668,7 @@ export class TesmapsHud {
     }
     if (!isValidIpv4(host)) {
       this.certPreviewEpoch.textContent = "Cert SHA-256 preview";
-      this.certPreviewHash.textContent = "Enter a valid IPv4 host (e.g. 9.9.0.1)";
+      this.certPreviewHash.textContent = "Enter a valid IPv4 host (e.g. 169.254.77.1)";
       return;
     }
     try {
@@ -691,7 +691,7 @@ export class TesmapsHud {
       return;
     }
     if (!isValidIpv4(host)) {
-      this.modalError.textContent = "Host must be a valid IPv4 address (e.g. 9.9.0.1).";
+      this.modalError.textContent = "Host must be a valid IPv4 address (e.g. 169.254.77.1).";
       return;
     }
     if (!isValidPort(port)) {

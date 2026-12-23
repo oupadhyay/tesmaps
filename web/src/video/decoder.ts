@@ -59,6 +59,12 @@ void main() {
 
 const IDR_THROTTLE_MS = 500;
 
+/**
+ * Decode backlog (200 ms at 60 fps) tolerated before skipping to the next keyframe. Frames held up by Wi-Fi arrive
+ * together and decode faster than real time; dropping one delta frame would discard every frame up to the next IDR.
+ */
+export const MAX_DECODE_QUEUE = 12;
+
 export function isWebCodecsSupported(): boolean {
   return (
     typeof globalThis.VideoDecoder === "function" &&
@@ -99,7 +105,7 @@ export class VideoPipeline {
 
   private waitingForKeyframe = true;
   private cachedSpsPps: Uint8Array | null = null;
-  private lastIdrReqAt = 0;
+  private lastIdrReqAt = Number.NEGATIVE_INFINITY;
   private videoWidth = 0;
   private videoHeight = 0;
   private hasActiveFrame = false;
@@ -291,11 +297,11 @@ export class VideoPipeline {
       return;
     }
 
-    // Drop delta frames if decoder queue backs up (>2) to preserve low latency
-    if (!pkt.isKeyframe && this.decoder.decodeQueueSize > 2) {
+    // Drop delta frames only when the decoder is falling behind, to keep latency bounded
+    if (!pkt.isKeyframe && this.decoder.decodeQueueSize > MAX_DECODE_QUEUE) {
       this.droppedFrames++;
       this.waitingForKeyframe = true;
-      this.requestIdrThrottled("decode_queue_gt_2");
+      this.requestIdrThrottled("decode_queue_overflow");
       return;
     }
 
