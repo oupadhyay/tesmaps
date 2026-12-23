@@ -1,0 +1,304 @@
+package com.tesmaps.aap
+
+import com.tesmaps.net.AnnexBHelper
+import com.tesmaps.net.WireFormat
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+
+/**
+ * Head unit side of one Android Auto session, against Android Auto's own developer "head unit server".
+ *
+ * That server serves one connection at a time and can stop answering if a connection dies without a goodbye,
+ * so never probe the port, and always end a session with [stop].
+ *
+ * Protocol references (GPL-3.0): opencardev/aasdk, YegorkaPomidorka/headswap, MohammedEl-sayedAhmed/Hopscreen.
+ */
+class AapSession(
+    private val identity: HeadUnitIdentity,
+    private val video: AapVideoConfig,
+    private val listener: Listener,
+    private val host: String = "127.0.0.1",
+    private val port: Int = 5277,
+) {
+    /** Called on the session thread. */
+    interface Listener {
+        fun onStatus(message: String)
+
+        /** One Annex-B access unit. A keyframe always starts with SPS and PPS. */
+        fun onVideo(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean)
+
+        /** The last call of a session. */
+        fun onEnded(reason: String)
+    }
+
+    private val sender = Executors.newSingleThreadScheduledExecutor { Thread(it, "tesmaps-aap-send").apply { isDaemon = true } }
+
+    @Volatile private var socket: Socket? = null
+    @Volatile private var connection: AapConnection? = null
+    @Volatile private var stopReason: String? = null
+    @Volatile private var ignoreNativeRequestsUntil = 0L
+    private var lastFocusCycleMs = Long.MIN_VALUE / 2 // Guarded by this.
+    private var codecConfig = ByteArray(0)
+    private var videoSeen = false
+    private val mediaSessions = HashMap<Int, Int>()
+
+    fun start() {
+        Thread(::run, "tesmaps-aap").apply { isDaemon = true }.start()
+    }
+
+    /** Says goodbye first, so that the head unit server accepts the next connection. */
+    fun stop(reason: String = "stopped") {
+        if (stopReason != null) return
+        stopReason = reason
+        val live = connection
+        runCatching {
+            if (live != null) sender.execute { runCatching { live.send(0, AapId.BYEBYE_REQUEST, proto { int(1, 1) }) } }
+            // The phone's answer normally ends the read loop before this.
+            sender.schedule({ closeSocket() }, if (live != null) GOODBYE_TIMEOUT_MS else 0, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    /** Coordinates are 0..65535 across the picture, as the browser sends them. */
+    fun sendTouch(event: WireFormat.TouchEvent) {
+        val action = when (event.action) {
+            WireFormat.TOUCH_ACTION_DOWN -> 0
+            WireFormat.TOUCH_ACTION_UP, WireFormat.TOUCH_ACTION_CANCEL -> 1
+            WireFormat.TOUCH_ACTION_MOVE -> 2
+            WireFormat.TOUCH_ACTION_POINTER_DOWN -> 5
+            WireFormat.TOUCH_ACTION_POINTER_UP -> 6
+            else -> return
+        }
+        val timestampNs = System.nanoTime()
+        sendLater(AapChannel.INPUT, AapId.INPUT_REPORT) {
+            int(1, timestampNs)
+            message(3) {
+                for (pointer in event.pointers) {
+                    message(1) {
+                        int(1, scale(pointer.xNorm, video.resolution.width))
+                        int(2, scale(pointer.yNorm, video.resolution.height))
+                        int(3, pointer.pointerId)
+                    }
+                }
+                int(2, event.actionIndex)
+                int(3, action)
+            }
+        }
+    }
+
+    /**
+     * AAP has no keyframe request, and Android Auto sends keyframes only every 35-55 s. Giving the screen back and
+     * taking it again restarts the video stream, which begins with a keyframe after about half a second.
+     */
+    fun requestKeyframe() {
+        if (!videoSeen) return
+        val now = nowMs()
+        synchronized(this) {
+            if (now - lastFocusCycleMs < FOCUS_CYCLE_INTERVAL_MS) return
+            lastFocusCycleMs = now
+        }
+        ignoreNativeRequestsUntil = now + FOCUS_CYCLE_GAP_MS + 2_000
+        sendLater(AapChannel.VIDEO, AapId.VIDEO_FOCUS_NOTIFICATION) { int(1, 2).bool(2, false) }
+        sendLater(AapChannel.VIDEO, AapId.VIDEO_FOCUS_NOTIFICATION, FOCUS_CYCLE_GAP_MS) { int(1, 1).bool(2, true) }
+    }
+
+    private fun scale(norm: Int, size: Int): Int = (norm.coerceIn(0, 65535).toLong() * (size - 1) / 65535).toInt()
+    private fun nowMs() = System.nanoTime() / 1_000_000
+
+    private fun sendLater(channel: Int, id: Int, delayMs: Long = 0, build: ProtoWriter.() -> Unit) {
+        val live = connection ?: return
+        try {
+            sender.schedule({ runCatching { live.send(channel, id, proto(build)) } }, delayMs, TimeUnit.MILLISECONDS)
+        } catch (_: RejectedExecutionException) {
+            // The session just ended.
+        }
+    }
+
+    private fun closeSocket() {
+        runCatching { socket?.close() }
+    }
+
+    private fun run() {
+        var reason: String
+        try {
+            reason = serve()
+        } catch (t: Throwable) {
+            reason = t.message ?: t.javaClass.simpleName
+        }
+        connection = null
+        closeSocket()
+        sender.shutdownNow()
+        listener.onEnded(stopReason ?: reason)
+    }
+
+    private fun serve(): String {
+        val tcp = Socket().also { socket = it }
+        tcp.tcpNoDelay = true
+        listener.onStatus("Connecting to Android Auto")
+        try {
+            tcp.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+        } catch (t: java.io.IOException) {
+            return "Android Auto's head unit server is not running (${t.message})"
+        }
+        if (stopReason != null) return "stopped"
+        tcp.soTimeout = READ_TIMEOUT_MS
+
+        val live = AapConnection(identity.engine(), tcp.getInputStream(), tcp.getOutputStream())
+        live.sendPlain(AapId.VERSION_REQUEST, AapConnection.u16(1) + AapConnection.u16(6))
+        val version = try {
+            live.receive()
+        } catch (_: java.net.SocketTimeoutException) {
+            return "Android Auto does not answer. Stop and start its head unit server"
+        } catch (_: java.io.EOFException) {
+            // `adb forward` accepts the connection even when nothing listens on the phone.
+            return "Android Auto's head unit server closed the connection. Is it running?"
+        }
+        if (version.id != AapId.VERSION_RESPONSE || version.body.size < 6) return "unexpected reply ${version.id} to the version request"
+        fun u16(at: Int) = ((version.body[at].toInt() and 0xFF) shl 8) or (version.body[at + 1].toInt() and 0xFF)
+        if (u16(4) != 0) return "Android Auto refused protocol 1.6 (status ${u16(4)})"
+        listener.onStatus("Android Auto protocol ${u16(0)}.${u16(2)}")
+
+        live.handshake()
+        live.sendPlain(AapId.AUTH_COMPLETE, proto { int(1, 0) })
+        listener.onStatus("Secure link ready")
+        connection = live
+
+        while (true) {
+            val message = live.receive()
+            val end = if (message.id == AapId.CHANNEL_OPEN_REQUEST && message.channel != 0) {
+                live.send(message.channel, AapId.CHANNEL_OPEN_RESPONSE, proto { int(1, 0) }, control = true)
+                null
+            } else {
+                when (message.channel) {
+                    AapConnection.CONTROL_CHANNEL -> onControl(live, message)
+                    AapChannel.VIDEO, AapChannel.SYSTEM_AUDIO -> onMedia(live, message)
+                    AapChannel.MICROPHONE -> onMicrophone(live, message)
+                    AapChannel.SENSOR -> onSensor(live, message)
+                    AapChannel.INPUT -> onInput(live, message)
+                    else -> null
+                }
+            }
+            if (end != null) return end
+        }
+    }
+
+    /** Returns the reason if the session is over. */
+    private fun onControl(live: AapConnection, message: AapMessage): String? {
+        val body = message.body
+        when (message.id) {
+            AapId.SERVICE_DISCOVERY_REQUEST -> {
+                listener.onStatus("Android Auto is starting")
+                live.send(0, AapId.SERVICE_DISCOVERY_RESPONSE, serviceDiscoveryResponse(video))
+            }
+            AapId.PING_REQUEST ->
+                live.send(0, AapId.PING_RESPONSE, proto { int(1, ProtoMessage.parse(body).long(1) ?: 0L) })
+            AapId.NAV_FOCUS_REQUEST -> live.send(0, AapId.NAV_FOCUS_NOTIFICATION, proto { int(1, 2) })
+            AapId.AUDIO_FOCUS_REQUEST -> {
+                val state = when (ProtoMessage.parse(body).int(1)) {
+                    2 -> 2 // transient
+                    3 -> 7 // transient, guidance only
+                    4 -> 3 // release: loss
+                    else -> 1
+                }
+                live.send(0, AapId.AUDIO_FOCUS_NOTIFICATION, proto { int(1, state) })
+            }
+            AapId.BYEBYE_REQUEST -> {
+                live.send(0, AapId.BYEBYE_RESPONSE, ByteArray(0))
+                return "Android Auto ended the session"
+            }
+            AapId.BYEBYE_RESPONSE -> return "stopped"
+        }
+        return null
+    }
+
+    private fun onMedia(live: AapConnection, message: AapMessage): String? {
+        val isVideo = message.channel == AapChannel.VIDEO
+        when (message.id) {
+            AapId.MEDIA_SETUP -> {
+                live.send(message.channel, AapId.MEDIA_CONFIG, proto {
+                    int(1, 2) // ready
+                    int(2, if (isVideo) VIDEO_WINDOW else AUDIO_WINDOW)
+                    int(3, 0)
+                })
+                if (isVideo) live.send(message.channel, AapId.VIDEO_FOCUS_NOTIFICATION, proto { int(1, 1).bool(2, true) })
+            }
+            AapId.MEDIA_START -> mediaSessions[message.channel] = ProtoMessage.parse(message.body).int(1) ?: 0
+            AapId.MEDIA_CODEC_CONFIG -> {
+                if (isVideo) codecConfig = message.body
+                acknowledge(live, message.channel)
+            }
+            AapId.MEDIA_DATA -> {
+                if (isVideo && message.body.size > 8) onVideoFrame(message.body)
+                acknowledge(live, message.channel)
+            }
+            AapId.VIDEO_FOCUS_REQUEST -> {
+                val request = ProtoMessage.parse(message.body)
+                val userLeft = request.int(2) == 2 && request.int(3) != 1 // native screen, not "phone screen off"
+                // The phone also sends this at startup and in answer to our own focus cycle.
+                if (userLeft && videoSeen && nowMs() > ignoreNativeRequestsUntil) {
+                    stop("closed from the Android Auto screen")
+                } else {
+                    live.send(message.channel, AapId.VIDEO_FOCUS_NOTIFICATION, proto { int(1, 1).bool(2, false) })
+                }
+            }
+        }
+        return null
+    }
+
+    private fun onVideoFrame(body: ByteArray) {
+        var timestampUs = 0L
+        for (i in 0 until 8) timestampUs = (timestampUs shl 8) or (body[i].toLong() and 0xFF)
+        val frame = body.copyOfRange(8, body.size)
+        val types = AnnexBHelper.findNalus(frame).map { it.naluType }
+        val isKeyframe = AnnexBHelper.NALU_TYPE_IDR in types
+        if (!videoSeen) {
+            videoSeen = true
+            listener.onStatus("Android Auto is on screen")
+        }
+        // The phone sends SPS and PPS once per stream; a browser that joins later needs them again.
+        val complete = if (isKeyframe && AnnexBHelper.NALU_TYPE_SPS !in types) codecConfig + frame else frame
+        listener.onVideo(complete, timestampUs, isKeyframe)
+    }
+
+    private fun acknowledge(live: AapConnection, channel: Int) =
+        live.send(channel, AapId.MEDIA_ACK, proto { int(1, mediaSessions[channel] ?: 0).int(2, 1) })
+
+    private fun onMicrophone(live: AapConnection, message: AapMessage): String? {
+        when (message.id) {
+            AapId.MEDIA_SETUP -> live.send(message.channel, AapId.MEDIA_CONFIG, proto { int(1, 2).int(2, 1).int(3, 0) })
+            // Voice input is not implemented yet, so refuse to open the microphone.
+            AapId.MICROPHONE_REQUEST -> live.send(message.channel, AapId.MICROPHONE_RESPONSE, proto {
+                int(1, if (ProtoMessage.parse(message.body).int(1) == 1) -7L else 0L)
+                int(2, 0)
+            })
+        }
+        return null
+    }
+
+    private fun onSensor(live: AapConnection, message: AapMessage): String? {
+        if (message.id != AapId.SENSOR_REQUEST) return null
+        live.send(message.channel, AapId.SENSOR_RESPONSE, proto { int(1, 0) })
+        when (ProtoMessage.parse(message.body).int(1)) {
+            SENSOR_DRIVING_STATUS -> live.send(message.channel, AapId.SENSOR_BATCH, proto { message(13) { int(1, 0) } })
+            SENSOR_NIGHT_MODE -> live.send(message.channel, AapId.SENSOR_BATCH, proto { message(10) { bool(1, true) } })
+        }
+        return null
+    }
+
+    private fun onInput(live: AapConnection, message: AapMessage): String? {
+        if (message.id == AapId.KEY_BINDING_REQUEST) live.send(message.channel, AapId.KEY_BINDING_RESPONSE, proto { int(1, 0) })
+        return null
+    }
+
+    private companion object {
+        const val CONNECT_TIMEOUT_MS = 5_000
+        const val READ_TIMEOUT_MS = 15_000 // The phone pings about once a second.
+        const val GOODBYE_TIMEOUT_MS = 1_000L
+        const val FOCUS_CYCLE_GAP_MS = 400L
+        const val FOCUS_CYCLE_INTERVAL_MS = 5_000L
+        const val VIDEO_WINDOW = 10
+        const val AUDIO_WINDOW = 16
+    }
+}
