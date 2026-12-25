@@ -1,5 +1,6 @@
 package com.tesmaps.app
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -281,7 +283,7 @@ class SmokeTestForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                promoteForeground(includeMicrophone = false, statusText = "Starting Phase 0 server...")
+                promoteForegroundForVoice("Starting Phase 0 server...")
                 val store = TesmapsRuntime.store(this)
                 activePairingCode = intent.getStringExtra(EXTRA_PAIRING_CODE)
                     ?: store.getOrCreatePairingCode()
@@ -316,7 +318,10 @@ class SmokeTestForegroundService : Service() {
                 updateHfpPadding(padMs)
             }
             ACTION_UPDATE_TRANSPORT -> switchTransport()
-            ACTION_UPDATE_VIDEO_SOURCE -> switchVideoSource()
+            ACTION_UPDATE_VIDEO_SOURCE -> {
+                if (serverRunning.get()) promoteForegroundForVoice(readyStatusText())
+                switchVideoSource()
+            }
             ACTION_FORCE_IDR -> {
                 encoder?.requestIdr()
                 telemetry.recordEvent("manual_idr", "Triggered from Android UI")
@@ -536,6 +541,7 @@ class SmokeTestForegroundService : Service() {
             VideoSourceKind.ANDROID_AUTO -> AndroidAutoSource(
                 identityDir = TesmapsRuntime.headUnitIdentityDir(this),
                 preset = preset,
+                microphone = PhoneMicrophone(this) { telemetry.recordEvent("voice_input", it) },
                 onEncodedWireFrame = ::onEncodedFrame,
                 onStatus = { msg, health ->
                     telemetry.recordEvent("android_auto", msg)
@@ -913,15 +919,8 @@ class SmokeTestForegroundService : Service() {
             }
 
             if (serverRunning.get()) {
-                // Drop back to connectedDevice-only FGS once mic probe ends
-                promoteForeground(
-                    includeMicrophone = false,
-                    statusText = if (clientConnected.get()) {
-                        "Tesla connected"
-                    } else {
-                        "Ready on $activeTargetIp:$WT_PORT"
-                    },
-                )
+                // Drop back to connectedDevice-only FGS once mic probe ends, unless Android Auto needs the microphone
+                promoteForegroundForVoice(readyStatusText())
             } else {
                 stopForegroundIfIdle()
             }
@@ -1075,6 +1074,24 @@ class SmokeTestForegroundService : Service() {
         val notification = buildNotification(statusText)
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
         isInForeground = true
+    }
+
+    private fun readyStatusText() =
+        if (clientConnected.get()) "Tesla connected" else "Ready on $activeTargetIp:$WT_PORT"
+
+    /**
+     * Android lets a background app record only if its service took the microphone type while the app was on screen.
+     * In the car the phone is locked when voice input starts, so the service takes the type at the start and keeps it.
+     */
+    private fun promoteForegroundForVoice(statusText: String) {
+        val wanted = TesmapsRuntime.store(this).getVideoSource() == VideoSourceKind.ANDROID_AUTO &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        try {
+            promoteForeground(includeMicrophone = wanted, statusText = statusText)
+        } catch (e: SecurityException) {
+            telemetry.recordEvent("fgs_mic_security_exception", e.message)
+            promoteForeground(includeMicrophone = false, statusText = statusText)
+        }
     }
 
     private fun stopForegroundIfIdle() {

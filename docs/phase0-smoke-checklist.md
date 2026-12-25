@@ -49,6 +49,7 @@ At home, do the preparation above once with a laptop on the Pixel hotspot in pla
 2. **Park, WebTransport**: in the app, set **Stream Transport** to WebTransport. Pair. HUD telemetry must show `udp · connected`. If it shows `tcp`, the page left UDP by itself: the browser report has the reason in `linkDetail`. Do rows 1a, 2a-2c, 3a, 3b, 4a, 4b.
 3. **Park, wss**: set **Stream Transport** to the `wss` option while the stream runs. The page reconnects by itself and telemetry shows `tcp · connected`. Repeat 1a, 2a, 2c.
 4. **Park, Android Auto**: in Android Auto settings, open **⋮ > Start head unit server** (again after each phone reboot). In the app, set **Video Source** to Android Auto. Check the map, touch, and that guidance and music play over Bluetooth. This needs `tools/fetch-aa-identity.ps1 -Install` once.
+   - **Voice (branch `voice-input`)**: tap the microphone in Android Auto and ask for a place. The app uses the phone's own microphone. Repeat with the phone locked. The telemetry log has one `voice_input` line for each request: a peak near -96 dBFS or "silenced by Android" means that Android did not let the app record. In that case, stop and start the smoke server with the app on screen.
 5. **Drive**: a passenger operates the browser. Do rows 1b and 2a on WebTransport first. If the stream stops, wait 10 s: the page moves to TCP by itself after about 7 s. If it does not, switch to `wss` in the app.
 6. **Export**: download the browser report and export the JSONL before stopping the smoke server.
 

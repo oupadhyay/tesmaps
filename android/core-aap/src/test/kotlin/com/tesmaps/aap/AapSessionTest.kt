@@ -35,8 +35,28 @@ class AapSessionTest {
         override fun onEnded(reason: String, byUser: Boolean) { events.add("ended: $reason${if (byUser) " (user)" else ""}") }
     }
     private val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
-    private val session = AapSession(identity, AapVideoConfig(AapResolution.P720), listener, port = server.localPort)
+    private val microphone = FakeMicrophone()
+    private val session =
+        AapSession(identity, AapVideoConfig(AapResolution.P720), listener, port = server.localPort, microphone = microphone)
     private var phone: Socket? = null
+
+    private class FakeMicrophone : AapMicrophone {
+        var works = true
+        var firstAudio = ByteArray(0)
+        val calls = LinkedBlockingQueue<String>()
+        @Volatile var onPcm: ((ByteArray) -> Unit)? = null
+
+        override fun start(onPcm: (ByteArray) -> Unit): Boolean {
+            calls.add("start")
+            if (!works) return false
+            this.onPcm = onPcm
+            // Audio can arrive before start() returns.
+            if (firstAudio.isNotEmpty()) Thread { onPcm(firstAudio) }.apply { start(); join(200) }
+            return true
+        }
+
+        override fun stop() { calls.add("stop") }
+    }
 
     @After
     fun close() {
@@ -156,6 +176,88 @@ class AapSessionTest {
         session.requestKeyframe()
         assertEquals(2, link.expect(AapChannel.VIDEO, AapId.VIDEO_FOCUS_NOTIFICATION).int(1))
         assertEquals(1, link.expect(AapChannel.VIDEO, AapId.VIDEO_FOCUS_NOTIFICATION).int(1))
+    }
+
+    private fun AapConnection.askForMicrophone(open: Boolean) =
+        send(AapChannel.MICROPHONE, AapId.MICROPHONE_REQUEST, proto { bool(1, open).int(4, 2) })
+
+    /** Returns the timestamp and the PCM of the next microphone message. */
+    private fun AapConnection.expectSpeech(): Pair<Long, ByteArray> {
+        val message = receive()
+        assertEquals(AapChannel.MICROPHONE to AapId.MEDIA_DATA, message.channel to message.id)
+        return java.nio.ByteBuffer.wrap(message.body).long to message.body.copyOfRange(8, message.body.size)
+    }
+
+    private fun speech(size: Int, seed: Int) = ByteArray(size) { (it * 31 + seed).toByte() }
+
+    @Test
+    fun sendsSpeechWhileTheMicrophoneIsOpen() {
+        val link = connect()
+        link.send(AapChannel.MICROPHONE, AapId.CHANNEL_OPEN_REQUEST, proto { int(1, 0).int(2, AapChannel.MICROPHONE) }, control = true)
+        link.expect(AapChannel.MICROPHONE, AapId.CHANNEL_OPEN_RESPONSE)
+        link.send(AapChannel.MICROPHONE, AapId.MEDIA_SETUP, proto { int(1, 1) })
+        assertEquals(2, link.expect(AapChannel.MICROPHONE, AapId.MEDIA_CONFIG).int(1))
+
+        val first = speech(5000, 1)
+        microphone.firstAudio = first
+        link.askForMicrophone(true)
+        val answer = link.expect(AapChannel.MICROPHONE, AapId.MICROPHONE_RESPONSE)
+        assertEquals("the answer comes before the audio", 0 to 1, answer.int(1) to answer.int(2))
+
+        val rest = speech(3192, 2)
+        for ((from, to) in listOf(0 to 640, 640 to 1280, 1280 to 3192)) microphone.onPcm!!(rest.copyOfRange(from, to))
+        val (firstTime, one) = link.expectSpeech()
+        val (secondTime, two) = link.expectSpeech()
+        assertEquals(4096 to 4096, one.size to two.size)
+        assertArrayEquals(first + rest, one + two)
+        assertTrue("$firstTime < $secondTime", firstTime < secondTime)
+        // Acknowledgements are allowed and need no answer.
+        link.send(AapChannel.MICROPHONE, AapId.MEDIA_ACK, proto { int(1, 1).int(2, 1) })
+
+        link.askForMicrophone(false)
+        assertEquals(0, link.expect(AapChannel.MICROPHONE, AapId.MICROPHONE_RESPONSE).int(1))
+        assertEquals(listOf("start", "stop"), microphone.calls.toList())
+        microphone.onPcm!!(speech(9000, 3))
+        link.send(0, AapId.PING_REQUEST, proto { int(1, 5) })
+        link.expect(0, AapId.PING_RESPONSE) // and no late audio before it
+
+        microphone.firstAudio = ByteArray(0)
+        link.askForMicrophone(true)
+        assertEquals(2, link.expect(AapChannel.MICROPHONE, AapId.MICROPHONE_RESPONSE).int(2))
+        microphone.onPcm!!(speech(4096, 4))
+        assertArrayEquals("nothing is left from the last time", speech(4096, 4), link.expectSpeech().second)
+    }
+
+    @Test
+    fun refusesVoiceInputWithoutAWorkingMicrophone() {
+        microphone.works = false
+        val link = connect()
+        link.askForMicrophone(true)
+        assertEquals(-7L, link.expect(AapChannel.MICROPHONE, AapId.MICROPHONE_RESPONSE).long(1))
+        waitFor("Voice input is not available")
+        link.send(0, AapId.PING_REQUEST, proto { int(1, 5) })
+        link.expect(0, AapId.PING_RESPONSE)
+    }
+
+    @Test
+    fun aLostConnectionStopsTheMicrophone() {
+        val link = connect()
+        link.askForMicrophone(true)
+        link.expect(AapChannel.MICROPHONE, AapId.MICROPHONE_RESPONSE)
+        phone!!.close()
+        waitFor("ended")
+        assertEquals(listOf("start", "stop"), microphone.calls.toList())
+    }
+
+    @Test
+    fun aPhoneThatStopsReadingNeverBlocksTheMicrophone() {
+        val link = connect()
+        link.askForMicrophone(true)
+        link.expect(AapChannel.MICROPHONE, AapId.MICROPHONE_RESPONSE)
+        val started = System.nanoTime()
+        repeat(20_000) { microphone.onPcm!!(ByteArray(4096)) } // 80 MB, more than any socket buffer
+        val seconds = (System.nanoTime() - started) / 1e9
+        assertTrue("took $seconds s", seconds < 5)
     }
 
     @Test

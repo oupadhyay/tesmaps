@@ -1,5 +1,6 @@
 package com.tesmaps.app
 
+import com.tesmaps.aap.AapMicrophone
 import com.tesmaps.aap.AapResolution
 import com.tesmaps.aap.AapSession
 import com.tesmaps.aap.AapVideoConfig
@@ -34,6 +35,7 @@ interface VideoSource {
 class AndroidAutoSource(
     private val identityDir: File,
     private val preset: VideoPreset,
+    private val microphone: AapMicrophone,
     private val onEncodedWireFrame: (wireFrame: ByteArray, isKeyframe: Boolean) -> Unit,
     private val onStatus: (message: String, health: StageHealth) -> Unit,
 ) : VideoSource {
@@ -105,6 +107,7 @@ class AndroidAutoSource(
                     ended.countDown()
                 }
             },
+            microphone = microphone,
         )
         session = current
         current.start()

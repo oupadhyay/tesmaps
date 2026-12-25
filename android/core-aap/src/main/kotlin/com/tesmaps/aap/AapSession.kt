@@ -7,6 +7,7 @@ import java.net.Socket
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Head unit side of one Android Auto session, against Android Auto's own developer "head unit server".
@@ -22,6 +23,8 @@ class AapSession(
     private val listener: Listener,
     private val host: String = "127.0.0.1",
     private val port: Int = 5277,
+    /** Without one, Android Auto's requests to open the microphone are refused. */
+    private val microphone: AapMicrophone? = null,
 ) {
     /** Called on the session thread. */
     interface Listener {
@@ -46,6 +49,11 @@ class AapSession(
     private var codecConfig = ByteArray(0)
     private var videoSeen = false
     private val mediaSessions = HashMap<Int, Int>()
+    private val microphoneLock = Any()
+    /** Counts up for each voice input. */
+    private var microphoneSession = 0
+    @Volatile private var openMicrophoneSession = 0 // 0 = closed
+    private val queuedMicrophoneFrames = AtomicInteger()
 
     fun start() {
         Thread(::run, "tesmaps-aap").apply { isDaemon = true }.start()
@@ -112,10 +120,14 @@ class AapSession(
     private fun scale(norm: Int, size: Int): Int = (norm.coerceIn(0, 65535).toLong() * (size - 1) / 65535).toInt()
     private fun nowMs() = System.nanoTime() / 1_000_000
 
-    private fun sendLater(channel: Int, id: Int, delayMs: Long = 0, build: ProtoWriter.() -> Unit) {
+    private fun sendLater(channel: Int, id: Int, delayMs: Long = 0, build: ProtoWriter.() -> Unit) =
+        runLater(delayMs) { it.send(channel, id, proto(build)) }
+
+    /** Tasks without a delay run in the order of the calls. */
+    private fun runLater(delayMs: Long = 0, send: (AapConnection) -> Unit) {
         val live = connection ?: return
         try {
-            sender.schedule({ runCatching { live.send(channel, id, proto(build)) } }, delayMs, TimeUnit.MILLISECONDS)
+            sender.schedule({ runCatching { send(live) } }, delayMs, TimeUnit.MILLISECONDS)
         } catch (_: RejectedExecutionException) {
             // The session just ended.
         }
@@ -135,6 +147,7 @@ class AapSession(
         connection = null
         closeSocket()
         sender.shutdownNow()
+        closeMicrophone()
         listener.onEnded(stopReason ?: reason, closedByUser)
     }
 
@@ -276,13 +289,55 @@ class AapSession(
     private fun onMicrophone(live: AapConnection, message: AapMessage): String? {
         when (message.id) {
             AapId.MEDIA_SETUP -> live.send(message.channel, AapId.MEDIA_CONFIG, proto { int(1, 2).int(2, 1).int(3, 0) })
-            // Voice input is not implemented yet, so refuse to open the microphone.
-            AapId.MICROPHONE_REQUEST -> live.send(message.channel, AapId.MICROPHONE_RESPONSE, proto {
-                int(1, if (ProtoMessage.parse(message.body).int(1) == 1) -7L else 0L)
-                int(2, 0)
-            })
+            AapId.MICROPHONE_REQUEST -> if (ProtoMessage.parse(message.body).int(1) == 1) openMicrophone() else {
+                closeMicrophone()
+                respondToMicrophoneRequest(STATUS_OK)
+            }
+            // Acknowledgements need no action: [sendMicrophoneFrame] limits the queue by itself.
         }
         return null
+    }
+
+    private fun openMicrophone() {
+        closeMicrophone() // The phone may open it again without closing it.
+        val session = ++microphoneSession
+        // The lock holds back the first audio until the answer is in the queue.
+        val opened = synchronized(microphoneLock) {
+            val framer = MicrophoneFramer { sendMicrophoneFrame(session, it) }
+            val started = microphone?.start { pcm -> synchronized(microphoneLock) { framer.add(pcm) } } == true
+            if (started) openMicrophoneSession = session
+            respondToMicrophoneRequest(if (started) STATUS_OK else STATUS_INTERNAL_ERROR)
+            started
+        }
+        listener.onStatus(if (opened) "Voice input started" else "Voice input is not available")
+    }
+
+    private fun closeMicrophone() {
+        if (openMicrophoneSession == 0) return
+        openMicrophoneSession = 0
+        microphone?.stop()
+    }
+
+    private fun respondToMicrophoneRequest(status: Long) {
+        val session = microphoneSession
+        sendLater(AapChannel.MICROPHONE, AapId.MICROPHONE_RESPONSE) { int(1, status).int(2, session) }
+    }
+
+    private fun sendMicrophoneFrame(session: Int, pcm: ByteArray) {
+        if (openMicrophoneSession != session) return
+        val startUs = System.nanoTime() / 1_000 - MicrophoneFramer.FRAME_US
+        // Old speech is useless, so a phone that stops reading loses audio instead of delaying it.
+        if (queuedMicrophoneFrames.incrementAndGet() > MAX_QUEUED_MICROPHONE_FRAMES) {
+            queuedMicrophoneFrames.decrementAndGet()
+            return
+        }
+        runLater { live ->
+            queuedMicrophoneFrames.decrementAndGet()
+            if (openMicrophoneSession == session) {
+                val timestamp = ByteArray(8) { (startUs ushr (56 - 8 * it)).toByte() }
+                live.send(AapChannel.MICROPHONE, AapId.MEDIA_DATA, timestamp + pcm)
+            }
+        }
     }
 
     private fun onSensor(live: AapConnection, message: AapMessage): String? {
@@ -309,5 +364,8 @@ class AapSession(
         const val KEYFRAME_TIMEOUT_MS = 5_000L
         const val VIDEO_WINDOW = 10
         const val AUDIO_WINDOW = 16
+        const val MAX_QUEUED_MICROPHONE_FRAMES = 8 // about 1 s
+        const val STATUS_OK = 0L
+        const val STATUS_INTERNAL_ERROR = -7L
     }
 }
