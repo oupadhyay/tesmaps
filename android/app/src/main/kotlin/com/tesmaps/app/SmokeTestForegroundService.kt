@@ -114,6 +114,10 @@ class SmokeTestForegroundService : Service() {
     @Volatile
     private var activePairingCode: String = ""
 
+    /** Chosen on the car page, which sends it with every connection. */
+    @Volatile
+    private var nightMode = true
+
     private lateinit var videoBoost: VideoBoost
 
     /** Android's thermal status: 0 is cool, 1 light and 2 moderate throttling. */
@@ -251,6 +255,10 @@ class SmokeTestForegroundService : Service() {
                         switchVideoPresetAsync(nextPreset)
                     }
                     msg.hfpPaddingMs?.let { updateHfpPadding(it) }
+                    msg.nightMode?.let {
+                        nightMode = it
+                        encoder?.setNightMode(it)
+                    }
                 }
                 is WireFormat.ControlMessage.Pong,
                 is WireFormat.ControlMessage.PhoneStatus,
@@ -614,6 +622,7 @@ class SmokeTestForegroundService : Service() {
                     TesmapsRuntime.updateState { it.copy(videoStage = health, statusDetail = msg) }
                 },
                 onTouchSent = telemetry.counters.touchDelays::add,
+                night = nightMode,
             )
         }
         encoder = source

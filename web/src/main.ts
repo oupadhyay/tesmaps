@@ -1,22 +1,20 @@
 import "./style.css";
 import { AudioPipeline } from "./audio/worklet.ts";
 import { TouchController } from "./input/touch.ts";
-import {
-  loadSettings,
-  saveSettings,
-  type ClientSettings
-} from "./net/storage.ts";
+import { HeatOffer } from "./net/heat.ts";
+import { loadSettings, saveSettings, withoutCode, type ClientSettings } from "./net/storage.ts";
 import { isWebTransportSupported, TesmapsTransport } from "./net/transport.ts";
 import {
   videoPresetDimensions,
   type AudioMode,
   type ControlJsonMessage,
+  type PhoneStatusMessage,
   type SmokeEventControlMessage,
   type ThemeMode,
   type VideoPreset
 } from "./protocol/wire.ts";
 import { TelemetryCollector } from "./telemetry/collector.ts";
-import { TesmapsHud } from "./ui/hud.ts";
+import { CarPage } from "./ui/page.ts";
 import { isWebCodecsSupported, VideoPipeline } from "./video/decoder.ts";
 
 function registerServiceWorker(): void {
@@ -49,26 +47,23 @@ function bootstrap(): void {
 
   const loaded = loadSettings(storage, window.location.hash);
   let settings: ClientSettings = loaded.settings;
-  if (loaded.fromFragment && settings.secret) {
-    saveSettings(storage, settings);
-  }
-
-  document.documentElement.dataset.theme = settings.theme;
+  if (loaded.fromFragment && settings.secret) keepCodeOutOfTheAddressBar();
 
   const telemetry = new TelemetryCollector();
-  let hud: TesmapsHud | null = null;
+  const heat = new HeatOffer();
+  let page: CarPage | null = null;
   let transport: TesmapsTransport | null = null;
 
   const audio = new AudioPipeline({
-    onStateChange: () => refreshHud()
+    onStateChange: () => refreshPage()
   });
 
   const video = new VideoPipeline(canvas, {
     onRequestIdr: (reason) => {
       transport?.sendJson({ type: "idr_request", reason, tsMs: Date.now() });
     },
-    onFirstFrame: () => refreshHud(),
-    onError: () => refreshHud()
+    onFirstFrame: () => refreshPage(),
+    onError: () => refreshPage()
   });
 
   const touch = new TouchController({
@@ -79,13 +74,13 @@ function bootstrap(): void {
       transport?.sendTouch(action, actionIndex, pointers);
     },
     onUserActivity: () => {
-      hud?.collapseIfOpen();
+      page?.closePanel();
     }
   });
   touch.setShowDots(settings.touchDotsVisible);
 
   const activeTransport = new TesmapsTransport({
-    onStatusChange: () => refreshHud(),
+    onStatusChange: () => refreshPage(),
     onConnected: () => {
       const dims = videoPresetDimensions(settings.videoPreset);
       activeTransport.sendJson({
@@ -112,12 +107,12 @@ function bootstrap(): void {
         nightMode: settings.theme === "dark"
       });
       activeTransport.sendJson({ type: "idr_request", reason: "session_start", tsMs: Date.now() });
-      refreshHud();
+      refreshPage();
     },
     onDisconnected: () => {
       video.reset();
       audio.resetBuffers();
-      refreshHud();
+      refreshPage();
     },
     onControlJson: (msg: ControlJsonMessage) => {
       if (msg.type === "smoke_event") {
@@ -129,8 +124,9 @@ function bootstrap(): void {
           void audio.prepareForWebAudioTest();
         }
         const rec = telemetry.recordSmokeEvent(smokeEvent);
-        hud?.recordSmokeEventDisplay(rec);
-        refreshHud();
+        page?.showTestResult(rec);
+      } else if (msg.type === "phone_status") {
+        if (heat.shouldOffer((msg as PhoneStatusMessage).thermal, settings.videoPreset)) page?.offerLowerResolution();
       }
     },
     onVideoPacket: (pkt) => {
@@ -139,50 +135,42 @@ function bootstrap(): void {
     onAudioPacket: (pkt) => {
       audio.enqueuePacket(pkt);
     },
-    onRttUpdate: () => refreshHud()
+    onRttUpdate: () => refreshPage()
   });
   transport = activeTransport;
 
   function persistAndApply(patch: Partial<ClientSettings>): void {
     settings = { ...settings, ...patch };
     saveSettings(storage, settings);
-    hud?.applySettings(settings);
+    page?.applySettings(settings);
   }
 
-  const activeHud = new TesmapsHud(appRoot, settings, {
-    onConnectToggle: () => {
-      void audio.unlock();
-      if (activeTransport.isConnected()) {
-        activeTransport.disconnect("Disconnected by user");
-      } else if (!settings.secret) {
-        activeHud.openPairingModal();
-      } else {
-        activeTransport.connect({
-          secret: settings.secret,
-          host: settings.host,
-          port: settings.port
-        });
-      }
-    },
-    onReconnect: () => {
-      void audio.unlock();
-      if (!settings.secret) {
-        activeHud.openPairingModal();
-        return;
-      }
-      activeTransport.connect({
-        secret: settings.secret,
-        host: settings.host,
-        port: settings.port
-      });
-    },
-    onForceIdr: () => {
+  function keepCodeOutOfTheAddressBar(): void {
+    // Without storage, the address is the only place that keeps the code over a reload.
+    if (saveSettings(storage, settings)) {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search + withoutCode(window.location.hash));
+    }
+  }
+
+  function connect(): void {
+    activeTransport.connect({ secret: settings.secret, host: settings.host, port: settings.port });
+  }
+
+  // The browser starts sound only after a touch.
+  function connectByHand(): void {
+    void audio.unlock();
+    connect();
+  }
+
+  page = new CarPage(appRoot, canvas, settings, {
+    onConnect: connectByHand,
+    onDisconnect: () => activeTransport.disconnect("Disconnected by user"),
+    onRefreshPicture: () => {
       activeTransport.sendJson({ type: "idr_request", reason: "manual_hud", tsMs: Date.now() });
     },
-    onSavePairing: ({ secret, host, port }) => {
-      persistAndApply({ secret, host, port });
-      void audio.unlock();
-      activeTransport.connect({ secret, host, port });
+    onSavePairing: (next) => {
+      persistAndApply(next);
+      connectByHand();
     },
     onAudioModeChange: (mode: AudioMode) => {
       persistAndApply({ audioMode: mode });
@@ -206,7 +194,6 @@ function bootstrap(): void {
     },
     onTelemetryToggle: (visible: boolean) => {
       persistAndApply({ telemetryVisible: visible });
-      refreshHud();
     },
     onTouchDotsToggle: (visible: boolean) => {
       persistAndApply({ touchDotsVisible: visible });
@@ -219,10 +206,10 @@ function bootstrap(): void {
         video.sampleStats()
       );
       sendTelemetrySnapshot(entry.label);
-      refreshHud();
+      refreshPage();
       return entry;
     },
-    onSmokeCommand: (cmd) => {
+    onTest: (cmd) => {
       if (cmd === "webaudio_test") {
         void audio.prepareForWebAudioTest().finally(() => {
           activeTransport.sendJson({ type: "smoke_cmd", cmd });
@@ -246,17 +233,9 @@ function bootstrap(): void {
       void audio.unlock();
     }
   });
-  hud = activeHud;
 
-  function refreshHud(): void {
-    if (!hud || !transport) return;
-    hud.updateLiveState({
-      transport: transport.getStatus(),
-      video: video.sampleStats(),
-      audio: audio.getStats(),
-      markCount: telemetry.getMarkCount(),
-      lastMark: telemetry.getLastMark()
-    });
+  function refreshPage(): void {
+    page?.update({ transport: activeTransport.getStatus(), video: video.sampleStats(), audio: audio.getStats() });
   }
 
   function sendTelemetrySnapshot(mark?: string): void {
@@ -300,7 +279,7 @@ function bootstrap(): void {
   // 1 Hz telemetry loop (records locally and reports to phone while connected)
   window.setInterval(() => {
     sendTelemetrySnapshot();
-    refreshHud();
+    refreshPage();
   }, 1000);
 
   // Resume cleanly on network/visibility changes
@@ -316,28 +295,15 @@ function bootstrap(): void {
     const updated = loadSettings(storage, window.location.hash);
     if (updated.fromFragment) {
       persistAndApply(updated.settings);
-      if (settings.secret) {
-        activeTransport.connect({
-          secret: settings.secret,
-          host: settings.host,
-          port: settings.port
-        });
-      }
+      keepCodeOutOfTheAddressBar();
+      if (settings.secret) connect();
     }
   });
 
   // Apply initial audio mode after video/transport/hud are initialized, then start
   audio.setMode(settings.audioMode);
-  refreshHud();
-  if (!settings.secret) {
-    activeHud.openPairingModal();
-  } else {
-    activeTransport.connect({
-      secret: settings.secret,
-      host: settings.host,
-      port: settings.port
-    });
-  }
+  refreshPage();
+  if (settings.secret) connect();
 }
 
 bootstrap();

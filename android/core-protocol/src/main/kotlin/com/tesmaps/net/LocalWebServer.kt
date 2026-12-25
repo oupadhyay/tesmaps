@@ -106,7 +106,11 @@ class LocalWebServer(
             }
             val out = BufferedOutputStream(client.getOutputStream())
             val path = assetPath(head.target)
-            val body = path?.let(loadAsset)
+            val body = if (path == CODE_CHECK_PATH && webSockets != null) {
+                """{"ok":${webSockets.isAuthorized(head.target)}}""".toByteArray()
+            } else {
+                path?.let(loadAsset)
+            }
             when {
                 head.method != "GET" && head.method != "HEAD" -> out.write(responseHead("405 Method Not Allowed", TEXT, 0))
                 path == null || body == null -> out.write(responseHead("404 Not Found", TEXT, 0))
@@ -129,6 +133,8 @@ class LocalWebServer(
             .apply { useClientMode = false }
 
     companion object {
+        /** Tells the page whether its pairing code is right, because a browser does not say why a connection failed. */
+        const val CODE_CHECK_PATH = "code.json"
         private const val WORKERS = 8
         private const val READ_TIMEOUT_MS = 5_000
         // Keeps a slow link's backlog in our queue, where stale video can be dropped, instead of in the kernel.
@@ -170,6 +176,7 @@ class LocalWebServer(
             "svg" -> "image/svg+xml"
             "json" -> "application/json"
             "png" -> "image/png"
+            "woff2" -> "font/woff2"
             "webmanifest" -> "application/manifest+json"
             else -> "application/octet-stream"
         }

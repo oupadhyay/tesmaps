@@ -93,7 +93,8 @@ class WebSocketHub(
         if (wasActive) callback.onClientDisconnected(reason)
     }
 
-    private fun isAuthorized(target: String): Boolean {
+    /** True if the `auth` parameter in [target] proves knowledge of the pairing code. */
+    internal fun isAuthorized(target: String): Boolean {
         val expected = token() ?: return false
         val given = target.substringAfter('?', "").split('&').firstOrNull { it.startsWith("auth=") }?.drop(5) ?: return false
         return MessageDigest.isEqual(expected.toByteArray(), given.toByteArray())

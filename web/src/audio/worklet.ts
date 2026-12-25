@@ -79,7 +79,7 @@ export class AudioPipeline {
     this.emitState();
   }
 
-  /** Ensure WebAudio output is active (e.g., when running Phase 0 Test 3a WebAudio test). */
+  /** Ensure WebAudio output is active (e.g., when running the browser sound test). */
   async prepareForWebAudioTest(): Promise<boolean> {
     this.forceAudible = true;
     const ready = await this.unlock();

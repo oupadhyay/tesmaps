@@ -63,6 +63,14 @@ class WebSocketHubTest {
     private fun nextEvent(): String? = events.poll(5, SECONDS)
 
     @Test
+    fun saysWhetherAPairingCodeIsRight() {
+        fun check(query: String) = URI("http://127.0.0.1:${server.port}/code.json$query").toURL().readText()
+        assertEquals("""{"ok":true}""", check("?auth=${WebSocketHub.authToken("tesm-aps1")}"))
+        assertEquals("""{"ok":false}""", check("?auth=${WebSocketHub.authToken("OTHER")}"))
+        assertEquals("""{"ok":false}""", check(""))
+    }
+
+    @Test
     fun carriesEveryPayloadTypeBothWays() {
         val client = Client()
         val ws = connect(client, "tesm-aps1")

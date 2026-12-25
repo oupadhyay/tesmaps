@@ -3,7 +3,7 @@
  * The phone that serves the page also runs the stream, so the network copy wins: a cached page would be one app
  * update behind. Only hashed ./assets/ files, which never change, come from the cache first.
  */
-const CACHE_NAME = "tesmaps-shell-v3";
+const CACHE_NAME = "tesmaps-shell-v4";
 const NETWORK_TIMEOUT_MS = 3000;
 const STATIC_PRECACHE_URLS = [
   "./",
@@ -14,7 +14,7 @@ const STATIC_PRECACHE_URLS = [
 ];
 
 /**
- * Extract relative ./assets/* script and stylesheet URLs referenced by index.html
+ * Extract relative ./assets/* script, stylesheet and font URLs referenced by index.html
  * so first-load offline launch caches hashed Vite bundles immediately during install.
  */
 function extractBundleAssetUrls(html) {
@@ -72,8 +72,8 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  // Live setting from the phone app: a cached copy would undo a transport switch.
-  if (url.pathname.endsWith("/transport.json")) return;
+  // Live answers from the phone app: a cached copy would undo a transport switch or refuse a new code.
+  if (url.pathname.endsWith("/transport.json") || url.pathname.endsWith("/code.json")) return;
 
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {

@@ -153,16 +153,6 @@ export class TelemetryCollector {
     return this.marks.length;
   }
 
-  getLastMark(): MarkEntry | null {
-    return this.marks.length > 0 ? this.marks[this.marks.length - 1]! : null;
-  }
-
-  getLastSmokeEvent(): SmokeEventRecord | null {
-    return this.smokeEvents.length > 0
-      ? this.smokeEvents[this.smokeEvents.length - 1]!
-      : null;
-  }
-
   buildReport(params: {
     transport: TransportStatusInfo;
     video: VideoStatsSnapshot;

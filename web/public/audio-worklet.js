@@ -1,5 +1,5 @@
 /**
- * Tesmaps AudioWorkletProcessor (Phase 0)
+ * Tesmaps AudioWorkletProcessor
  *
  * - Media stream (streamId=1): 48 kHz stereo (or mono) Int16 PCM -> pre-allocated stereo ring buffer
  * - Speech / System streams (streamId=2,3): 16 kHz mono (3x linear upsample to 48 kHz, or arbitrary ratio)

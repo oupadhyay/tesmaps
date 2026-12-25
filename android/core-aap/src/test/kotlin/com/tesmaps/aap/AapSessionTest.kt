@@ -158,6 +158,24 @@ class AapSessionTest {
     }
 
     @Test
+    fun followsTheDayAndNightSwitch() {
+        val link = connect()
+        fun askForNight() {
+            link.send(AapChannel.SENSOR, AapId.SENSOR_REQUEST, proto { int(1, SENSOR_NIGHT_MODE) })
+            link.expect(AapChannel.SENSOR, AapId.SENSOR_RESPONSE)
+        }
+        fun report() = link.expect(AapChannel.SENSOR, AapId.SENSOR_BATCH).message(10)!!.int(1)
+        session.setNightMode(false) // Android Auto has not asked yet, so nothing is sent.
+        askForNight()
+        assertEquals(0, report())
+        session.setNightMode(true)
+        assertEquals(1, report())
+        session.setNightMode(true) // No change, no message: the next answer belongs to the next request.
+        askForNight()
+        assertEquals(1, report())
+    }
+
+    @Test
     fun keyframeRequestCyclesVideoFocusOnceAndKeepsTheSession() {
         val link = connect()
         link.startVideo()

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fetchTransportMode, webSocketAuthToken, webSocketUrl } from "./mode.ts";
+import { fetchCodeAccepted, fetchTransportMode, webSocketAuthToken, webSocketUrl } from "./mode.ts";
 
 const reply = (body: string, status = 200): typeof fetch => async () => new Response(body, { status });
 
@@ -14,6 +14,19 @@ describe("transport mode", () => {
     expect(await fetchTransportMode(reply("null"))).toBeNull();
     expect(await fetchTransportMode(reply('{"transport":"ws"}', 404))).toBeNull();
     expect(await fetchTransportMode(async () => Promise.reject(new TypeError("offline")))).toBeNull();
+  });
+
+  it("asks the phone about the code without sending it", async () => {
+    let asked = "";
+    const answer = (body: string): typeof fetch => async (url) => {
+      asked = String(url);
+      return new Response(body);
+    };
+    expect(await fetchCodeAccepted("TESMAPS1", answer('{"ok":false}'))).toBe(false);
+    expect(await fetchCodeAccepted("TESMAPS1", answer('{"ok":true}'))).toBe(true);
+    expect(asked).not.toContain("TESMAPS1");
+    expect(await fetchCodeAccepted("TESMAPS1", reply("", 404))).toBeNull();
+    expect(await fetchCodeAccepted("TESMAPS1", reply("<html>"))).toBeNull();
   });
 
   it("builds the same auth token as the phone", () => {

@@ -325,7 +325,7 @@ export class VideoPipeline {
     }
   }
 
-  /** Feed an incoming Phase 0 VideoPacket (Annex-B H.264) into WebCodecs. */
+  /** Feed an incoming VideoPacket (Annex-B H.264) into WebCodecs. */
   enqueuePacket(pkt: VideoPacket): void {
     this.totalRxFrames++;
     this.rxWindowCount++;

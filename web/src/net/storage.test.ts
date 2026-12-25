@@ -6,6 +6,7 @@ import {
   loadSettings,
   parseFragmentOverrides,
   saveSettings,
+  withoutCode,
   type StorageLike
 } from "./storage.ts";
 
@@ -62,5 +63,11 @@ describe("settings persistence and URL fragment overrides", () => {
     expect(buildWebTransportUrl(overridden.settings.host, overridden.settings.port)).toBe(
       "https://127.0.0.1:4433/wt"
     );
+  });
+
+  it("removes only the pairing code from the address", () => {
+    expect(withoutCode("#code=TESMAPS1&host=127.0.0.1")).toBe("#host=127.0.0.1");
+    expect(withoutCode("#code=TESMAPS1")).toBe("");
+    expect(withoutCode("#secret=TESMAPS1&code=X")).toBe("");
   });
 });

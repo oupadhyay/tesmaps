@@ -4,6 +4,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
@@ -170,6 +171,7 @@ object WireFormat {
             val virtualIp: String? = null,
             val hfpPaddingMs: Int? = null,
             val transport: String? = null,
+            val nightMode: Boolean? = null,
         ) : ControlMessage()
 
         /** [thermal] is Android's `PowerManager` status, 0 (cool) to 6. The page offers 720p when it rises. */
@@ -473,6 +475,7 @@ object WireFormat {
                 message.videoPreset?.let { put("videoPreset", it) }
                 message.virtualIp?.let { put("virtualIp", it) }
                 message.hfpPaddingMs?.let { put("hfpPaddingMs", it) }
+                message.nightMode?.let { put("nightMode", it) }
                 message.transport?.let { put("transport", it) }
             }
             is ControlMessage.PhoneStatus -> buildJsonObject {
@@ -550,6 +553,7 @@ object WireFormat {
                 videoPreset = root["videoPreset"]?.jsonPrimitive?.content,
                 virtualIp = root["virtualIp"]?.jsonPrimitive?.content,
                 hfpPaddingMs = root["hfpPaddingMs"]?.jsonPrimitive?.intOrNull,
+                nightMode = root["nightMode"]?.jsonPrimitive?.booleanOrNull,
                 transport = root["transport"]?.jsonPrimitive?.content,
             )
             "phone_status" -> ControlMessage.PhoneStatus(root["thermal"]?.jsonPrimitive?.intOrNull ?: 0)

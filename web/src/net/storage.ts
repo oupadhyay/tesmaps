@@ -50,6 +50,15 @@ export function isValidPort(port: number): boolean {
   return Number.isInteger(port) && port >= 1 && port <= 65535;
 }
 
+/** Removes the pairing code from the address bar and the history. */
+export function withoutCode(hash: string): string {
+  const params = new URLSearchParams(hash.replace(/^#/, ""));
+  params.delete("code");
+  params.delete("secret");
+  const rest = params.toString();
+  return rest ? `#${rest}` : "";
+}
+
 /**
  * Parse URL fragment overrides such as:
  *   `#code=TESMAPS1&host=127.0.0.1&port=4433`

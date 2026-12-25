@@ -257,7 +257,6 @@ export class TouchController {
         this.dotElements.set(p.slotId, el);
       }
       el.style.transform = `translate3d(${Math.round(p.clientX)}px, ${Math.round(p.clientY)}px, 0)`;
-      el.textContent = `${p.slotId}`;
     }
 
     for (const [slotId, el] of this.dotElements.entries()) {

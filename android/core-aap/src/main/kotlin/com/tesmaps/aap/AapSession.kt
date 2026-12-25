@@ -25,6 +25,7 @@ class AapSession(
     private val port: Int = 5277,
     /** Without one, Android Auto's requests to open the microphone are refused. */
     private val microphone: AapMicrophone? = null,
+    nightMode: Boolean = true,
 ) {
     /** Called on the session thread, except for [onStatus] about voice input. */
     interface Listener {
@@ -51,6 +52,8 @@ class AapSession(
     @Volatile private var ignoreNativeRequestsUntil = 0L
     private var lastFocusCycleMs = Long.MIN_VALUE / 2 // Guarded by this.
     @Volatile private var awaitingKeyframe = false
+    @Volatile private var night = nightMode
+    @Volatile private var nightSensorOpen = false
     private var codecConfig = ByteArray(0)
     private var videoSeen = false
     private val mediaSessions = HashMap<Int, Int>()
@@ -109,6 +112,14 @@ class AapSession(
             it.send(AapChannel.INPUT, AapId.INPUT_REPORT, report)
             listener.onTouchSent((System.nanoTime() - timestampNs) / 1_000_000.0)
         }
+    }
+
+    /** Switches Android Auto between its dark and its light look. */
+    fun setNightMode(value: Boolean) {
+        if (night == value) return
+        night = value
+        // Before that, the answer to Android Auto's sensor request carries the value.
+        if (nightSensorOpen) runLater { it.send(AapChannel.SENSOR, AapId.SENSOR_BATCH, nightReport()) }
     }
 
     /**
@@ -365,10 +376,15 @@ class AapSession(
         live.send(message.channel, AapId.SENSOR_RESPONSE, proto { int(1, 0) })
         when (ProtoMessage.parse(message.body).int(1)) {
             SENSOR_DRIVING_STATUS -> live.send(message.channel, AapId.SENSOR_BATCH, proto { message(13) { int(1, 0) } })
-            SENSOR_NIGHT_MODE -> live.send(message.channel, AapId.SENSOR_BATCH, proto { message(10) { bool(1, true) } })
+            SENSOR_NIGHT_MODE -> {
+                nightSensorOpen = true
+                live.send(message.channel, AapId.SENSOR_BATCH, nightReport())
+            }
         }
         return null
     }
+
+    private fun nightReport() = proto { message(10) { bool(1, night) } }
 
     private fun onInput(live: AapConnection, message: AapMessage): String? {
         if (message.id == AapId.KEY_BINDING_REQUEST) live.send(message.channel, AapId.KEY_BINDING_RESPONSE, proto { int(1, 0) })

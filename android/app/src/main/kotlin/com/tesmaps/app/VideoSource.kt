@@ -26,6 +26,7 @@ interface VideoSource {
     fun stop()
     fun requestIdr()
     fun onTouch(event: WireFormat.TouchEvent)
+    fun setNightMode(night: Boolean) {}
 }
 
 /**
@@ -39,6 +40,7 @@ class AndroidAutoSource(
     private val onEncodedWireFrame: (wireFrame: ByteArray, isKeyframe: Boolean) -> Unit,
     private val onStatus: (message: String, health: StageHealth) -> Unit,
     private val onTouchSent: (delayMs: Double) -> Unit,
+    @Volatile private var night: Boolean,
 ) : VideoSource {
     private val stopped = CountDownLatch(1)
     private val sequence = AtomicInteger()
@@ -111,8 +113,10 @@ class AndroidAutoSource(
                 }
             },
             microphone = microphone,
+            nightMode = night,
         )
         session = current
+        current.setNightMode(night) // It may have changed before the session was published.
         current.start()
         if (stopped.count == 0L) current.stop() // stop() came before the session was published.
         ended.await()
@@ -131,6 +135,11 @@ class AndroidAutoSource(
 
     override fun onTouch(event: WireFormat.TouchEvent) {
         session?.sendTouch(event)
+    }
+
+    override fun setNightMode(night: Boolean) {
+        this.night = night
+        session?.setNightMode(night)
     }
 
     private companion object {

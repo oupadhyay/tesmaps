@@ -19,7 +19,7 @@ import {
   type VideoPacket
 } from "../protocol/wire.ts";
 import { LinkWatch, TransportChooser } from "./fallback.ts";
-import { fetchTransportMode, webSocketAuthToken, webSocketUrl, type TransportMode } from "./mode.ts";
+import { fetchCodeAccepted, fetchTransportMode, webSocketAuthToken, webSocketUrl, type TransportMode } from "./mode.ts";
 import { buildWebTransportUrl } from "./storage.ts";
 
 export type TransportState =
@@ -42,6 +42,10 @@ export interface TransportStatusInfo {
   epoch: number | null;
   certHashHex: string | null;
   detail: string;
+  /** Set when only the user can continue: the phone refused the code, or another page has the stream. */
+  problem: "rejected" | "replaced" | null;
+  /** The page server on the phone answered before the last attempt. */
+  phoneAnswered: boolean;
   rttMs: number | null;
   reconnectAttempt: number;
 }
@@ -98,6 +102,8 @@ export class TesmapsTransport {
     epoch: null,
     certHashHex: null,
     detail: "Idle",
+    problem: null,
+    phoneAnswered: false,
     rttMs: null,
     reconnectAttempt: 0
   };
@@ -126,6 +132,7 @@ export class TesmapsTransport {
     this.autoReconnect = true;
     this.reconnectAttempt = 0;
     this.clearReconnectTimer();
+    this.emitStatus({ state: "connecting", detail: "Connecting", problem: null, reconnectAttempt: 0 });
     void this.openConnection();
   }
 
@@ -137,6 +144,7 @@ export class TesmapsTransport {
     this.emitStatus({
       state: "disconnected",
       detail: reason,
+      problem: null,
       rttMs: null,
       reconnectAttempt: 0
     });
@@ -208,6 +216,7 @@ export class TesmapsTransport {
     const selected = await fetchTransportMode();
     if (gen !== this.generation) return;
     this.mode = this.chooser.next(selected);
+    this.status = { ...this.status, phoneAnswered: selected !== null };
 
     if (this.mode === "ws") {
       this.openWebSocket(gen, cfg);
@@ -270,7 +279,7 @@ export class TesmapsTransport {
     socket.onclose = (event) => {
       if (event.code === WS_CLOSE_REPLACED) this.handleReplaced(gen);
       else if (opened) this.handleSessionEnded(gen, "TCP connection closed");
-      else this.handleConnectFailed(gen, `TCP connection refused (check the pairing code)${cause}`);
+      else this.handleConnectFailed(gen, `TCP connection refused${cause}`);
     };
   }
 
@@ -571,13 +580,26 @@ export class TesmapsTransport {
     if (gen !== this.generation) return;
     const leavesUdp = this.chooser.onFailed(this.mode, reason) && this.mode === "wt";
     this.handleSessionEnded(gen, reason, leavesUdp ? 0 : undefined);
+    void this.checkCode();
+  }
+
+  private async checkCode(): Promise<void> {
+    const config = this.config;
+    if (!config || (await fetchCodeAccepted(config.secret)) !== false) return;
+    if (this.config !== config || !this.autoReconnect) return;
+    this.autoReconnect = false;
+    this.clearReconnectTimer();
+    this.generation++;
+    this.teardownActiveSession();
+    this.emitStatus({ state: "error", detail: "The phone refused the code", problem: "rejected", rttMs: null });
   }
 
   /** Another page has the stream. Reconnecting would take it back, and the two pages would alternate forever. */
   private handleReplaced(gen: number): void {
     if (gen !== this.generation) return;
     this.autoReconnect = false;
-    this.handleSessionEnded(gen, "Another page took over the stream. Tap Connect to use it here");
+    this.status = { ...this.status, problem: "replaced" };
+    this.handleSessionEnded(gen, "Another page took over the stream");
   }
 
   private handleSessionEnded(gen: number, reason: string, retryMs?: number): void {
