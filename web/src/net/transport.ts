@@ -18,6 +18,7 @@ import {
   type TouchPointer,
   type VideoPacket
 } from "../protocol/wire.ts";
+import { LinkWatch, TransportChooser } from "./fallback.ts";
 import { fetchTransportMode, webSocketAuthToken, webSocketUrl, type TransportMode } from "./mode.ts";
 import { buildWebTransportUrl } from "./storage.ts";
 
@@ -57,6 +58,7 @@ export interface TransportCallbacks {
 
 const RECONNECT_DELAYS_MS = [1000, 1500, 2500, 4000, 5000] as const;
 const PING_INTERVAL_MS = 2000;
+const WATCH_INTERVAL_MS = 1000;
 const CONNECT_TIMEOUT_MS = 8000;
 /** TCP does not report a vanished phone for minutes, so treat a silent WebSocket as closed. */
 const WS_SILENCE_TIMEOUT_MS = 8000;
@@ -76,6 +78,9 @@ export class TesmapsTransport {
   private lastSocketRxAt = 0;
   private connectTimer: number | null = null;
   private mode: TransportMode = "wt";
+  private readonly chooser = new TransportChooser(isWebTransportSupported);
+  private linkWatch: LinkWatch | null = null;
+  private watchTimer: number | null = null;
   private controlWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private writeChain: Promise<void> = Promise.resolve();
   private generation = 0;
@@ -111,14 +116,13 @@ export class TesmapsTransport {
 
   connect(config: TransportConfig): void {
     this.config = { ...config };
-    this.autoReconnect = true;
-    this.reconnectAttempt = 0;
-    this.clearReconnectTimer();
-    void this.openConnection();
+    this.reconnect();
   }
 
+  /** Starts over with the selected transport, also after a fallback. */
   reconnect(): void {
     if (!this.config) return;
+    this.chooser.reset();
     this.autoReconnect = true;
     this.reconnectAttempt = 0;
     this.clearReconnectTimer();
@@ -203,9 +207,7 @@ export class TesmapsTransport {
     // Asked before every attempt, so a switch in the phone app also reaches a client that lost its link.
     const selected = await fetchTransportMode();
     if (gen !== this.generation) return;
-    if (selected) this.mode = selected;
-    // Only the phone's own page has a WebSocket endpoint to fall back to.
-    if (selected && !isWebTransportSupported()) this.mode = "ws";
+    this.mode = this.chooser.next(selected);
 
     if (this.mode === "ws") {
       this.openWebSocket(gen, cfg);
@@ -217,13 +219,14 @@ export class TesmapsTransport {
   private startConnectTimer(gen: number): void {
     this.clearConnectTimer();
     this.connectTimer = window.setTimeout(
-      () => this.handleSessionEnded(gen, "Connection timed out"),
+      () => this.handleConnectFailed(gen, "Connection timed out"),
       CONNECT_TIMEOUT_MS
     );
   }
 
   private openWebSocket(gen: number, cfg: TransportConfig): void {
     const url = webSocketUrl(window.location);
+    const cause = this.chooser.fallbackReason ? ` (UDP: ${this.chooser.fallbackReason})` : "";
     this.emitStatus({
       state: this.reconnectAttempt > 0 ? "reconnecting" : "connecting",
       mode: "ws",
@@ -232,8 +235,8 @@ export class TesmapsTransport {
       certHashHex: null,
       detail:
         this.reconnectAttempt > 0
-          ? `Reconnecting over TCP (attempt ${this.reconnectAttempt})...`
-          : `Connecting over TCP to ${window.location.host}...`,
+          ? `Reconnecting over TCP (attempt ${this.reconnectAttempt})...${cause}`
+          : `Connecting over TCP to ${window.location.host}...${cause}`,
       rttMs: null,
       reconnectAttempt: this.reconnectAttempt
     });
@@ -252,7 +255,7 @@ export class TesmapsTransport {
       this.reconnectAttempt = 0;
       this.emitStatus({
         state: "connected",
-        detail: `Connected over TCP (${window.location.host})`,
+        detail: `Connected over TCP (${window.location.host})${cause}`,
         reconnectAttempt: 0
       });
       this.startPingLoop(gen);
@@ -266,10 +269,8 @@ export class TesmapsTransport {
     // The browser hides why a WebSocket failed; onclose always follows onerror.
     socket.onclose = (event) => {
       if (event.code === WS_CLOSE_REPLACED) this.handleReplaced(gen);
-      else this.handleSessionEnded(
-        gen,
-        opened ? "TCP connection closed" : "TCP connection refused (check the pairing code)"
-      );
+      else if (opened) this.handleSessionEnded(gen, "TCP connection closed");
+      else this.handleConnectFailed(gen, `TCP connection refused (check the pairing code)${cause}`);
     };
   }
 
@@ -329,7 +330,7 @@ export class TesmapsTransport {
         congestionControl: "low-latency"
       });
     } catch (err) {
-      this.handleSessionEnded(
+      this.handleConnectFailed(
         gen,
         err instanceof Error ? err.message : "WebTransport construction failed"
       );
@@ -367,6 +368,7 @@ export class TesmapsTransport {
       });
 
       this.startPingLoop(gen);
+      this.startLinkWatch(gen);
       this.callbacks.onConnected();
 
       void this.readControlStream(gen, bidi.readable);
@@ -383,7 +385,7 @@ export class TesmapsTransport {
         });
     } catch (err) {
       const msg = err instanceof Error ? err.message : "WebTransport handshake failed";
-      this.handleSessionEnded(gen, msg);
+      this.handleConnectFailed(gen, msg);
     }
   }
 
@@ -398,6 +400,7 @@ export class TesmapsTransport {
         const { value, done } = await reader.read();
         if (done) break;
         if (!value || value.byteLength === 0) continue;
+        if (gen === this.generation) this.linkWatch?.onData(performance.now());
         parser.push(value, (frame) => {
           if (gen !== this.generation) return;
           if (frame.msgType === CTRL_TYPE_JSON) {
@@ -433,6 +436,7 @@ export class TesmapsTransport {
 
   private handleControlMessage(msg: ControlJsonMessage): void {
     if (msg.type === "pong" && typeof msg.seq === "number") {
+      this.linkWatch?.onPong(typeof msg.videoSeq === "number" ? msg.videoSeq : undefined, performance.now());
       const sentAt = this.pendingPings.get(msg.seq);
       if (sentAt !== undefined) {
         this.pendingPings.delete(msg.seq);
@@ -499,12 +503,15 @@ export class TesmapsTransport {
         const { value, done } = await reader.read();
         if (done) break;
         if (!value || value.byteLength === 0) continue;
+        if (gen === this.generation) this.linkWatch?.onVideoData(performance.now());
         parser.push(value, (payload) => {
           if (gen !== this.generation || payload.byteLength === 0) return;
           const magic = payload[0];
           if (magic === VIDEO_MAGIC) {
             try {
-              this.callbacks.onVideoPacket(decodeVideoPacket(payload));
+              const packet = decodeVideoPacket(payload);
+              this.linkWatch?.onVideoFrame(packet.seq);
+              this.callbacks.onVideoPacket(packet);
             } catch {
               // Ignore malformed video frame
             }
@@ -550,6 +557,22 @@ export class TesmapsTransport {
     this.pingTimer = window.setInterval(sendPing, PING_INTERVAL_MS);
   }
 
+  private startLinkWatch(gen: number): void {
+    this.linkWatch = new LinkWatch(performance.now());
+    this.watchTimer = window.setInterval(() => {
+      if (gen !== this.generation) return;
+      const stall = this.linkWatch?.check(performance.now());
+      if (stall) this.handleConnectFailed(gen, stall);
+    }, WATCH_INTERVAL_MS);
+  }
+
+  /** The transport itself does not work here, unlike a session that worked and was closed. */
+  private handleConnectFailed(gen: number, reason: string): void {
+    if (gen !== this.generation) return;
+    const leavesUdp = this.chooser.onFailed(this.mode, reason) && this.mode === "wt";
+    this.handleSessionEnded(gen, reason, leavesUdp ? 0 : undefined);
+  }
+
   /** Another page has the stream. Reconnecting would take it back, and the two pages would alternate forever. */
   private handleReplaced(gen: number): void {
     if (gen !== this.generation) return;
@@ -557,7 +580,7 @@ export class TesmapsTransport {
     this.handleSessionEnded(gen, "Another page took over the stream. Tap Connect to use it here");
   }
 
-  private handleSessionEnded(gen: number, reason: string): void {
+  private handleSessionEnded(gen: number, reason: string, retryMs?: number): void {
     if (gen !== this.generation) return;
     this.generation++; // Closing the session makes more of its promises settle; only the first reason counts.
     this.teardownActiveSession();
@@ -574,11 +597,11 @@ export class TesmapsTransport {
 
     this.reconnectAttempt += 1;
     const delayIdx = Math.min(this.reconnectAttempt - 1, RECONNECT_DELAYS_MS.length - 1);
-    const delayMs = RECONNECT_DELAYS_MS[delayIdx]!;
+    const delayMs = retryMs ?? RECONNECT_DELAYS_MS[delayIdx]!;
 
     this.emitStatus({
       state: "reconnecting",
-      detail: `${reason}; retrying in ${(delayMs / 1000).toFixed(1)}s`,
+      detail: delayMs === 0 ? `UDP: ${reason}; trying TCP` : `${reason}; retrying in ${(delayMs / 1000).toFixed(1)}s`,
       rttMs: null,
       reconnectAttempt: this.reconnectAttempt
     });
@@ -594,6 +617,9 @@ export class TesmapsTransport {
 
   private teardownActiveSession(): void {
     this.clearPingTimer();
+    if (this.watchTimer !== null) window.clearInterval(this.watchTimer);
+    this.watchTimer = null;
+    this.linkWatch = null;
     this.clearConnectTimer();
     this.pendingPings.clear();
     if (this.socket) {

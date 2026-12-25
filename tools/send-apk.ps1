@@ -3,12 +3,13 @@ Keeps the current debug APK outside the build folder and sends it to the Mac wit
 On the Mac the files arrive in ~/Downloads; install them with install-apk.sh.
 
   ./gradlew.bat :app:assembleDebug
-  tools/send-apk.ps1 -Label wss-switch
+  tools/send-apk.ps1 -Label wss-switch              # add -WithScript to send install-apk.sh too
   tools/send-apk.ps1 -File C:\dev\tesmaps-builds\<file>.apk     # send a kept build again
 #>
 param(
     [string]$Label,
     [string]$File,
+    [switch]$WithScript,
     [string]$To = 'ojasws-macbook-pro',
     [string]$Builds = 'C:\dev\tesmaps-builds'
 )
@@ -25,6 +26,8 @@ if (-not $File) {
     $hash = (Get-FileHash $File -Algorithm SHA256).Hash.ToLower()
     Add-Content (Join-Path $Builds 'SHA256SUMS') "$hash *$(Split-Path $File -Leaf)"
 }
-tailscale file cp $File (Join-Path $PSScriptRoot 'install-apk.sh') "${To}:"
+$send = @($File)
+if ($WithScript) { $send += Join-Path $PSScriptRoot 'install-apk.sh' }
+tailscale file cp @send "${To}:"
 if ($LASTEXITCODE) { throw "Taildrop failed. Is $To awake and on Tailscale?" }
-"Sent $(Split-Path $File -Leaf) and install-apk.sh to $To"
+"Sent $(($send | Split-Path -Leaf) -join ', ') to $To"

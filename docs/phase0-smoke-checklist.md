@@ -30,7 +30,7 @@ Hardware under test:
 
 ## Installing a PC Build from the Mac
 
-Builds are kept on the PC in `C:\dev\tesmaps-builds`, named by label and commit. On the PC, `tools/send-apk.ps1 -Label <name>` keeps the current debug APK and sends it with `install-apk.sh` to the Mac's Downloads folder over Tailscale. On the Mac, with the phone on USB:
+Builds are kept on the PC in `C:\dev\tesmaps-builds`, named by label and commit. On the PC, `tools/send-apk.ps1 -Label <name>` keeps the current debug APK and sends it to the Mac's Downloads folder over Tailscale (`-WithScript` also sends `install-apk.sh`). On the Mac, with the phone on USB:
 
 ```bash
 bash ~/Downloads/install-apk.sh --check                 # which build is on the phone
@@ -46,10 +46,10 @@ The first connection needs USB debugging on and **Allow USB debugging** accepted
 At home, do the preparation above once with a laptop on the Pixel hotspot in place of the car.
 
 1. **Park, page**: open `https://<name>.duckdns.org:8443/` in the Tesla browser. If it does not load, note the browser error. `DNS_PROBE` or "not found" means the name did not resolve; a timeout means the Tesla cannot reach `169.254.77.1`.
-2. **Park, WebTransport**: in the app, set **Stream Transport** to WebTransport. Pair. HUD telemetry must show `udp · connected`. Do rows 1a, 2a-2c, 3a, 3b, 4a, 4b.
+2. **Park, WebTransport**: in the app, set **Stream Transport** to WebTransport. Pair. HUD telemetry must show `udp · connected`. If it shows `tcp`, the page left UDP by itself: the browser report has the reason in `linkDetail`. Do rows 1a, 2a-2c, 3a, 3b, 4a, 4b.
 3. **Park, wss**: set **Stream Transport** to the `wss` option while the stream runs. The page reconnects by itself and telemetry shows `tcp · connected`. Repeat 1a, 2a, 2c.
 4. **Park, Android Auto**: in Android Auto settings, open **⋮ > Start head unit server** (again after each phone reboot). In the app, set **Video Source** to Android Auto. Check the map, touch, and that guidance and music play over Bluetooth. This needs `tools/fetch-aa-identity.ps1 -Install` once.
-5. **Drive**: a passenger operates the browser. Do rows 1b and 2a on WebTransport first. If the stream stops, switch to `wss` in the app and wait 10 s before touching the page.
+5. **Drive**: a passenger operates the browser. Do rows 1b and 2a on WebTransport first. If the stream stops, wait 10 s: the page moves to TCP by itself after about 7 s. If it does not, switch to `wss` in the app.
 6. **Export**: download the browser report and export the JSONL before stopping the smoke server.
 
 If neither transport connects but the page loads, export the logs and stop: the page server and `wss` share one port, so this result points to the pairing code or the app, not the network.
@@ -63,7 +63,7 @@ Enable **Telemetry** in the top-right HUD before running tests. Tap **Mark** bef
 | # | Test | Procedure | Pass Criteria | Fallback / Action on Fail |
 | :--- | :--- | :--- | :--- | :--- |
 | **1a** | **WebTransport in Park (LNA + Cert Hash)** | From the phone-hosted page, connect to `https://169.254.77.1:4433/wt` in Park. | Green status dot, RTT `< 20 ms`, zero LNA permission prompt, cert hash accepted cleanly. | If the page does not load, check DNS and the certificate. If the page loads but the stream does not, inspect the browser error string in the standby card. |
-| **1b** | **WebTransport in Drive (UDP 4433)** | Shift into Drive and drive a short loop (5 min) while watching Telemetry overlay. | Connection stays alive in Drive, UDP `:4433` not blocked, RTT stable, reconnects cleanly after Wi-Fi toggle. | If Juniper blocks UDP `:4433` or cross-origin WebTransport in Drive, set **Stream Transport** to `wss` (TCP `:8443`) in the app. The page follows without a reload. |
+| **1b** | **WebTransport in Drive (UDP 4433)** | Shift into Drive and drive a short loop (5 min) while watching Telemetry overlay. | Connection stays alive in Drive, UDP `:4433` not blocked, RTT stable, reconnects cleanly after Wi-Fi toggle. | If Juniper blocks UDP `:4433` or cross-origin WebTransport in Drive, the page moves to TCP `:8443` by itself. To force it, set **Stream Transport** to `wss` in the app. |
 | **2a** | **H.264 1080p60 WebCodecs + WebGL2** | Observe moving bar + frame counter at `1080p60` in Park and Drive. | `renderFps` ~58-60 fps, `renderer: webgl2`, `decodeQueueSize <= 2`, zero stutter or growing memory over 10 min. | Toggle `720p60` in HUD to verify resolution switching and thermal/CPU headroom. |
 | **2b** | **IDR Keyframe Recovery** | Tap **IDR** in HUD (and toggle Wi-Fi briefly). | Stream recovers within `< 500 ms` with no stuck/corrupted macroblocks. | Verify Android `SyntheticH264Encoder` prepends SPS/PPS on every IDR. |
 | **2c** | **Multi-Touch Accuracy** | Enable **Touch Dots** in HUD; tap corners, drag, and pinch with 2 fingers. | Touch dots align with finger tips; Pixel app displays normalized `0..65535` coords (`DOWN`/`MOVE`/`PDOWN`/`PUP`/`UP`) with zero browser scroll/zoom interference. | Check `getVideoDisplayRect()` aspect fit if letterboxed. |

@@ -92,7 +92,8 @@ Payload is a UTF-8 JSON object with a required string `"type"` field:
 | `config` | Bidirectional | `audioMode` (`"hfp" \| "web" \| "bt"`), `videoPreset` (`"1080p60" \| "720p60"`), `width`, `height`, `fps`, `nightMode` |
 | `idr_request` | Client -> Phone | `reason`, `tsMs` |
 | `ping` | Bidirectional | `seq`, `clientTsMs` |
-| `pong` | Bidirectional | `seq`, `clientTsMs`, `serverTsMs?` |
+| `pong` | Bidirectional | `seq`, `clientTsMs`, `serverTsMs?`, `videoSeq?` (phone only: `seq` of the last video frame it sent on this link) |
+| `replaced` | Phone -> Client | None. Another page took the stream, so this page must not reconnect by itself |
 | `telemetry` | Client -> Phone (1 Hz) | `tsMs`, `rttMs`, `rxFps`, `renderFps`, `decodeQueueSize`, `droppedFrames`, `videoWidth`, `videoHeight`, `renderer`, `audioMode`, `audioState`, `audioBufferMs`, `audioUnderruns`, `visibilityState`, `mark?` |
 | `smoke_cmd` | Client -> Phone | `cmd`: `"webaudio_test" \| "hfp_test" \| "mic_sco_test" \| "mic_phone_test" \| "set_video"`, plus optional `width`, `height`, `fps`, `streamId`, `durationMs` |
 | `smoke_event` | Phone -> Client | `event?`, `cmd?`, `status?`, `detail?`, `scoSetupMs?`, `rmsDb?`, `peakDb?`, `micStartupMs?`, `error?` |
@@ -156,6 +157,8 @@ For networks that block UDP. It uses the page's own origin, port and CA-issued c
 - **Framing**: each binary message is one payload from section 2.1 or 2.2 without the outer envelope or length prefix. The first byte selects the type: `0x01` video, `0x02` audio, `0x10` touch, `{` JSON.
 - **Backpressure**: the phone queues at most 4 video frames. After a dropped frame it sends nothing until the next keyframe. The WebTransport queue follows the same rule.
 - **Timeouts**: the client gives up on a connection after 8 s without an opening or without data.
+- **Replaced page**: the phone closes the old WebSocket with code 4001, which has the same meaning as the `replaced` message.
+- **Automatic fallback**: with `wt` selected, the phone's page moves to the WebSocket by itself when UDP cannot connect, when nothing arrives for 5 s, or when the frame named in `videoSeq` has not arrived 5 s after the pong. Missing video alone is not a stall, because Android Auto sends no frames for a still picture. The page then stays on TCP. It tries UDP again after a reload, a tap on **Connect**, or a transport selection in the app. If TCP cannot connect either, the attempts alternate.
 
 ---
 

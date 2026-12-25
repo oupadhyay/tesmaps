@@ -31,6 +31,7 @@ class WireFormatTest {
         assertEquals(0x01, encoded[0].toInt() and 0xFF)
         assertEquals(0x01, encoded[1].toInt() and 0xFF)
         // seq u16 LE = 0x1234 -> 0x34, 0x12
+        assertEquals(0x1234, WireFormat.videoSeq(encoded))
         assertEquals(0x34, encoded[2].toInt() and 0xFF)
         assertEquals(0x12, encoded[3].toInt() and 0xFF)
         // timestampUs u64 LE
@@ -139,13 +140,13 @@ class WireFormatTest {
         assertEquals(42L, webPing.seq)
 
         val pongJson = WireFormat.encodeControlMessage(
-            WireFormat.ControlMessage.Pong(ts = webPing.ts, serverTs = 123456800L, seq = webPing.seq)
+            WireFormat.ControlMessage.Pong(ts = webPing.ts, serverTs = 123456800L, seq = webPing.seq, videoSeq = 65535)
         ).toString(Charsets.UTF_8)
         assertTrue(pongJson.contains("\"clientTsMs\":123456789"))
         assertTrue(pongJson.contains("\"serverTsMs\":123456800"))
         val decodedPong = WireFormat.decodeControlMessage(pongJson.toByteArray())
         assertEquals(
-            WireFormat.ControlMessage.Pong(ts = 123456789L, serverTs = 123456800L, seq = 42L),
+            WireFormat.ControlMessage.Pong(ts = 123456789L, serverTs = 123456800L, seq = 42L, videoSeq = 65535),
             decodedPong,
         )
 

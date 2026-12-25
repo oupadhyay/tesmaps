@@ -176,7 +176,8 @@ object WireFormat {
 
         data class Ping(val ts: Long, val seq: Long? = null) : ControlMessage()
 
-        data class Pong(val ts: Long, val serverTs: Long, val seq: Long? = null) : ControlMessage()
+        /** [videoSeq] is the last video frame sent on this link, so that the browser can tell a stall from a still picture. */
+        data class Pong(val ts: Long, val serverTs: Long, val seq: Long? = null, val videoSeq: Int? = null) : ControlMessage()
 
         data class Telemetry(val payload: JsonObject) : ControlMessage() {
             val rttMs: Double?
@@ -210,6 +211,9 @@ object WireFormat {
 
         data class Unknown(val type: String, val raw: JsonObject) : ControlMessage()
     }
+
+    /** Reads the sequence number from a frame made by [encodeVideoFrame]. */
+    fun videoSeq(frame: ByteArray): Int = (frame[2].toInt() and 0xFF) or ((frame[3].toInt() and 0xFF) shl 8)
 
     /**
      * Encodes a 16-byte video frame header + Annex-B H.264 NALU payload.
@@ -485,6 +489,7 @@ object WireFormat {
                 put("ts", message.ts)
                 put("serverTs", message.serverTs)
                 message.seq?.let { put("seq", it) }
+                message.videoSeq?.let { put("videoSeq", it) }
             }
             is ControlMessage.Telemetry -> buildJsonObject {
                 put("type", "telemetry")
@@ -557,6 +562,7 @@ object WireFormat {
                     ?: root["serverTs"]?.jsonPrimitive?.longOrNull
                     ?: 0L,
                 seq = root["seq"]?.jsonPrimitive?.longOrNull,
+                videoSeq = root["videoSeq"]?.jsonPrimitive?.intOrNull,
             )
             "telemetry" -> ControlMessage.Telemetry(payload = root)
             "smoke_cmd" -> ControlMessage.SmokeCmd(

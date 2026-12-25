@@ -40,6 +40,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -60,6 +61,8 @@ class SmokeTestForegroundService : Service() {
     // The server that the current client connected through; it can differ from the selected mode during a switch.
     private val activeLink = AtomicReference<TransportMode?>(null)
     private val lastDropIdrMs = AtomicLong(0L)
+    /** Sequence number of the last frame accepted for the current client, or -1. */
+    private val lastSentVideoSeq = AtomicInteger(-1)
     private val webSockets = WebSocketHub(
         callback = LinkCallback(TransportMode.WEBSOCKET),
         log = { Log.d(TAG, it) },
@@ -111,6 +114,7 @@ class SmokeTestForegroundService : Service() {
         override fun onClientConnected(remoteAddr: String) {
             Log.i(TAG, "Tesla client connected over ${link.id}: $remoteAddr")
             activeLink.set(link)
+            lastSentVideoSeq.set(-1)
             clientConnected.set(true)
             telemetry.counters.clientConnected.set(1L)
             telemetry.recordEvent("client_connected", "${link.id} $remoteAddr")
@@ -188,6 +192,7 @@ class SmokeTestForegroundService : Service() {
                             ts = msg.ts,
                             serverTs = System.currentTimeMillis(),
                             seq = msg.seq,
+                            videoSeq = lastSentVideoSeq.get().takeIf { it >= 0 },
                         )
                     )
                 }
@@ -550,6 +555,7 @@ class SmokeTestForegroundService : Service() {
         telemetry.counters.videoFramesEncoded.incrementAndGet()
         if (!clientConnected.get()) return
         if (sendVideo(wireFrame, isKeyframe)) {
+            lastSentVideoSeq.set(WireFormat.videoSeq(wireFrame))
             telemetry.counters.videoFramesSent.incrementAndGet()
             telemetry.counters.videoBytesSent.addAndGet(wireFrame.size.toLong())
             if (isKeyframe) telemetry.counters.videoKeyframesSent.incrementAndGet()

@@ -268,6 +268,7 @@ function bootstrap(): void {
       activeTransport.sendJson({
         type: "telemetry",
         tsMs: sample.tsMs,
+        linkDetail: sample.linkDetail,
         rttMs: sample.rttMs,
         rxFps: sample.rxFps,
         renderFps: sample.renderFps,

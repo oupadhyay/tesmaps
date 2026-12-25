@@ -7,6 +7,8 @@ export interface TelemetrySample {
   readonly tsIso: string;
   readonly tsMs: number;
   readonly state: string;
+  readonly link: string;
+  readonly linkDetail: string;
   readonly rttMs: number | null;
   readonly rxFps: number;
   readonly renderFps: number;
@@ -93,6 +95,8 @@ export class TelemetryCollector {
       tsIso: new Date(now).toISOString(),
       tsMs: now,
       state: transport.state,
+      link: transport.mode === "ws" ? "tcp" : "udp",
+      linkDetail: transport.detail,
       rttMs: transport.rttMs,
       rxFps: video.rxFps,
       renderFps: video.renderFps,

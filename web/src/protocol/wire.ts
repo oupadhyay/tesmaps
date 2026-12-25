@@ -136,11 +136,14 @@ export interface PongControlMessage extends ControlJsonBase {
   readonly seq: number;
   readonly clientTsMs: number;
   readonly serverTsMs?: number;
+  /** Sequence number of the last video frame the phone sent on this link. */
+  readonly videoSeq?: number;
 }
 
 export interface TelemetryControlMessage extends ControlJsonBase {
   readonly type: "telemetry";
   readonly tsMs: number;
+  readonly linkDetail?: string;
   readonly rttMs: number | null;
   readonly rxFps: number;
   readonly renderFps: number;

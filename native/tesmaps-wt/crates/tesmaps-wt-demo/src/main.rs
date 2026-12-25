@@ -1,6 +1,7 @@
 use serde_json::{json, Value};
 use std::f64::consts::PI;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tesmaps_cert::{current_epoch, generate_epoch_window};
@@ -13,6 +14,9 @@ struct DemoArgs {
     port: u16,
     secret: String,
     virtual_ip: Ipv4Addr,
+    clip: Option<String>,
+    still_after: usize,
+    lose_after: usize,
 }
 
 fn parse_args() -> DemoArgs {
@@ -21,6 +25,9 @@ fn parse_args() -> DemoArgs {
     let mut secret = "TESMAPS1".to_string();
     let mut virtual_ip = Ipv4Addr::LOCALHOST;
     let mut virtual_ip_explicit = false;
+    let mut clip = None;
+    let mut still_after = usize::MAX;
+    let mut lose_after = usize::MAX;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -46,9 +53,23 @@ fn parse_args() -> DemoArgs {
                     virtual_ip_explicit = true;
                 }
             }
+            "--clip" => clip = args.next(),
+            "--still-after" => {
+                if let Some(v) = args.next() {
+                    still_after = v.parse().expect("invalid --still-after");
+                }
+            }
+            "--lose-after" => {
+                if let Some(v) = args.next() {
+                    lose_after = v.parse().expect("invalid --lose-after");
+                }
+            }
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: tesmaps-wt-demo [--bind 127.0.0.1] [--port 4433] [--secret TESMAPS1] [--virtual-ip 127.0.0.1]"
+                    "Usage: tesmaps-wt-demo [--bind 127.0.0.1] [--port 4433] [--secret TESMAPS1] [--virtual-ip 127.0.0.1]\n\
+                     [--clip <file>]          loop [keyframe u8][length u32 BE][Annex-B] records at 60 fps, 1280x720\n\
+                     [--still-after <frames>] stop sending after this many frames, as a still picture does\n\
+                     [--lose-after <frames>]  report later frames as sent but do not send them, as a video stall does"
                 );
                 std::process::exit(0);
             }
@@ -72,6 +93,9 @@ fn parse_args() -> DemoArgs {
         port,
         secret,
         virtual_ip,
+        clip,
+        still_after,
+        lose_after,
     }
 }
 
@@ -92,6 +116,59 @@ fn now_micros() -> u64 {
 struct DemoCallbacks {
     runtime: RuntimeHandle,
     server: OnceLock<Arc<TesmapsServer>>,
+    /// Last video frame accepted for the current client, or -1. Reported in every pong, as the phone does.
+    last_video_seq: AtomicI32,
+    restart_clip: AtomicBool,
+}
+
+fn read_clip(path: &str) -> Vec<(bool, Vec<u8>)> {
+    let bytes = std::fs::read(path).expect("cannot read --clip");
+    let mut frames = Vec::new();
+    let mut rest = &bytes[..];
+    while rest.len() >= 5 {
+        let size = u32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]) as usize;
+        frames.push((rest[0] == 1, rest[5..5 + size].to_vec()));
+        rest = &rest[5 + size..];
+    }
+    frames
+}
+
+/// Sends the clip in a loop. A new client or an IDR request starts it again at its first keyframe.
+async fn play_clip(
+    callbacks: Arc<DemoCallbacks>,
+    frames: Vec<(bool, Vec<u8>)>,
+    still_after: usize,
+    lose_after: usize,
+) {
+    let mut ticker = tokio::time::interval(Duration::from_micros(16_667));
+    let mut seq: u16 = 0;
+    let mut sent = 0usize;
+    loop {
+        ticker.tick().await;
+        if callbacks.restart_clip.swap(false, Ordering::Relaxed) {
+            sent = 0;
+        }
+        if sent >= still_after {
+            continue;
+        }
+        let (is_keyframe, data) = &frames[sent % frames.len()];
+        let mut frame = vec![0x01, u8::from(*is_keyframe)];
+        frame.extend_from_slice(&seq.to_le_bytes());
+        frame.extend_from_slice(&now_micros().to_le_bytes());
+        frame.extend_from_slice(&1280u16.to_le_bytes());
+        frame.extend_from_slice(&720u16.to_le_bytes());
+        frame.extend_from_slice(data);
+        let Some(server) = callbacks.server.get() else {
+            continue;
+        };
+        if sent >= lose_after || server.send_video(frame, *is_keyframe) {
+            callbacks
+                .last_video_seq
+                .store(i32::from(seq), Ordering::Relaxed);
+        }
+        seq = seq.wrapping_add(1);
+        sent += 1;
+    }
 }
 
 impl DemoCallbacks {
@@ -194,6 +271,8 @@ impl DemoCallbacks {
 impl ServerCallbacks for DemoCallbacks {
     fn on_client_connected(&self, remote_addr: &str) {
         println!("[demo] client connected: {remote_addr}");
+        self.last_video_seq.store(-1, Ordering::Relaxed);
+        self.restart_clip.store(true, Ordering::Relaxed);
         self.send_json(&json!({
             "type": "config",
             "server": "tesmaps-wt-demo",
@@ -230,6 +309,10 @@ impl ServerCallbacks for DemoCallbacks {
                         }
                     }
                 }
+                let video_seq = self.last_video_seq.load(Ordering::Relaxed);
+                if video_seq >= 0 {
+                    pong["videoSeq"] = json!(video_seq);
+                }
                 self.send_json(&pong);
             }
             "hello" => {
@@ -242,6 +325,7 @@ impl ServerCallbacks for DemoCallbacks {
             }
             "idr_request" => {
                 println!("[demo] idr_request received");
+                self.restart_clip.store(true, Ordering::Relaxed);
                 self.send_json(&json!({
                     "type": "smoke_event",
                     "event": "idr_ack",
@@ -312,8 +396,16 @@ async fn main() {
         "Epoch      : {} (notBefore={}, notAfter={})",
         certs[0].epoch, certs[0].not_before_unix, certs[0].not_after_unix
     );
-    for (label, cert) in [("current", &certs[0]), ("prev   ", &certs[1]), ("next   ", &certs[2])] {
-        println!("Cert [{label} ep={}]: sha256={}", cert.epoch, cert.sha256_hex());
+    for (label, cert) in [
+        ("current", &certs[0]),
+        ("prev   ", &certs[1]),
+        ("next   ", &certs[2]),
+    ] {
+        println!(
+            "Cert [{label} ep={}]: sha256={}",
+            cert.epoch,
+            cert.sha256_hex()
+        );
     }
     println!(
         "Web URL    : http://localhost:5173/#code={}&host={}&port={}",
@@ -323,6 +415,8 @@ async fn main() {
     let callbacks = Arc::new(DemoCallbacks {
         runtime: RuntimeHandle::current(),
         server: OnceLock::new(),
+        last_video_seq: AtomicI32::new(-1),
+        restart_clip: AtomicBool::new(false),
     });
 
     let params = ServerParams {
@@ -339,8 +433,19 @@ async fn main() {
             .expect("failed to start tesmaps-wt server"),
     );
     let _ = callbacks.server.set(Arc::clone(&server));
+    if let Some(path) = &args.clip {
+        tokio::spawn(play_clip(
+            callbacks.clone(),
+            read_clip(path),
+            args.still_after,
+            args.lose_after,
+        ));
+    }
 
-    println!("[demo] listening on https://{}/wt (Ctrl+C to stop)", server.local_addr());
+    println!(
+        "[demo] listening on https://{}/wt (Ctrl+C to stop)",
+        server.local_addr()
+    );
 
     let _ = tokio::signal::ctrl_c().await;
     println!("[demo] shutting down...");
