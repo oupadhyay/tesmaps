@@ -24,7 +24,7 @@ if (-not $File) {
     New-Item -ItemType Directory -Force $Builds | Out-Null
     Copy-Item (Join-Path $repo 'android/app/build/outputs/apk/debug/app-debug.apk') $File
     $hash = (Get-FileHash $File -Algorithm SHA256).Hash.ToLower()
-    Add-Content (Join-Path $Builds 'SHA256SUMS') "$hash *$(Split-Path $File -Leaf)"
+    [IO.File]::AppendAllText((Join-Path $Builds 'SHA256SUMS'), "$hash *$(Split-Path $File -Leaf)`n")
 }
 $send = @($File)
 if ($WithScript) { $send += Join-Path $PSScriptRoot 'install-apk.sh' }
