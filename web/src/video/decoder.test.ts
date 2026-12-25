@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { VideoPacket } from "../protocol/wire.ts";
-import { MAX_DECODE_QUEUE, VideoPipeline } from "./decoder.ts";
+import { MAX_ENCODED_QUEUE, VideoPipeline } from "./decoder.ts";
 
 let decoded = 0;
 
@@ -52,13 +52,14 @@ describe("VideoPipeline bursts", () => {
 
   afterEach(() => vi.unstubAllGlobals());
 
-  it("decodes a burst that fits the backlog without asking for a keyframe", () => {
+  it("holds back a burst instead of asking for a keyframe", () => {
     const onIdr = vi.fn();
     const video = pipeline(onIdr);
     video.enqueuePacket(packet(true));
-    for (let i = 0; i < MAX_DECODE_QUEUE; i++) video.enqueuePacket(packet(false));
+    for (let i = 1; i < 40; i++) video.enqueuePacket(packet(false));
 
-    expect(decoded).toBe(MAX_DECODE_QUEUE + 1);
+    expect(decoded).toBeLessThan(20);
+    expect(video.sampleStats().bufferedFrames).toBe(40);
     expect(video.sampleStats().droppedFrames).toBe(0);
     expect(onIdr).not.toHaveBeenCalled();
   });
@@ -67,25 +68,22 @@ describe("VideoPipeline bursts", () => {
     const reasons: string[] = [];
     const video = pipeline((reason) => reasons.push(reason));
     video.enqueuePacket(packet(true));
-    for (let i = 0; i < MAX_DECODE_QUEUE + 5; i++) video.enqueuePacket(packet(false));
+    for (let i = 0; i < MAX_ENCODED_QUEUE + 40; i++) video.enqueuePacket(packet(false));
 
-    expect(video.sampleStats().droppedFrames).toBe(5);
     expect(video.sampleStats().waitingForKeyframe).toBe(true);
+    expect(video.sampleStats().drops.backlog).toBe(1);
+    expect(video.sampleStats().drops.waiting_for_keyframe).toBeGreaterThan(0);
     expect(reasons).toEqual(["decode_queue_overflow"]);
 
     video.enqueuePacket(packet(true));
     expect(video.sampleStats().waitingForKeyframe).toBe(false);
   });
 
-  it("draws frames that arrive together on separate refreshes", () => {
+  it("keeps only the newest picture while the page is hidden", () => {
     let output: (frame: unknown) => void = () => {};
-    const refreshes: (() => void)[] = [];
-    vi.stubGlobal("window", {
-      devicePixelRatio: 1,
-      innerWidth: 1920,
-      innerHeight: 1080,
-      requestAnimationFrame: (cb: () => void) => refreshes.push(cb)
-    });
+    let now = 0;
+    vi.stubGlobal("performance", { now: () => now });
+    vi.stubGlobal("window", { devicePixelRatio: 1, innerWidth: 1920, innerHeight: 1080, requestAnimationFrame: () => 1 });
     vi.stubGlobal(
       "VideoDecoder",
       class extends FakeVideoDecoder {
@@ -96,16 +94,13 @@ describe("VideoPipeline bursts", () => {
       }
     );
     const video = pipeline(() => {});
-    video.enqueuePacket(packet(true));
-    const frames = [1, 2, 3].map(() => ({ displayWidth: 1920, displayHeight: 1080, close: vi.fn() }));
-    for (const frame of frames) output(frame);
-
-    // Only the oldest of three is skipped.
-    expect(frames.map((f) => f.close.mock.calls.length)).toEqual([1, 0, 0]);
-    refreshes.shift()!();
-    expect(frames.map((f) => f.close.mock.calls.length)).toEqual([1, 1, 0]);
-    refreshes.shift()!();
-    expect(video.sampleStats().totalRenderedFrames).toBe(2);
-    expect(refreshes).toHaveLength(0);
+    const frames = Array.from({ length: 60 }, (_, i) => ({ timestamp: i * 16_667, close: vi.fn() }));
+    frames.forEach((frame, i) => {
+      now = i * 16.667;
+      video.enqueuePacket(packet(i === 0));
+      output(frame);
+    });
+    expect(frames.filter((f) => f.close.mock.calls.length === 0)).toHaveLength(1);
+    expect(video.sampleStats().drops.hidden).toBe(59);
   });
 });

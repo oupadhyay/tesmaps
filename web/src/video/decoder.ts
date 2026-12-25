@@ -1,4 +1,5 @@
 import type { VideoPacket } from "../protocol/wire.ts";
+import { FramePacer } from "./pacer.ts";
 
 export type VideoRendererKind = "webgl2" | "canvas2d" | "none";
 
@@ -11,6 +12,10 @@ export interface VideoStatsSnapshot {
   readonly renderFps: number;
   readonly decodeQueueSize: number;
   readonly droppedFrames: number;
+  readonly drops: Readonly<Record<DropReason, number>>;
+  /** Frames that arrived but are not drawn yet. */
+  readonly bufferedFrames: number;
+  readonly bufferDelayMs: number;
   readonly totalRxFrames: number;
   readonly totalRenderedFrames: number;
   readonly waitingForKeyframe: boolean;
@@ -60,16 +65,20 @@ void main() {
 const IDR_THROTTLE_MS = 500;
 
 /**
- * Decode backlog (200 ms at 60 fps) tolerated before skipping to the next keyframe. Frames held up by Wi-Fi arrive
- * together and decode faster than real time; dropping one delta frame would discard every frame up to the next IDR.
+ * Frames waiting for the decoder (1.5 s at 60 fps) before skipping to the next keyframe. The limit is high because
+ * a keyframe costs a restart of Android Auto's video, about half a second without a picture.
  */
-export const MAX_DECODE_QUEUE = 12;
+export const MAX_ENCODED_QUEUE = 90;
 
-/**
- * Decoded frames held for drawing, one per display refresh. Android Auto frames often arrive in pairs; drawing only
- * the newer one makes motion uneven. Two frames add at most one refresh of latency.
- */
-export const MAX_PENDING_FRAMES = 2;
+/** Decoded pictures come from a small pool in the video hardware, so the rest of a burst waits undecoded. */
+const MAX_DECODED = 6;
+/** Some decoders give out their first picture only after several frames. */
+const MAX_IN_DECODER = 16;
+/** The browser stops drawing hidden pages. Keep decoding, but hold only the newest picture. */
+const NOT_DRAWING_MS = 500;
+
+/** Why a received frame was never drawn. */
+export type DropReason = "catch_up" | "hidden" | "backlog" | "waiting_for_keyframe" | "decoder";
 
 export function isWebCodecsSupported(): boolean {
   return (
@@ -105,7 +114,11 @@ export class VideoPipeline {
   private renderer: VideoRendererKind = "none";
   private contextLost = false;
 
-  private readonly pendingFrames: VideoFrame[] = [];
+  private readonly encoded: EncodedVideoChunk[] = [];
+  /** Frames given to the decoder that have not come out yet. */
+  private inDecoder = 0;
+  private readonly pacer = new FramePacer<VideoFrame>();
+  private rafRequestedAt = 0;
   private rafId: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
 
@@ -119,7 +132,13 @@ export class VideoPipeline {
 
   private totalRxFrames = 0;
   private totalRenderedFrames = 0;
-  private droppedFrames = 0;
+  private readonly drops: Record<DropReason, number> = {
+    catch_up: 0,
+    hidden: 0,
+    backlog: 0,
+    waiting_for_keyframe: 0,
+    decoder: 0
+  };
 
   private rxWindowCount = 0;
   private renderWindowCount = 0;
@@ -255,12 +274,16 @@ export class VideoPipeline {
     }
 
     this.closeDecoderOnly();
+    this.dropEncoded();
     try {
       this.decoder = new VideoDecoder({
         output: (frame) => this.handleDecodedFrame(frame),
         error: (err) => {
           this.lastError = err instanceof Error ? err.message : String(err);
           this.waitingForKeyframe = true;
+          this.dropEncoded();
+          this.drops.decoder += this.inDecoder;
+          this.inDecoder = 0;
           this.callbacks.onError?.(this.lastError);
           this.requestIdrThrottled("decoder_error");
         }
@@ -298,21 +321,20 @@ export class VideoPipeline {
     }
 
     if (!this.ensureDecoder() || !this.decoder) {
-      this.droppedFrames++;
-      return;
-    }
-
-    // Drop delta frames only when the decoder is falling behind, to keep latency bounded
-    if (!pkt.isKeyframe && this.decoder.decodeQueueSize > MAX_DECODE_QUEUE) {
-      this.droppedFrames++;
-      this.waitingForKeyframe = true;
-      this.requestIdrThrottled("decode_queue_overflow");
+      this.drops.decoder++;
       return;
     }
 
     if (this.waitingForKeyframe && !pkt.isKeyframe) {
-      this.droppedFrames++;
+      this.drops.waiting_for_keyframe++;
       this.requestIdrThrottled("waiting_for_keyframe");
+      return;
+    }
+
+    if (!pkt.isKeyframe && this.encoded.length >= MAX_ENCODED_QUEUE) {
+      this.drops.backlog++;
+      this.waitingForKeyframe = true;
+      this.requestIdrThrottled("decode_queue_overflow");
       return;
     }
 
@@ -324,46 +346,80 @@ export class VideoPipeline {
       payload = merged;
     }
 
+    this.pacer.onArrival(Number(pkt.timestampUs) / 1000, performance.now());
     try {
-      const chunk = new EncodedVideoChunk({
-        type: pkt.isKeyframe ? "key" : "delta",
-        timestamp: Number(pkt.timestampUs),
-        data: payload
-      });
-      this.decoder.decode(chunk);
-      if (pkt.isKeyframe) {
-        this.waitingForKeyframe = false;
-      }
+      this.encoded.push(
+        new EncodedVideoChunk({
+          type: pkt.isKeyframe ? "key" : "delta",
+          timestamp: Number(pkt.timestampUs),
+          data: payload
+        })
+      );
     } catch (err) {
-      this.droppedFrames++;
-      this.waitingForKeyframe = true;
-      this.lastError = err instanceof Error ? err.message : "VideoDecoder.decode error";
-      this.requestIdrThrottled("decode_exception");
+      this.onDecodeException(err);
+      return;
     }
+    if (pkt.isKeyframe) this.waitingForKeyframe = false;
+    this.feedDecoder();
+  }
+
+  /** Gives the decoder as many frames as its picture pool can hold. Runs again whenever a picture is done. */
+  private feedDecoder(): void {
+    while (this.encoded.length > 0 && this.decoder?.state === "configured") {
+      const limit = this.pacer.depth === 0 ? MAX_IN_DECODER : MAX_DECODED;
+      if (this.pacer.depth + this.inDecoder >= limit) return;
+      const chunk = this.encoded.shift()!;
+      try {
+        this.decoder.decode(chunk);
+        this.inDecoder++;
+      } catch (err) {
+        this.onDecodeException(err);
+      }
+    }
+  }
+
+  private onDecodeException(err: unknown): void {
+    this.drops.decoder++;
+    this.dropEncoded();
+    this.waitingForKeyframe = true;
+    this.lastError = err instanceof Error ? err.message : "VideoDecoder.decode error";
+    this.requestIdrThrottled("decode_exception");
+  }
+
+  private dropEncoded(): void {
+    this.drops.decoder += this.encoded.length;
+    this.encoded.length = 0;
   }
 
   private handleDecodedFrame(frame: VideoFrame): void {
-    this.pendingFrames.push(frame);
-    if (this.pendingFrames.length > MAX_PENDING_FRAMES) {
-      this.pendingFrames.shift()!.close();
-      this.droppedFrames++;
+    const now = performance.now();
+    this.inDecoder = Math.max(0, this.inDecoder - 1);
+    this.pacer.push(frame, frame.timestamp / 1000, now);
+    if (this.rafId !== null && now - this.rafRequestedAt > NOT_DRAWING_MS) {
+      this.pacer.drop(1, (old) => this.skipFrame(old, "hidden"));
     }
     this.scheduleRender();
+    this.feedDecoder();
+  }
+
+  private skipFrame(frame: VideoFrame, reason: DropReason): void {
+    frame.close();
+    this.drops[reason]++;
   }
 
   private scheduleRender(): void {
-    if (this.rafId !== null || this.pendingFrames.length === 0) return;
+    if (this.rafId !== null || this.pacer.depth === 0) return;
+    this.rafRequestedAt = performance.now();
     this.rafId = window.requestAnimationFrame(() => {
       this.rafId = null;
-      this.renderPendingFrame();
+      const frame = this.pacer.next(performance.now(), (old) => this.skipFrame(old, "catch_up"));
+      if (frame) this.renderFrame(frame);
+      this.feedDecoder();
       this.scheduleRender();
     });
   }
 
-  private renderPendingFrame(): void {
-    const frame = this.pendingFrames.shift();
-    if (!frame) return;
-
+  private renderFrame(frame: VideoFrame): void {
     try {
       const fw = frame.displayWidth || frame.codedWidth || this.videoWidth;
       const fh = frame.displayHeight || frame.codedHeight || this.videoHeight;
@@ -429,7 +485,9 @@ export class VideoPipeline {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
-    for (const frame of this.pendingFrames.splice(0)) frame.close();
+    this.pacer.drop(0, (frame) => frame.close());
+    this.pacer.reset();
+    this.encoded.length = 0;
     this.closeDecoderOnly();
     this.waitingForKeyframe = true;
     this.cachedSpsPps = null;
@@ -460,7 +518,10 @@ export class VideoPipeline {
       rxFps: this.rxFps,
       renderFps: this.renderFps,
       decodeQueueSize: this.decoder?.state === "configured" ? this.decoder.decodeQueueSize : 0,
-      droppedFrames: this.droppedFrames,
+      droppedFrames: Object.values(this.drops).reduce((sum, n) => sum + n, 0),
+      drops: { ...this.drops },
+      bufferedFrames: this.encoded.length + this.inDecoder + this.pacer.depth,
+      bufferDelayMs: Math.round(this.pacer.delayMs),
       totalRxFrames: this.totalRxFrames,
       totalRenderedFrames: this.totalRenderedFrames,
       waitingForKeyframe: this.waitingForKeyframe,
@@ -477,6 +538,7 @@ export class VideoPipeline {
   }
 
   private closeDecoderOnly(): void {
+    this.inDecoder = 0;
     if (this.decoder) {
       try {
         if (this.decoder.state !== "closed") {
