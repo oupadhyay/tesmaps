@@ -46,6 +46,8 @@ export interface TransportStatusInfo {
   problem: "rejected" | "replaced" | null;
   /** The page server on the phone answered before the last attempt. */
   phoneAnswered: boolean;
+  /** Why the page left UDP by itself, or null. */
+  leftUdp: string | null;
   rttMs: number | null;
   reconnectAttempt: number;
 }
@@ -104,6 +106,7 @@ export class TesmapsTransport {
     detail: "Idle",
     problem: null,
     phoneAnswered: false,
+    leftUdp: null,
     rttMs: null,
     reconnectAttempt: 0
   };
@@ -216,7 +219,7 @@ export class TesmapsTransport {
     const selected = await fetchTransportMode();
     if (gen !== this.generation) return;
     this.mode = this.chooser.next(selected);
-    this.status = { ...this.status, phoneAnswered: selected !== null };
+    this.status = { ...this.status, phoneAnswered: selected !== null, leftUdp: this.chooser.fallbackReason };
 
     if (this.mode === "ws") {
       this.openWebSocket(gen, cfg);

@@ -93,10 +93,13 @@ Payload is a UTF-8 JSON object with a required string `"type"` field:
 | `idr_request` | Client -> Phone | `reason`, `tsMs` |
 | `ping` | Bidirectional | `seq`, `clientTsMs` |
 | `pong` | Bidirectional | `seq`, `clientTsMs`, `serverTsMs?`, `videoSeq?` (phone only: `seq` of the last video frame it sent on this link) |
+| `phone_status` | Phone -> Client | `thermal` (Android thermal status, 0 to 6). The page offers 720p when it rises |
 | `replaced` | Phone -> Client | None. Another page took the stream, so this page must not reconnect by itself |
-| `telemetry` | Client -> Phone (1 Hz) | `tsMs`, `rttMs`, `rxFps`, `renderFps`, `decodeQueueSize`, `droppedFrames`, `videoWidth`, `videoHeight`, `renderer`, `audioMode`, `audioState`, `audioBufferMs`, `audioUnderruns`, `visibilityState`, `mark?` |
+| `telemetry` | Client -> Phone (1 Hz) | `tsMs`, `link`, `leftUdp`, `rttMs`, `rxFps`, `renderFps`, `rxTotal`, `drawnTotal`, `freezes`, `arrivalGapMs`, `drops`, `bufferedFrames`, `bufferDelayMs`, `touchSendMs`, `codec`, `decodeQueueSize`, `droppedFrames`, `videoWidth`, `videoHeight`, `renderer`, `audioMode`, `audioState`, `audioBufferMs`, `audioUnderruns`, `visibilityState`, `mark?` |
 | `smoke_cmd` | Client -> Phone | `cmd`: `"webaudio_test" \| "hfp_test" \| "mic_sco_test" \| "mic_phone_test" \| "set_video"`, plus optional `width`, `height`, `fps`, `streamId`, `durationMs` |
 | `smoke_event` | Phone -> Client | `event?`, `cmd?`, `status?`, `detail?`, `scoSetupMs?`, `rmsDb?`, `peakDb?`, `micStartupMs?`, `error?` |
+
+`GET /code.json?auth=<token>` on the page server answers `{"ok":true}` or `{"ok":false}`, with the same token as `/ws`. The page asks after a failed attempt, because a browser does not say why a connection failed.
 
 #### `msgType = 0x02`: Audio PCM Frame (Phone -> Client)
 Payload starts with a 16-byte aligned header followed by signed 16-bit little-endian PCM samples:

@@ -249,6 +249,7 @@ function bootstrap(): void {
         type: "telemetry",
         tsMs: sample.tsMs,
         link: sample.link,
+        leftUdp: tStatus.leftUdp,
         rttMs: sample.rttMs,
         rxFps: sample.rxFps,
         renderFps: sample.renderFps,
