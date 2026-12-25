@@ -43,11 +43,14 @@ class AapSessionTest {
     private class FakeMicrophone : AapMicrophone {
         var works = true
         var firstAudio = ByteArray(0)
+        /** A real recorder needs time to open and close. */
+        @Volatile var slowMs = 0L
         val calls = LinkedBlockingQueue<String>()
         @Volatile var onPcm: ((ByteArray) -> Unit)? = null
 
         override fun start(onPcm: (ByteArray) -> Unit): Boolean {
             calls.add("start")
+            Thread.sleep(slowMs)
             if (!works) return false
             this.onPcm = onPcm
             // Audio can arrive before start() returns.
@@ -55,7 +58,10 @@ class AapSessionTest {
             return true
         }
 
-        override fun stop() { calls.add("stop") }
+        override fun stop() {
+            calls.add("stop")
+            Thread.sleep(slowMs)
+        }
     }
 
     @After
@@ -226,6 +232,32 @@ class AapSessionTest {
         assertEquals(2, link.expect(AapChannel.MICROPHONE, AapId.MICROPHONE_RESPONSE).int(2))
         microphone.onPcm!!(speech(4096, 4))
         assertArrayEquals("nothing is left from the last time", speech(4096, 4), link.expectSpeech().second)
+    }
+
+    @Test
+    fun aSlowMicrophoneDoesNotHoldUpTheVideo() {
+        val link = connect()
+        link.startVideo()
+        link.send(AapChannel.VIDEO, AapId.MEDIA_DATA, data(1, nal(0x65)))
+        link.expect(AapChannel.VIDEO, AapId.MEDIA_ACK)
+        assertNotNull(frames.poll(5, SECONDS))
+
+        microphone.slowMs = 700
+        val slowest = listOf(true, false).maxOf { open ->
+            link.askForMicrophone(open)
+            val sent = System.nanoTime()
+            link.send(AapChannel.VIDEO, AapId.MEDIA_DATA, data(2, nal(0x41)))
+            assertNotNull(frames.poll(5, SECONDS))
+            val heldUpMs = (System.nanoTime() - sent) / 1_000_000
+            // The microphone's answer and the video's acknowledgement may come in either order.
+            assertEquals(
+                setOf(AapId.MEDIA_ACK, AapId.MICROPHONE_RESPONSE),
+                setOf(link.receive().id, link.receive().id),
+            )
+            heldUpMs
+        }
+        assertTrue("video was held up for $slowest ms", slowest < 300)
+        assertEquals(listOf("start", "stop"), microphone.calls.toList())
     }
 
     @Test

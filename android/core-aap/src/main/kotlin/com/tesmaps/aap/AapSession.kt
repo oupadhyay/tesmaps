@@ -26,7 +26,7 @@ class AapSession(
     /** Without one, Android Auto's requests to open the microphone are refused. */
     private val microphone: AapMicrophone? = null,
 ) {
-    /** Called on the session thread. */
+    /** Called on the session thread, except for [onStatus] about voice input. */
     interface Listener {
         fun onStatus(message: String)
 
@@ -38,6 +38,8 @@ class AapSession(
     }
 
     private val sender = Executors.newSingleThreadScheduledExecutor { Thread(it, "tesmaps-aap-send").apply { isDaemon = true } }
+    /** Opening and closing a recorder can take hundreds of ms, which would hold up the video on the session thread. */
+    private val microphoneRunner = Executors.newSingleThreadExecutor { Thread(it, "tesmaps-aap-mic").apply { isDaemon = true } }
 
     @Volatile private var socket: Socket? = null
     @Volatile private var connection: AapConnection? = null
@@ -50,13 +52,17 @@ class AapSession(
     private var videoSeen = false
     private val mediaSessions = HashMap<Int, Int>()
     private val microphoneLock = Any()
-    /** Counts up for each voice input. */
+    /** Counts up for each voice input. Used only on [microphoneRunner]. */
     private var microphoneSession = 0
     @Volatile private var openMicrophoneSession = 0 // 0 = closed
     private val queuedMicrophoneFrames = AtomicInteger()
 
     fun start() {
-        Thread(::run, "tesmaps-aap").apply { isDaemon = true }.start()
+        // This thread carries the video, so it goes before other work. Android maps this to "urgent display".
+        Thread(::run, "tesmaps-aap").apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY
+        }.start()
     }
 
     /** Says goodbye first, so that the head unit server accepts the next connection. */
@@ -147,7 +153,9 @@ class AapSession(
         connection = null
         closeSocket()
         sender.shutdownNow()
-        closeMicrophone()
+        microphoneRunner.execute(::closeMicrophone)
+        microphoneRunner.shutdown()
+        microphoneRunner.awaitTermination(MICROPHONE_CLOSE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         listener.onEnded(stopReason ?: reason, closedByUser)
     }
 
@@ -289,9 +297,14 @@ class AapSession(
     private fun onMicrophone(live: AapConnection, message: AapMessage): String? {
         when (message.id) {
             AapId.MEDIA_SETUP -> live.send(message.channel, AapId.MEDIA_CONFIG, proto { int(1, 2).int(2, 1).int(3, 0) })
-            AapId.MICROPHONE_REQUEST -> if (ProtoMessage.parse(message.body).int(1) == 1) openMicrophone() else {
-                closeMicrophone()
-                respondToMicrophoneRequest(STATUS_OK)
+            AapId.MICROPHONE_REQUEST -> {
+                val open = ProtoMessage.parse(message.body).int(1) == 1
+                microphoneRunner.execute {
+                    if (open) openMicrophone() else {
+                        closeMicrophone()
+                        respondToMicrophoneRequest(STATUS_OK)
+                    }
+                }
             }
             // Acknowledgements need no action: [sendMicrophoneFrame] limits the queue by itself.
         }
@@ -359,6 +372,7 @@ class AapSession(
         const val CONNECT_TIMEOUT_MS = 5_000
         const val READ_TIMEOUT_MS = 15_000 // The phone pings about once a second.
         const val GOODBYE_TIMEOUT_MS = 1_000L
+        const val MICROPHONE_CLOSE_TIMEOUT_MS = 3_000L
         const val FOCUS_CYCLE_GAP_MS = 400L
         const val FOCUS_CYCLE_INTERVAL_MS = 1_000L
         const val KEYFRAME_TIMEOUT_MS = 5_000L

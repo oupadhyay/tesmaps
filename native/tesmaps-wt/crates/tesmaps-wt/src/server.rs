@@ -121,6 +121,7 @@ impl TesmapsServer {
             .worker_threads(2)
             .thread_name("tesmaps-wt")
             .enable_all()
+            .on_thread_start(raise_thread_priority)
             .build()
             .map_err(ServerError::Runtime)?;
 
@@ -315,6 +316,15 @@ impl TesmapsServer {
 impl Drop for TesmapsServer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// These threads send the video, so they go before other work. -8 is Android's "urgent display".
+fn raise_thread_priority() {
+    #[cfg(target_os = "android")]
+    // SAFETY: a plain system call. 0 means the calling thread.
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -8) } != 0 {
+        tracing::warn!("cannot raise the priority of a network thread");
     }
 }
 

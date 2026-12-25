@@ -79,7 +79,10 @@ class WebSocketHub(
             callback.onClientDisconnected("replaced by new client")
         }
         callback.onClientConnected("${raw.inetAddress.hostAddress}:${raw.port}")
-        Thread(session::writeLoop, "tesmaps-ws-write").apply { isDaemon = true }.start()
+        Thread(session::writeLoop, "tesmaps-ws-write").apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY // It carries the video.
+        }.start()
         val reason = try {
             session.readLoop(DataInputStream(input))
         } catch (t: Throwable) {

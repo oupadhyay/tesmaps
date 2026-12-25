@@ -1299,6 +1299,7 @@ name = "tesmaps-wt"
 version = "0.1.0"
 dependencies = [
  "jni",
+ "libc",
  "serde",
  "serde_json",
  "tesmaps-cert",

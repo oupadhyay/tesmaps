@@ -18,3 +18,6 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 tracing = "0.1"
 wtransport = { version = "0.7", default-features = false, features = ["ring"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
