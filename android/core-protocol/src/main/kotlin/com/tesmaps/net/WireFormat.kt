@@ -172,6 +172,9 @@ object WireFormat {
             val transport: String? = null,
         ) : ControlMessage()
 
+        /** [thermal] is Android's `PowerManager` status, 0 (cool) to 6. The page offers 720p when it rises. */
+        data class PhoneStatus(val thermal: Int) : ControlMessage()
+
         data class IdrRequest(val reason: String? = null) : ControlMessage()
 
         data class Ping(val ts: Long, val seq: Long? = null) : ControlMessage()
@@ -472,6 +475,10 @@ object WireFormat {
                 message.hfpPaddingMs?.let { put("hfpPaddingMs", it) }
                 message.transport?.let { put("transport", it) }
             }
+            is ControlMessage.PhoneStatus -> buildJsonObject {
+                put("type", "phone_status")
+                put("thermal", message.thermal)
+            }
             is ControlMessage.IdrRequest -> buildJsonObject {
                 put("type", "idr_request")
                 message.reason?.let { put("reason", it) }
@@ -545,6 +552,7 @@ object WireFormat {
                 hfpPaddingMs = root["hfpPaddingMs"]?.jsonPrimitive?.intOrNull,
                 transport = root["transport"]?.jsonPrimitive?.content,
             )
+            "phone_status" -> ControlMessage.PhoneStatus(root["thermal"]?.jsonPrimitive?.intOrNull ?: 0)
             "idr_request" -> ControlMessage.IdrRequest(
                 reason = root["reason"]?.jsonPrimitive?.content,
             )

@@ -111,6 +111,17 @@ class SmokeTestForegroundService : Service() {
     @Volatile
     private var activePairingCode: String = ""
 
+    private lateinit var videoBoost: VideoBoost
+
+    /** Android's thermal status: 0 is cool, 1 light and 2 moderate throttling. */
+    @Volatile
+    private var thermalStatus = PowerManager.THERMAL_STATUS_NONE
+    private val thermalListener = PowerManager.OnThermalStatusChangedListener { status ->
+        thermalStatus = status
+        telemetry.recordEvent("thermal_status", status.toString())
+        sendControlMessage(WireFormat.ControlMessage.PhoneStatus(status))
+    }
+
     private val carWaitJob = AtomicReference<Job?>(null)
     private var webAudioJob: Job? = null
     private var hfpJob: Job? = null
@@ -161,6 +172,8 @@ class SmokeTestForegroundService : Service() {
                     hfpPaddingMs = hfpScoManager.state.value.leadingSilenceMs,
                 )
             )
+            sendControlMessage(WireFormat.ControlMessage.PhoneStatus(thermalStatus))
+            videoBoost.onNewLink()
             encoder?.requestIdr()
             startStreamForCar()
         }
@@ -233,6 +246,7 @@ class SmokeTestForegroundService : Service() {
                     msg.hfpPaddingMs?.let { updateHfpPadding(it) }
                 }
                 is WireFormat.ControlMessage.Pong,
+                is WireFormat.ControlMessage.PhoneStatus,
                 is WireFormat.ControlMessage.SmokeEvent,
                 is WireFormat.ControlMessage.Unknown -> {
                     telemetry.recordEvent("control_rx", msg.javaClass.simpleName)
@@ -274,8 +288,10 @@ class SmokeTestForegroundService : Service() {
         telemetry = TesmapsRuntime.telemetry(this)
         hfpScoManager = HfpScoAudioManager(this)
         micProbeManager = MicProbeManager(this)
+        videoBoost = VideoBoost(this) { telemetry.recordEvent("performance_hint", it) }
         createNotificationChannel()
         observeSubsystems()
+        getSystemService(PowerManager::class.java).addThermalStatusListener(mainExecutor, thermalListener)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -607,6 +623,7 @@ class SmokeTestForegroundService : Service() {
     private fun onEncodedFrame(wireFrame: ByteArray, isKeyframe: Boolean) {
         telemetry.counters.videoFramesEncoded.incrementAndGet()
         if (!clientConnected.get()) return
+        videoBoost.onFrame(allowed = thermalStatus < PowerManager.THERMAL_STATUS_MODERATE)
         if (sendVideo(wireFrame, isKeyframe)) {
             lastSentVideoSeq.set(WireFormat.videoSeq(wireFrame))
             telemetry.counters.videoFramesSent.incrementAndGet()
@@ -668,6 +685,7 @@ class SmokeTestForegroundService : Service() {
         val current = encoder
         encoder = null
         current?.stop()
+        videoBoost.stop()
     }
 
     /**
@@ -1197,6 +1215,7 @@ class SmokeTestForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        getSystemService(PowerManager::class.java).removeThermalStatusListener(thermalListener)
         stopSmokeServer()
         hfpScoManager.release()
         serviceScope.cancel()

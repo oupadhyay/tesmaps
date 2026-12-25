@@ -119,6 +119,12 @@ export interface ConfigControlMessage extends ControlJsonBase {
   readonly transport?: "wt" | "ws";
 }
 
+/** Sent by the phone. [thermal] is Android's status, 0 (cool) to 6. */
+export interface PhoneStatusMessage extends ControlJsonBase {
+  readonly type: "phone_status";
+  readonly thermal: number;
+}
+
 export interface IdrRequestMessage extends ControlJsonBase {
   readonly type: "idr_request";
   readonly reason?: string;
@@ -186,6 +192,7 @@ export interface SmokeEventControlMessage extends ControlJsonBase {
 export type ControlJsonMessage =
   | HelloControlMessage
   | ConfigControlMessage
+  | PhoneStatusMessage
   | IdrRequestMessage
   | PingControlMessage
   | PongControlMessage
