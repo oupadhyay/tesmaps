@@ -1,0 +1,2 @@
+# Runs on a Mac after Taildrop from Windows.
+*.sh text eol=lf

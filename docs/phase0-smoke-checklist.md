@@ -28,6 +28,19 @@ Hardware under test:
 
 ---
 
+## Installing a PC Build from the Mac
+
+Builds are kept on the PC in `C:\dev\tesmaps-builds`, named by label and commit. On the PC, `tools/send-apk.ps1 -Label <name>` keeps the current debug APK and sends it with `install-apk.sh` to the Mac's Downloads folder over Tailscale. On the Mac, with the phone on USB:
+
+```bash
+bash ~/Downloads/install-apk.sh --check                 # which build is on the phone
+bash ~/Downloads/install-apk.sh tesmaps-<name>.apk      # install, or go back to an older one
+```
+
+The first connection needs USB debugging on and **Allow USB debugging** accepted on the phone. Do not install an APK built on the Mac over a PC build: the signing key differs. Do not uninstall the app: that deletes the pairing code and both certificates.
+
+---
+
 ## Car Visit Order (one visit)
 
 At home, do the preparation above once with a laptop on the Pixel hotspot in place of the car.
