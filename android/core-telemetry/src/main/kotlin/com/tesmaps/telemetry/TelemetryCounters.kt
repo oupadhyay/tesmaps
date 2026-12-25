@@ -1,9 +1,10 @@
 package com.tesmaps.telemetry
 
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Lock-free, zero-allocation [AtomicLong] telemetry counters updated on hot media/network threads
+ * Zero-allocation telemetry counters updated on hot media/network threads
  * and sampled by [TelemetryRecorder].
  */
 class TelemetryCounters {
@@ -28,9 +29,17 @@ class TelemetryCounters {
     /** Fixed-point RTT ms * 100 (-100 = unknown). */
     val lastBrowserRttMsX100 = AtomicLong(-100L)
 
-    val lastTouchXNorm = AtomicLong(-1L)
-    val lastTouchYNorm = AtomicLong(-1L)
-    val lastTouchAction = AtomicLong(-1L)
+    /** Frames the send queue refused because it was full, and the frames after them that needed the refused one. */
+    val videoDropsQueueFull = AtomicLong(0L)
+    val videoDropsUntilKeyframe = AtomicLong(0L)
+    /** Time between two frames from the video source. */
+    val frameGaps = DurationStats()
+    /** Time from a touch's arrival on the phone until it is sent to Android Auto. */
+    val touchDelays = DurationStats()
+
+    val thermalStatus = AtomicLong(0L)
+    /** "udp", "tcp" or null while no car is connected. */
+    val link = AtomicReference<String?>(null)
 
     val vpnActive = AtomicLong(0L)
     val wtServerActive = AtomicLong(0L)
@@ -70,8 +79,9 @@ class TelemetryCounters {
         controlMessagesReceived.set(0L)
         controlMessagesSent.set(0L)
         idrRequestsReceived.set(0L)
-        lastTouchXNorm.set(-1L)
-        lastTouchYNorm.set(-1L)
-        lastTouchAction.set(-1L)
+        videoDropsQueueFull.set(0L)
+        videoDropsUntilKeyframe.set(0L)
+        frameGaps.reset()
+        touchDelays.reset()
     }
 }

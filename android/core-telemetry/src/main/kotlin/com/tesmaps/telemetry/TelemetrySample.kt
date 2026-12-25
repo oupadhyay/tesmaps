@@ -1,10 +1,11 @@
 package com.tesmaps.telemetry
 
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
 @Serializable
@@ -27,9 +28,6 @@ data class TelemetrySample(
     val audioFramesTotal: Long,
     val idrRequestsTotal: Long,
     val touchEventsTotal: Long,
-    val lastTouchXNorm: Int,
-    val lastTouchYNorm: Int,
-    val lastTouchAction: Int,
     val hfpScoSetupMs: Long,
     val micStartupMs: Long,
     val micRmsDbfs: Double,
@@ -44,9 +42,19 @@ data class TelemetrySample(
     val clientConnected: Boolean,
     val scoActive: Boolean,
     val browserRttMs: Double? = null,
-    val browserTelemetry: JsonObject? = null,
+    val videoDropsQueueFullTotal: Long = 0,
+    val videoDropsUntilKeyframeTotal: Long = 0,
+    /** Between two frames from the video source, before the network. A still picture makes long gaps. */
+    val sourceFrameGapMs: DurationStats.Summary? = null,
+    val touchDelayMs: DurationStats.Summary? = null,
+    val thermalStatus: Int = 0,
+    val link: String? = null,
+    /** The Wi-Fi network that the phone itself uses, if any. */
+    val phoneWifiBand: String? = null,
+    /** Android has no public API for it. */
+    val hotspotBand: String = "unavailable",
 ) {
-    fun toJsonLine(): String = TelemetryJson.json.encodeToString(this)
+    fun toJson(): JsonObject = TelemetryJson.json.encodeToJsonElement(this).jsonObject
 }
 
 object TelemetryJson {
@@ -55,19 +63,16 @@ object TelemetryJson {
         ignoreUnknownKeys = true
     }
 
-    fun eventLine(
+    fun event(
         event: String,
         detail: String? = null,
         data: JsonObject? = null,
         tsMs: Long = System.currentTimeMillis(),
-    ): String {
-        val obj = buildJsonObject {
-            put("kind", "event")
-            put("tsMs", tsMs)
-            put("event", event)
-            if (detail != null) put("detail", detail)
-            if (data != null) put("data", data)
-        }
-        return obj.toString()
+    ): JsonObject = buildJsonObject {
+        put("kind", "event")
+        put("tsMs", tsMs)
+        put("event", event)
+        if (detail != null) put("detail", detail)
+        if (data != null) put("data", data)
     }
 }

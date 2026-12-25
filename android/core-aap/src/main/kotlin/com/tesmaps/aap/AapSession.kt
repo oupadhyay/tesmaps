@@ -33,6 +33,9 @@ class AapSession(
         /** One Annex-B access unit. A keyframe always starts with SPS and PPS. */
         fun onVideo(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean)
 
+        /** Called on the send thread with the time since [sendTouch]. */
+        fun onTouchSent(delayMs: Double) {}
+
         /** The last call of a session. [byUser] means that Android Auto was closed on purpose, not that it failed. */
         fun onEnded(reason: String, byUser: Boolean)
     }
@@ -88,7 +91,7 @@ class AapSession(
             else -> return
         }
         val timestampNs = System.nanoTime()
-        sendLater(AapChannel.INPUT, AapId.INPUT_REPORT) {
+        val report = proto {
             int(1, timestampNs)
             message(3) {
                 for (pointer in event.pointers) {
@@ -101,6 +104,10 @@ class AapSession(
                 int(2, event.actionIndex)
                 int(3, action)
             }
+        }
+        runLater {
+            it.send(AapChannel.INPUT, AapId.INPUT_REPORT, report)
+            listener.onTouchSent((System.nanoTime() - timestampNs) / 1_000_000.0)
         }
     }
 

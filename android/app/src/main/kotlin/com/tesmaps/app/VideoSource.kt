@@ -38,6 +38,7 @@ class AndroidAutoSource(
     private val microphone: AapMicrophone,
     private val onEncodedWireFrame: (wireFrame: ByteArray, isKeyframe: Boolean) -> Unit,
     private val onStatus: (message: String, health: StageHealth) -> Unit,
+    private val onTouchSent: (delayMs: Double) -> Unit,
 ) : VideoSource {
     private val stopped = CountDownLatch(1)
     private val sequence = AtomicInteger()
@@ -97,6 +98,8 @@ class AndroidAutoSource(
                     )
                     onEncodedWireFrame(frame, isKeyframe)
                 }
+
+                override fun onTouchSent(delayMs: Double) = this@AndroidAutoSource.onTouchSent(delayMs)
 
                 override fun onEnded(reason: String, byUser: Boolean) {
                     retry = !byUser

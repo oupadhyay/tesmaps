@@ -8,7 +8,6 @@ export interface TelemetrySample {
   readonly tsMs: number;
   readonly state: string;
   readonly link: string;
-  readonly linkDetail: string;
   readonly rttMs: number | null;
   readonly rxFps: number;
   readonly renderFps: number;
@@ -41,8 +40,8 @@ export interface SmokeEventRecord {
   readonly payload: SmokeEventControlMessage;
 }
 
-export interface SmokeReportPayload {
-  readonly schema: "tesmaps-phase0-report-v1";
+export interface ReportPayload {
+  readonly schema: "tesmaps-report-v2";
   readonly exportedAtIso: string;
   readonly environment: {
     readonly userAgent: string;
@@ -55,7 +54,6 @@ export interface SmokeReportPayload {
     readonly serviceWorkerControlled: boolean;
   };
   readonly target: {
-    readonly url: string;
     readonly epoch: number | null;
     readonly certSha256Prefix: string | null;
     readonly videoPreset: VideoPreset;
@@ -64,14 +62,14 @@ export interface SmokeReportPayload {
   readonly summary: {
     readonly sampleCount: number;
     readonly markCount: number;
-    readonly smokeEventCount: number;
+    readonly testEventCount: number;
     readonly totalRxFrames: number;
     readonly totalRenderedFrames: number;
     readonly totalDroppedFrames: number;
     readonly touchEventsSent: number;
   };
   readonly marks: readonly MarkEntry[];
-  readonly smokeEvents: readonly SmokeEventRecord[];
+  readonly testEvents: readonly SmokeEventRecord[];
   readonly samples: readonly TelemetrySample[];
 }
 
@@ -96,7 +94,6 @@ export class TelemetryCollector {
       tsMs: now,
       state: transport.state,
       link: transport.mode === "ws" ? "tcp" : "udp",
-      linkDetail: transport.detail,
       rttMs: transport.rttMs,
       rxFps: video.rxFps,
       renderFps: video.renderFps,
@@ -173,9 +170,9 @@ export class TelemetryCollector {
     videoPreset: VideoPreset;
     audioMode: AudioMode;
     touchEventsSent: number;
-  }): SmokeReportPayload {
+  }): ReportPayload {
     return {
-      schema: "tesmaps-phase0-report-v1",
+      schema: "tesmaps-report-v2",
       exportedAtIso: new Date().toISOString(),
       environment: {
         userAgent: navigator.userAgent,
@@ -188,7 +185,6 @@ export class TelemetryCollector {
         serviceWorkerControlled: Boolean(navigator.serviceWorker?.controller)
       },
       target: {
-        url: params.transport.url,
         epoch: params.transport.epoch,
         certSha256Prefix: params.transport.certHashHex
           ? params.transport.certHashHex.slice(0, 16)
@@ -199,26 +195,26 @@ export class TelemetryCollector {
       summary: {
         sampleCount: this.samples.length,
         markCount: this.marks.length,
-        smokeEventCount: this.smokeEvents.length,
+        testEventCount: this.smokeEvents.length,
         totalRxFrames: params.video.totalRxFrames,
         totalRenderedFrames: params.video.totalRenderedFrames,
         totalDroppedFrames: params.video.droppedFrames,
         touchEventsSent: params.touchEventsSent
       },
       marks: this.marks.slice(),
-      smokeEvents: this.smokeEvents.slice(),
+      testEvents: this.smokeEvents.slice(),
       samples: this.samples.slice()
     };
   }
 
-  downloadReport(report: SmokeReportPayload): void {
+  downloadReport(report: ReportPayload): void {
     const json = JSON.stringify(report, null, 2);
     const blob = new Blob([json], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const stamp = report.exportedAtIso.replace(/[:.]/g, "-");
     const link = document.createElement("a");
     link.href = url;
-    link.download = `tesmaps-phase0-report-${stamp}.json`;
+    link.download = `tesmaps-report-${stamp}.json`;
     document.body.appendChild(link);
     link.click();
     link.remove();

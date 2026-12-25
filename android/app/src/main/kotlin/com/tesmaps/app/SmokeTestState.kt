@@ -127,7 +127,11 @@ object TesmapsRuntime {
                 }
             }
             if (telemetryRecorder == null) {
-                telemetryRecorder = TelemetryRecorder(context)
+                telemetryRecorder = TelemetryRecorder(
+                    context,
+                    appVersion = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                    secrets = { listOfNotNull(pairingStore?.getOrCreatePairingCode()) },
+                )
             }
         }
     }

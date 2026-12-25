@@ -1,5 +1,6 @@
 import type { VideoPacket } from "../protocol/wire.ts";
 import { FramePacer } from "./pacer.ts";
+import { SmoothnessMeter } from "./smoothness.ts";
 
 export type VideoRendererKind = "webgl2" | "canvas2d" | "none";
 
@@ -119,6 +120,7 @@ export class VideoPipeline {
   /** Frames given to the decoder that have not come out yet. */
   private inDecoder = 0;
   private readonly pacer = new FramePacer<VideoFrame>();
+  readonly smoothness = new SmoothnessMeter();
   private rafRequestedAt = 0;
   private rafId: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
@@ -338,6 +340,8 @@ export class VideoPipeline {
       return;
     }
 
+    this.smoothness.onArrival(pkt.seq, Number(pkt.timestampUs) / 1000, performance.now());
+
     const ownSps = pkt.isKeyframe ? codecFromSps(pkt.data) : null;
     const codec = ownSps ?? (pkt.isKeyframe && this.cachedSpsPps ? codecFromSps(this.cachedSpsPps) : null);
     if (!this.ensureDecoder(codec) || !this.decoder) {
@@ -476,6 +480,7 @@ export class VideoPipeline {
 
       this.totalRenderedFrames++;
       this.renderWindowCount++;
+      this.smoothness.onDraw(frame.timestamp / 1000, performance.now());
       if (!this.hasActiveFrame) {
         this.hasActiveFrame = true;
         this.callbacks.onFirstFrame?.(this.videoWidth, this.videoHeight);
@@ -508,6 +513,7 @@ export class VideoPipeline {
     }
     this.pacer.drop(0, (frame) => frame.close());
     this.pacer.reset();
+    this.smoothness.reset();
     this.encoded.length = 0;
     this.closeDecoderOnly();
     this.waitingForKeyframe = true;

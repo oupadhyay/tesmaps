@@ -1,7 +1,5 @@
 package com.tesmaps.telemetry
 
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -9,12 +7,7 @@ import org.junit.Test
 class TelemetrySerializationTest {
 
     @Test
-    fun sampleSerializesToValidSingleLineJsonWithMergedBrowserTelemetry() {
-        val browserSnap = buildJsonObject {
-            put("decodedFps", 59.8)
-            put("decodeQueueSize", 1)
-            put("rttMs", 3.4)
-        }
+    fun sampleSerializesToValidSingleLineJson() {
         val sample = TelemetrySample(
             tsMs = 1_700_000_000_000L,
             uptimeSec = 42L,
@@ -33,9 +26,6 @@ class TelemetrySerializationTest {
             audioFramesTotal = 150L,
             idrRequestsTotal = 2L,
             touchEventsTotal = 14L,
-            lastTouchXNorm = 32768,
-            lastTouchYNorm = 16384,
-            lastTouchAction = 0,
             hfpScoSetupMs = 315L,
             micStartupMs = 48L,
             micRmsDbfs = -36.25,
@@ -50,13 +40,13 @@ class TelemetrySerializationTest {
             clientConnected = true,
             scoActive = false,
             browserRttMs = 3.4,
-            browserTelemetry = browserSnap,
+            sourceFrameGapMs = DurationStats.Summary(count = 300, p50 = 16.7, p95 = 21.0, max = 90.0),
         )
 
-        val line = sample.toJsonLine()
+        val line = sample.toJson().toString()
         assertTrue(!line.contains('\n'))
         assertTrue(line.contains("\"videoSentFps\":60"))
-        assertTrue(line.contains("\"decodedFps\":59.8"))
+        assertTrue(line.contains("\"p95\":21.0"))
         assertTrue(line.contains("\"hfpScoSetupMs\":315"))
     }
 

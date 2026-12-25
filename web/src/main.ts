@@ -265,15 +265,25 @@ function bootstrap(): void {
     const aStats = audio.getStats();
     const sample = telemetry.recordSample(tStatus, vStats, aStats, settings.audioMode);
     if (activeTransport.isConnected()) {
+      // The phone keeps this in its own log. No addresses and no touch positions in here.
       activeTransport.sendJson({
         type: "telemetry",
         tsMs: sample.tsMs,
-        linkDetail: sample.linkDetail,
+        link: sample.link,
         rttMs: sample.rttMs,
         rxFps: sample.rxFps,
         renderFps: sample.renderFps,
-        decodeQueueSize: sample.decodeQueueSize,
+        rxTotal: vStats.totalRxFrames,
+        drawnTotal: vStats.totalRenderedFrames,
+        freezes: video.smoothness.freezes,
+        arrivalGapMs: video.smoothness.takeGaps(),
         droppedFrames: sample.droppedFrames,
+        drops: vStats.drops,
+        bufferedFrames: vStats.bufferedFrames,
+        bufferDelayMs: vStats.bufferDelayMs,
+        touchSendMs: touch.sendDelays.take(),
+        decodeQueueSize: sample.decodeQueueSize,
+        codec: vStats.codec,
         videoWidth: sample.videoWidth,
         videoHeight: sample.videoHeight,
         renderer: sample.renderer,

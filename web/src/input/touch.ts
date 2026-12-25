@@ -9,6 +9,7 @@ import {
   type TouchAction,
   type TouchPointer
 } from "../protocol/wire.ts";
+import { DurationWindow } from "../telemetry/window.ts";
 import type { DisplayRect } from "../video/decoder.ts";
 
 interface ActiveTouch {
@@ -51,6 +52,9 @@ export class TouchController {
   private moveRafId: number | null = null;
   private showDots = false;
   private eventsSent = 0;
+  /** From the browser's touch event until it is handed to the network. */
+  readonly sendDelays = new DurationWindow();
+  private oldestEventAt: number | null = null;
 
   private readonly onPointerDown = (ev: PointerEvent) => {
     if (ev.pointerType === "mouse" && ev.button !== 0) return;
@@ -60,6 +64,7 @@ export class TouchController {
 
     ev.preventDefault();
     this.onUserActivity?.();
+    this.oldestEventAt ??= ev.timeStamp;
 
     try {
       this.surface.setPointerCapture(ev.pointerId);
@@ -91,6 +96,7 @@ export class TouchController {
     const entry = this.active.get(ev.pointerId);
     if (!entry) return;
     ev.preventDefault();
+    this.oldestEventAt ??= ev.timeStamp;
 
     const coords = this.normalize(ev.clientX, ev.clientY);
     entry.xNorm = coords.xNorm;
@@ -111,6 +117,7 @@ export class TouchController {
   private readonly onPointerUp = (ev: PointerEvent) => {
     if (!this.active.has(ev.pointerId)) return;
     ev.preventDefault();
+    this.oldestEventAt ??= ev.timeStamp;
 
     // Update final coordinate and flush any queued move before lifting
     const entry = this.active.get(ev.pointerId)!;
@@ -230,6 +237,8 @@ export class TouchController {
     }));
     this.eventsSent++;
     this.onSendTouch(action, actionIndex, wirePointers);
+    if (this.oldestEventAt !== null) this.sendDelays.add(performance.now() - this.oldestEventAt);
+    this.oldestEventAt = null;
   }
 
   private renderDots(): void {

@@ -69,6 +69,9 @@ class SmokeTestForegroundService : Service() {
     private val lastDropIdrMs = AtomicLong(0L)
     /** Sequence number of the last frame accepted for the current client, or -1. */
     private val lastSentVideoSeq = AtomicInteger(-1)
+    /** The send queue refused a frame and waits for a keyframe. */
+    @Volatile
+    private var sendQueueBroken = false
     private val webSockets = WebSocketHub(
         callback = LinkCallback(TransportMode.WEBSOCKET),
         log = { Log.d(TAG, it) },
@@ -118,6 +121,7 @@ class SmokeTestForegroundService : Service() {
     private var thermalStatus = PowerManager.THERMAL_STATUS_NONE
     private val thermalListener = PowerManager.OnThermalStatusChangedListener { status ->
         thermalStatus = status
+        telemetry.counters.thermalStatus.set(status.toLong())
         telemetry.recordEvent("thermal_status", status.toString())
         sendControlMessage(WireFormat.ControlMessage.PhoneStatus(status))
     }
@@ -133,10 +137,12 @@ class SmokeTestForegroundService : Service() {
             Log.i(TAG, "Tesla client connected over ${link.id}: $remoteAddr")
             activeLink.set(link)
             lastSentVideoSeq.set(-1)
+            sendQueueBroken = false
             clientConnected.set(true)
             carWaitJob.getAndSet(null)?.cancel()
             telemetry.counters.clientConnected.set(1L)
-            telemetry.recordEvent("client_connected", "${link.id} $remoteAddr")
+            telemetry.counters.link.set(link.linkName)
+            telemetry.recordEvent("client_connected", link.linkName)
 
             TesmapsRuntime.updateState {
                 it.copy(
@@ -184,7 +190,8 @@ class SmokeTestForegroundService : Service() {
             if (!activeLink.compareAndSet(link, null)) return
             clientConnected.set(false)
             telemetry.counters.clientConnected.set(0L)
-            telemetry.recordEvent("client_disconnected", "${link.id} $reason")
+            telemetry.counters.link.set(null)
+            telemetry.recordEvent("client_disconnected", "${link.linkName} $reason")
 
             TesmapsRuntime.updateState {
                 it.copy(
@@ -262,11 +269,6 @@ class SmokeTestForegroundService : Service() {
                 return
             }
             telemetry.counters.touchEventsReceived.incrementAndGet()
-            val primary = event.pointers.getOrNull(event.actionIndex) ?: event.pointers.first()
-            telemetry.counters.lastTouchXNorm.set(primary.xNorm.toLong())
-            telemetry.counters.lastTouchYNorm.set(primary.yNorm.toLong())
-            telemetry.counters.lastTouchAction.set(event.action.toLong())
-
             encoder?.onTouch(event)
         }
 
@@ -374,6 +376,7 @@ class SmokeTestForegroundService : Service() {
         telemetry.counters.videoWidth.set(activeVideoPreset.width.toLong())
         telemetry.counters.videoHeight.set(activeVideoPreset.height.toLong())
         telemetry.counters.videoTargetFps.set(activeVideoPreset.fps.toLong())
+        telemetry.counters.thermalStatus.set(thermalStatus.toLong())
         telemetry.start()
 
         // Without it the locked phone may not answer the car.
@@ -433,7 +436,7 @@ class SmokeTestForegroundService : Service() {
             if (handle != 0L) {
                 telemetry.counters.wtServerActive.set(1L)
                 val modeTag = if (activeUseVpn) "vpn" else "direct-no-vpn"
-                telemetry.recordEvent("wt_started", "$WT_BIND_IP:$WT_PORT (host=$activeTargetIp, mode=$modeTag)")
+                telemetry.recordEvent("wt_started", modeTag)
                 TesmapsRuntime.updateState {
                     it.copy(
                         wtStage = StageHealth.OK,
@@ -480,7 +483,7 @@ class SmokeTestForegroundService : Service() {
             TesmapsRuntime.updateState { it.copy(webStage = StageHealth.ERROR, lastSmokeResult = "Web page server failed: ${t.message}") }
             return
         }
-        telemetry.recordEvent("web_server", url)
+        telemetry.recordEvent("web_server", "started")
         TesmapsRuntime.updateState { it.copy(webStage = StageHealth.OK, targetUrl = url) }
     }
 
@@ -604,12 +607,13 @@ class SmokeTestForegroundService : Service() {
             VideoSourceKind.ANDROID_AUTO -> AndroidAutoSource(
                 identityDir = TesmapsRuntime.headUnitIdentityDir(this),
                 preset = preset,
-                microphone = PhoneMicrophone(this) { telemetry.recordEvent("voice_input", it) },
+                microphone = PhoneMicrophone(this) { event, detail -> telemetry.recordEvent(event, detail) },
                 onEncodedWireFrame = ::onEncodedFrame,
                 onStatus = { msg, health ->
                     telemetry.recordEvent("android_auto", msg)
                     TesmapsRuntime.updateState { it.copy(videoStage = health, statusDetail = msg) }
                 },
+                onTouchSent = telemetry.counters.touchDelays::add,
             )
         }
         encoder = source
@@ -623,14 +627,20 @@ class SmokeTestForegroundService : Service() {
     private fun onEncodedFrame(wireFrame: ByteArray, isKeyframe: Boolean) {
         telemetry.counters.videoFramesEncoded.incrementAndGet()
         if (!clientConnected.get()) return
+        telemetry.counters.frameGaps.mark()
         videoBoost.onFrame(allowed = thermalStatus < PowerManager.THERMAL_STATUS_MODERATE)
         if (sendVideo(wireFrame, isKeyframe)) {
             lastSentVideoSeq.set(WireFormat.videoSeq(wireFrame))
+            sendQueueBroken = false
             telemetry.counters.videoFramesSent.incrementAndGet()
             telemetry.counters.videoBytesSent.addAndGet(wireFrame.size.toLong())
             if (isKeyframe) telemetry.counters.videoKeyframesSent.incrementAndGet()
         } else {
             telemetry.counters.videoFramesDropped.incrementAndGet()
+            // One refused frame makes the ones after it useless until the next keyframe.
+            val reason = if (sendQueueBroken) telemetry.counters.videoDropsUntilKeyframe else telemetry.counters.videoDropsQueueFull
+            reason.incrementAndGet()
+            sendQueueBroken = true
             requestIdrAfterDrop()
         }
     }
@@ -870,7 +880,8 @@ class SmokeTestForegroundService : Service() {
                 put("durationMs", result.durationMs)
                 result.deviceName?.let { put("deviceName", it) }
             }
-            telemetry.recordEvent("hfp_test", summary, metrics)
+            // Without the summary, because it names the Bluetooth device.
+            telemetry.recordEvent("hfp_test", result.error, metrics)
             sendSmokeEvent(
                 event = "hfp_test",
                 status = if (result.success) "ok" else "error",
@@ -963,7 +974,7 @@ class SmokeTestForegroundService : Service() {
                 result.routedDeviceName?.let { put("routedDevice", it) }
                 fgsElevationError?.let { put("fgsElevationError", it) }
             }
-            telemetry.recordEvent(mode.wireName, summary, metrics)
+            telemetry.recordEvent(mode.wireName, result.error, metrics)
             sendSmokeEvent(
                 event = mode.wireName,
                 status = if (result.success) "ok" else "error",

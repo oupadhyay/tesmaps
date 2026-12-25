@@ -23,7 +23,7 @@ import java.util.Locale
  */
 class PhoneMicrophone(
     private val context: Context,
-    private val onEvent: (String) -> Unit,
+    private val onEvent: (event: String, detail: String?) -> Unit,
 ) : AapMicrophone {
     private class Recording(val recorder: AudioRecord) {
         @Volatile var stopped = false
@@ -37,7 +37,7 @@ class PhoneMicrophone(
     override fun start(onPcm: (ByteArray) -> Unit): Boolean {
         stop()
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            onEvent("Voice input needs the microphone permission")
+            onEvent("voice_error", "Voice input needs the microphone permission")
             return false
         }
         var recorder: AudioRecord? = null
@@ -62,12 +62,13 @@ class PhoneMicrophone(
             check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "recording did not start" }
         } catch (t: Exception) {
             recorder?.release()
-            onEvent("Voice input failed: ${t.message}")
+            onEvent("voice_error", "Voice input failed: ${t.message}")
             return false
         }
         val recording = Recording(recorder)
         recording.thread = Thread({ read(recording, onPcm) }, "tesmaps-mic").apply { isDaemon = true }
         current = recording
+        onEvent("voice_start", null)
         recording.thread.start()
         return true
     }
@@ -107,8 +108,9 @@ class PhoneMicrophone(
         } finally {
             recorder.release()
             onEvent(
+                "voice_stop",
                 String.format(
-                    Locale.US, "Voice input: %.1f s, peak %.0f dBFS%s",
+                    Locale.US, "%.1f s, peak %.0f dBFS%s",
                     total.toDouble() / SAMPLE_RATE, peakDbfs, if (silenced) ", silenced by Android" else "",
                 ),
             )
