@@ -20,7 +20,7 @@ class VpnFailureDiagnosticTest {
         // Assert
         assertEquals(VpnFailureDiagnostic.Cause.DISALLOW_CONFIG_VPN_POLICY, diag.cause)
         assertTrue(diag.userMessage.contains("DISALLOW_CONFIG_VPN"))
-        assertTrue(diag.userMessage.contains("Hotspot (No VPN)"))
+        assertTrue(diag.userMessage.contains("Start without VPN"))
     }
 
     @Test
@@ -46,7 +46,6 @@ class VpnFailureDiagnosticTest {
 
         // Assert
         assertEquals(VpnFailureDiagnostic.Cause.HIDDEN_ALWAYS_ON_OR_CANCELED, diag.cause)
-        assertTrue(diag.userMessage.contains("Always-on for other VPN apps"))
-        assertTrue(diag.userMessage.contains("Hotspot (No VPN)"))
+        assertTrue(diag.userMessage.contains("other VPN apps"))
     }
 }

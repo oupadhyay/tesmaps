@@ -1,7 +1,6 @@
 package com.tesmaps.app
 
 import android.content.Context
-import com.tesmaps.audio.AudioMetrics
 import com.tesmaps.audio.HfpScoAudioManager
 import com.tesmaps.net.LocalIpDetector
 import com.tesmaps.net.TlsIdentity
@@ -12,6 +11,9 @@ import com.tesmaps.telemetry.TelemetryRecorder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
@@ -33,7 +35,7 @@ data class SmokeTestUiState(
     val virtualIpPreset: VirtualIpPreset = VirtualIpPreset.DEFAULT,
     val resolvedHostIp: String = VirtualIpPreset.DEFAULT.ip,
     val resolvedHostLabel: String = VirtualIpPreset.DEFAULT.ip,
-    val showVpnRecoveryActions: Boolean = false,
+    val vpnBlock: VpnFailureDiagnostic.Cause? = null,
     val videoPreset: VideoPreset = VideoPreset.DEFAULT,
     val transportMode: TransportMode = TransportMode.WEBTRANSPORT,
     val videoSource: VideoSourceKind = VideoSourceKind.TEST_PATTERN,
@@ -50,27 +52,22 @@ data class SmokeTestUiState(
     val videoStage: StageHealth = StageHealth.OFF,
     val audioStage: StageHealth = StageHealth.OFF,
 
-    val clientAddress: String? = null,
+    val carLink: CarLink = CarLink.NONE,
+    /** The link in use. The page can leave the selected one by itself. */
+    val connectedOver: TransportMode? = null,
+    /** The last session ended because no car came. */
+    val stoppedWithoutCar: Boolean = false,
     val statusDetail: String? = null,
     val lastSmokeResult: String = "Idle",
     val isWebAudioTestRunning: Boolean = false,
     val isHfpTestRunning: Boolean = false,
     val activeMicModeLabel: String? = null,
 
-    // Live compact metrics
+    // Updated only while the screen shows them. The exported report has the rest.
     val videoSentFps: Int = 0,
-    val videoEncodedFps: Int = 0,
     val videoDrops: Long = 0L,
-    val scoLatencyMs: Long = -1L,
-    val micRmsDbfs: Double = AudioMetrics.MIN_DBFS,
-    val micStartupMs: Long = -1L,
-    val jvmHeapMb: Double = 0.0,
     val pssMb: Double = 0.0,
-    val batteryPct: Int = -1,
-    val wakeLockHeld: Boolean = false,
-    val wifiLockHeld: Boolean = false,
     val browserRttMs: Double? = null,
-    val lastTouchSummary: String = "--",
 )
 
 /**
@@ -79,6 +76,9 @@ data class SmokeTestUiState(
 object TesmapsRuntime {
     private val _uiState = MutableStateFlow(SmokeTestUiState())
     val uiState: StateFlow<SmokeTestUiState> = _uiState.asStateFlow()
+
+    /** The activity stops collecting when the screen turns off or another app covers it. */
+    val screenVisible: Flow<Boolean> = _uiState.subscriptionCount.map { it > 0 }.distinctUntilChanged()
 
     @Volatile
     private var pairingStore: PairingStore? = null

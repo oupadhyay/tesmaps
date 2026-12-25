@@ -4,7 +4,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Lock-free, zero-allocation [AtomicLong] telemetry counters updated on hot media/network threads
- * and sampled at 1 Hz by [TelemetryRecorder].
+ * and sampled by [TelemetryRecorder].
  */
 class TelemetryCounters {
     val videoFramesEncoded = AtomicLong(0L)

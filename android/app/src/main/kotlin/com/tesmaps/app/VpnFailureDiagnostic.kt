@@ -58,15 +58,15 @@ object VpnFailureDiagnostic {
         return when {
             disallowConfigVpn -> Result(
                 cause = Cause.DISALLOW_CONFIG_VPN_POLICY,
-                userMessage = "VPN blocked by Android policy (DISALLOW_CONFIG_VPN). Use Hotspot (No VPN) below.",
+                userMessage = "Android’s settings do not allow a VPN on this phone (DISALLOW_CONFIG_VPN). Start without VPN instead.",
             )
             hasActiveVpnTransport -> Result(
                 cause = Cause.ACTIVE_OR_ALWAYS_ON_VPN,
-                userMessage = "Another VPN is active or Always-on. Disable Always-on in VPN Settings, or use Hotspot (No VPN).",
+                userMessage = "tesmaps needs Android’s one VPN slot to reach the car. Turn off “Always-on” for the other VPN, then start again.",
             )
             else -> Result(
                 cause = Cause.HIDDEN_ALWAYS_ON_OR_CANCELED,
-                userMessage = "VPN prompt canceled. If no prompt appeared, turn off Always-on for other VPN apps in VPN Settings (even if disconnected), or use Hotspot (No VPN).",
+                userMessage = "tesmaps needs Android’s one VPN slot to reach the car. If Android did not ask, turn off “Always-on” for other VPN apps, then start again.",
             )
         }
     }

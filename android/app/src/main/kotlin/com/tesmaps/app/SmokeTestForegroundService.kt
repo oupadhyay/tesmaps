@@ -35,7 +35,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.buildJsonObject
@@ -107,6 +111,7 @@ class SmokeTestForegroundService : Service() {
     @Volatile
     private var activePairingCode: String = ""
 
+    private val carWaitJob = AtomicReference<Job?>(null)
     private var webAudioJob: Job? = null
     private var hfpJob: Job? = null
     private var micJob: Job? = null
@@ -118,17 +123,19 @@ class SmokeTestForegroundService : Service() {
             activeLink.set(link)
             lastSentVideoSeq.set(-1)
             clientConnected.set(true)
+            carWaitJob.getAndSet(null)?.cancel()
             telemetry.counters.clientConnected.set(1L)
             telemetry.recordEvent("client_connected", "${link.id} $remoteAddr")
 
             TesmapsRuntime.updateState {
                 it.copy(
                     clientStage = StageHealth.OK,
-                    clientAddress = remoteAddr,
+                    carLink = CarLink.CONNECTED,
+                    connectedOver = link,
                     statusDetail = "Client connected over ${link.label}: $remoteAddr",
                 )
             }
-            updateNotification("Tesla connected ($remoteAddr)")
+            updateNotification("On the car screen")
 
             // Send initial hello + active video/audio config and trigger immediate IDR
             sendControlMessage(
@@ -155,6 +162,7 @@ class SmokeTestForegroundService : Service() {
                 )
             )
             encoder?.requestIdr()
+            startStreamForCar()
         }
 
         override fun onClientDisconnected(reason: String) {
@@ -168,12 +176,14 @@ class SmokeTestForegroundService : Service() {
             TesmapsRuntime.updateState {
                 it.copy(
                     clientStage = if (serverRunning.get()) StageHealth.PENDING else StageHealth.OFF,
-                    clientAddress = null,
+                    carLink = if (serverRunning.get()) CarLink.RECONNECTING else CarLink.NONE,
+                    connectedOver = null,
                     statusDetail = "Client disconnected: $reason",
                 )
             }
             if (serverRunning.get()) {
-                updateNotification("Waiting for Tesla on $activeTargetIp:$WT_PORT")
+                updateNotification("Waiting for the car")
+                waitForCar(hadCar = true)
             }
         }
 
@@ -244,16 +254,6 @@ class SmokeTestForegroundService : Service() {
             telemetry.counters.lastTouchAction.set(event.action.toLong())
 
             encoder?.onTouch(event)
-
-            val summary = String.format(
-                Locale.US,
-                "%.2f, %.2f (%s x%d)",
-                primary.xFloat,
-                primary.yFloat,
-                event.actionLabel,
-                event.pointers.size,
-            )
-            TesmapsRuntime.updateState { it.copy(lastTouchSummary = summary) }
         }
 
         override fun onServerError(message: String) {
@@ -283,7 +283,7 @@ class SmokeTestForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                promoteForegroundForVoice("Starting Phase 0 server...")
+                promoteForegroundForVoice("Starting")
                 val store = TesmapsRuntime.store(this)
                 activePairingCode = intent.getStringExtra(EXTRA_PAIRING_CODE)
                     ?: store.getOrCreatePairingCode()
@@ -360,7 +360,8 @@ class SmokeTestForegroundService : Service() {
         telemetry.counters.videoTargetFps.set(activeVideoPreset.fps.toLong())
         telemetry.start()
 
-        acquirePowerAndWifiLocks()
+        // Without it the locked phone may not answer the car.
+        acquireWakeLock()
 
         TesmapsRuntime.updateState {
             it.copy(
@@ -371,7 +372,10 @@ class SmokeTestForegroundService : Service() {
                 videoStage = StageHealth.PENDING,
                 audioStage = StageHealth.OK,
                 resolvedHostIp = activeTargetIp,
-                showVpnRecoveryActions = false,
+                carLink = CarLink.NONE,
+                connectedOver = null,
+                vpnBlock = null,
+                stoppedWithoutCar = false,
                 statusDetail = if (activeUseVpn) {
                     "Bringing up local VPN ($activeTargetIp)..."
                 } else {
@@ -386,8 +390,8 @@ class SmokeTestForegroundService : Service() {
             TesmapsVpnService.startVpn(this, activeTargetIp)
         }
 
-        // 2. Start hardware synthetic H.264 encoder immediately
-        startVideoEncoder(activeVideoPreset)
+        // 2. The video source and the Wi-Fi lock cost battery, so they wait for the car: startStreamForCar()
+        waitForCar(hadCar = false)
 
         // 3. Start Rust WebTransport QUIC server bound to 0.0.0.0:4433 with cert SAN = activeTargetIp
         serviceScope.launch {
@@ -424,20 +428,20 @@ class SmokeTestForegroundService : Service() {
                         },
                     )
                 }
-                updateNotification("Ready on $activeTargetIp:$WT_PORT")
+                updateNotification(readyStatusText())
             } else {
                 telemetry.counters.wtServerActive.set(0L)
                 TesmapsRuntime.updateState {
                     it.copy(
                         wtStage = StageHealth.ERROR,
                         statusDetail = if (!WebTransportBridge.isNativeLoaded) {
-                            "libtesmaps_wt.so not packaged yet (VPN & H.264 encoder active)"
+                            "libtesmaps_wt.so is not in this build"
                         } else {
                             "Failed to start WebTransport server on :$WT_PORT"
                         },
                     )
                 }
-                updateNotification("VPN/H.264 running (WebTransport native lib pending)")
+                updateNotification("UDP is not available")
             }
         }
     }
@@ -467,6 +471,7 @@ class SmokeTestForegroundService : Service() {
     private fun stopSmokeServer() {
         serverRunning.set(false)
         clientConnected.set(false)
+        carWaitJob.getAndSet(null)?.cancel()
         webServer.stop()
         activeLink.set(null)
 
@@ -489,7 +494,7 @@ class SmokeTestForegroundService : Service() {
         if (activeUseVpn || TesmapsVpnService.state.value.isRunning) {
             TesmapsVpnService.stopVpn(this)
         }
-        releasePowerAndWifiLocks()
+        releaseWakeLock()
         telemetry.stop()
 
         TesmapsRuntime.updateState {
@@ -501,7 +506,8 @@ class SmokeTestForegroundService : Service() {
                 clientStage = StageHealth.OFF,
                 videoStage = StageHealth.OFF,
                 audioStage = StageHealth.OFF,
-                clientAddress = null,
+                carLink = CarLink.NONE,
+                connectedOver = null,
                 isWebAudioTestRunning = false,
                 isHfpTestRunning = false,
                 activeMicModeLabel = null,
@@ -514,12 +520,53 @@ class SmokeTestForegroundService : Service() {
         }
     }
 
-    private fun startVideoEncoder(preset: VideoPreset) {
-        synchronized(encoderLock) {
-            if (!serverRunning.get()) return
-            startVideoEncoderLocked(preset)
+    private fun waitForCar(hadCar: Boolean) {
+        val job = serviceScope.launch {
+            CarWait.run(
+                hadCar = hadCar,
+                onLost = {
+                    TesmapsRuntime.updateState {
+                        if (it.carLink == CarLink.RECONNECTING) it.copy(carLink = CarLink.LOST) else it
+                    }
+                },
+                onReleaseStream = ::releaseStream,
+                onStop = { mainExecutor.execute(::stopWithoutCar) },
+            )
+        }
+        carWaitJob.getAndSet(job)?.cancel()
+    }
+
+    private fun stopWithoutCar() {
+        if (clientConnected.get() || !serverRunning.get()) return
+        telemetry.recordEvent("stopped_without_car", "${CarWait.STOP_AFTER_MS / 60_000} min")
+        TesmapsRuntime.updateState { it.copy(stoppedWithoutCar = true) }
+        stopSmokeServer()
+        stopSelf()
+    }
+
+    /** Runs apart from the caller, which is the thread that reads the car's messages. */
+    private fun startStreamForCar() {
+        serviceScope.launch {
+            synchronized(encoderLock) {
+                if (!serverRunning.get() || !clientConnected.get()) return@launch
+                acquireWifiLock()
+                if (encoder == null) startVideoEncoderLocked(activeVideoPreset)
+            }
         }
     }
+
+    private fun releaseStream() {
+        synchronized(encoderLock) {
+            if (clientConnected.get()) return
+            stopVideoEncoderLocked()
+            releaseWifiLock()
+        }
+        telemetry.recordEvent("stream_released", "no car")
+        TesmapsRuntime.updateState { it.copy(videoStage = StageHealth.PENDING) }
+    }
+
+    /** False while waiting for the car: a new setting is then only stored. */
+    private fun streamWanted() = serverRunning.get() && (clientConnected.get() || encoder != null)
 
     private fun startVideoEncoderLocked(preset: VideoPreset) {
         stopVideoEncoderLocked()
@@ -573,7 +620,11 @@ class SmokeTestForegroundService : Service() {
 
     /** Also restarts Android Auto after the user closed it. */
     private fun switchVideoSource() {
-        serviceScope.launch { startVideoEncoder(activeVideoPreset) }
+        serviceScope.launch {
+            synchronized(encoderLock) {
+                if (streamWanted()) startVideoEncoderLocked(activeVideoPreset)
+            }
+        }
     }
 
     private fun sendVideo(frame: ByteArray, isKeyframe: Boolean): Boolean = when (activeLink.get()) {
@@ -609,6 +660,7 @@ class SmokeTestForegroundService : Service() {
     private fun stopVideoEncoder() {
         synchronized(encoderLock) {
             stopVideoEncoderLocked()
+            releaseWifiLock()
         }
     }
 
@@ -630,7 +682,7 @@ class SmokeTestForegroundService : Service() {
                 activeVideoPreset = preset
                 TesmapsRuntime.store(this@SmokeTestForegroundService).setVideoPreset(preset)
                 TesmapsRuntime.updateState { it.copy(videoPreset = preset) }
-                if (!serverRunning.get()) return@synchronized
+                if (!streamWanted()) return@synchronized
                 if (alreadyRunningSamePreset) {
                     encoder?.requestIdr()
                     return@synchronized
@@ -814,7 +866,6 @@ class SmokeTestForegroundService : Service() {
                 it.copy(
                     isHfpTestRunning = false,
                     audioStage = if (result.success) StageHealth.OK else StageHealth.ERROR,
-                    scoLatencyMs = if (result.scoSetupMs >= 0L) result.scoSetupMs else it.scoLatencyMs,
                     lastSmokeResult = summary,
                 )
             }
@@ -860,10 +911,7 @@ class SmokeTestForegroundService : Service() {
             val result = micProbeManager.runProbe(
                 mode = mode,
                 durationMs = durationMs,
-                onLiveLevel = { rmsDb, _ ->
-                    telemetry.counters.setMicRmsDbfs(rmsDb)
-                    TesmapsRuntime.updateState { it.copy(micRmsDbfs = rmsDb) }
-                },
+                onLiveLevel = { rmsDb, _ -> telemetry.counters.setMicRmsDbfs(rmsDb) },
             )
 
             if (result.startupLatencyMs >= 0L) {
@@ -912,8 +960,6 @@ class SmokeTestForegroundService : Service() {
             TesmapsRuntime.updateState {
                 it.copy(
                     activeMicModeLabel = null,
-                    micRmsDbfs = result.avgRmsDbfs,
-                    micStartupMs = result.startupLatencyMs,
                     lastSmokeResult = summary,
                 )
             }
@@ -927,6 +973,7 @@ class SmokeTestForegroundService : Service() {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     private fun observeSubsystems() {
         serviceScope.launch {
             TesmapsVpnService.state.collectLatest { vpn ->
@@ -948,21 +995,14 @@ class SmokeTestForegroundService : Service() {
         }
 
         serviceScope.launch {
-            telemetry.latestSample.collectLatest { sample ->
-                if (sample == null) return@collectLatest
+            TesmapsRuntime.screenVisible.flatMapLatest { visible ->
+                if (visible) telemetry.latestSample.filterNotNull() else emptyFlow()
+            }.collect { sample ->
                 TesmapsRuntime.updateState {
                     it.copy(
                         videoSentFps = sample.videoSentFps,
-                        videoEncodedFps = sample.videoEncodedFps,
                         videoDrops = sample.videoFramesDroppedTotal,
-                        scoLatencyMs = if (sample.hfpScoSetupMs >= 0L) sample.hfpScoSetupMs else it.scoLatencyMs,
-                        micRmsDbfs = sample.micRmsDbfs,
-                        micStartupMs = if (sample.micStartupMs >= 0L) sample.micStartupMs else it.micStartupMs,
-                        jvmHeapMb = sample.jvmHeapUsedMb,
                         pssMb = sample.pssMb,
-                        batteryPct = sample.batteryPct,
-                        wakeLockHeld = sample.wakeLockHeld,
-                        wifiLockHeld = sample.wifiLockHeld,
                         browserRttMs = sample.browserRttMs,
                     )
                 }
@@ -1010,7 +1050,7 @@ class SmokeTestForegroundService : Service() {
         )
     }
 
-    private fun acquirePowerAndWifiLocks() {
+    private fun acquireWakeLock() {
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
             if (pm != null && wakeLock == null) {
@@ -1023,7 +1063,10 @@ class SmokeTestForegroundService : Service() {
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to acquire WakeLock: ${t.message}")
         }
+    }
 
+    /** Guarded by [encoderLock], like the video source it serves. */
+    private fun acquireWifiLock() {
         try {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             if (wm != null && wifiLock == null) {
@@ -1044,7 +1087,7 @@ class SmokeTestForegroundService : Service() {
         }
     }
 
-    private fun releasePowerAndWifiLocks() {
+    private fun releaseWakeLock() {
         wakeLock?.let {
             try {
                 if (it.isHeld) it.release()
@@ -1053,7 +1096,9 @@ class SmokeTestForegroundService : Service() {
         }
         wakeLock = null
         telemetry.counters.wakeLockHeld.set(0L)
+    }
 
+    private fun releaseWifiLock() {
         wifiLock?.let {
             try {
                 if (it.isHeld) it.release()
@@ -1077,7 +1122,7 @@ class SmokeTestForegroundService : Service() {
     }
 
     private fun readyStatusText() =
-        if (clientConnected.get()) "Tesla connected" else "Ready on $activeTargetIp:$WT_PORT"
+        if (clientConnected.get()) "On the car screen" else "Waiting for the car"
 
     /**
      * Android lets a background app record only if its service took the microphone type while the app was on screen.
@@ -1130,7 +1175,7 @@ class SmokeTestForegroundService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle("tesmaps Phase 0")
+            .setContentTitle("tesmaps")
             .setContentText(statusText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -1143,10 +1188,10 @@ class SmokeTestForegroundService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "tesmaps Smoke Server",
+            "Streaming",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "Active WebTransport / VPN / H.264 / Audio smoke test session"
+            description = "Shown while tesmaps streams or waits for the car"
         }
         nm.createNotificationChannel(channel)
     }

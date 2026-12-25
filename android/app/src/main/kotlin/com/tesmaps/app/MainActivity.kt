@@ -6,18 +6,22 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.tesmaps.app.ui.SmokeTestScreen
-import com.tesmaps.app.ui.theme.TesmapsTheme
+import com.tesmaps.app.ui.SignActions
+import com.tesmaps.app.ui.SignScreen
 import com.tesmaps.net.TesmapsVpnService
 import com.tesmaps.net.TransportMode
 import com.tesmaps.net.VirtualIpPreset
@@ -47,10 +51,9 @@ class MainActivity : ComponentActivity() {
                 it.copy(
                     vpnStage = StageHealth.ERROR,
                     statusDetail = diag.userMessage,
-                    showVpnRecoveryActions = true,
+                    vpnBlock = diag.cause,
                 )
             }
-            Toast.makeText(this, diag.userMessage, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -58,32 +61,31 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         TesmapsRuntime.ensureInitialized(this)
 
+        enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
+        val bars = WindowCompat.getInsetsController(window, window.decorView)
+        val actions = SignActions(
+            toggleServer = ::handleToggleServer,
+            copyPairingCode = ::handleCopyPairingCode,
+            newPairingCode = ::handleRegeneratePairingCode,
+            selectAddress = ::handleSelectVirtualIp,
+            selectResolution = ::handleSelectVideoPreset,
+            selectTransport = ::handleSelectTransport,
+            selectSource = ::handleSelectVideoSource,
+            changeVoicePause = ::handleChangeHfpPadding,
+            testWebAudio = { SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_TEST_WEBAUDIO) },
+            testBluetoothAudio = ::handleTestHfpSco,
+            testCarMicrophone = { handleMicProbe(SmokeTestForegroundService.ACTION_TEST_MIC_SCO) },
+            testPhoneMicrophone = { handleMicProbe(SmokeTestForegroundService.ACTION_TEST_MIC_PIXEL) },
+            refreshPicture = { SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_FORCE_IDR) },
+            exportReport = ::handleExportTelemetry,
+            openVpnSettings = ::handleOpenVpnSettings,
+            startWithoutVpn = ::handleSwitchToHotspotMode,
+        )
         setContent {
-            TesmapsTheme {
-                val uiState by TesmapsRuntime.uiState.collectAsStateWithLifecycle()
-                SmokeTestScreen(
-                    state = uiState,
-                    onToggleServer = ::handleToggleServer,
-                    onCopyPairingCode = ::handleCopyPairingCode,
-                    onRegeneratePairingCode = ::handleRegeneratePairingCode,
-                    onSelectVirtualIp = ::handleSelectVirtualIp,
-                    onSelectVideoPreset = ::handleSelectVideoPreset,
-                    onSelectTransport = ::handleSelectTransport,
-                    onSelectVideoSource = ::handleSelectVideoSource,
-                    onChangeHfpPadding = ::handleChangeHfpPadding,
-                    onTestWebAudio = {
-                        SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_TEST_WEBAUDIO)
-                    },
-                    onTestHfpSco = ::handleTestHfpSco,
-                    onTestMicSco = { handleMicProbe(SmokeTestForegroundService.ACTION_TEST_MIC_SCO) },
-                    onTestMicPixel = { handleMicProbe(SmokeTestForegroundService.ACTION_TEST_MIC_PIXEL) },
-                    onForceIdr = {
-                        SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_FORCE_IDR)
-                    },
-                    onExportTelemetry = ::handleExportTelemetry,
-                    onOpenVpnSettings = ::handleOpenVpnSettings,
-                    onSwitchToHotspotMode = ::handleSwitchToHotspotMode,
-                )
+            val uiState by TesmapsRuntime.uiState.collectAsStateWithLifecycle()
+            SignScreen(uiState, BuildConfig.VERSION_NAME, actions) { dark ->
+                bars.isAppearanceLightStatusBars = dark
+                bars.isAppearanceLightNavigationBars = dark
             }
         }
     }
@@ -116,7 +118,7 @@ class MainActivity : ComponentActivity() {
         if (!state.virtualIpPreset.requiresVpn) {
             val (resolvedIp, resolvedLabel) = TesmapsRuntime.resolveHostForPreset(state.virtualIpPreset)
             if (resolvedIp.isBlank()) {
-                val msg = "No active Hotspot or Wi-Fi IPv4 found. Turn on Pixel Wi-Fi Hotspot and tap Start again."
+                val msg = "Turn on this phone’s Wi-Fi hotspot, then start again."
                 TesmapsRuntime.updateState {
                     it.copy(
                         vpnStage = StageHealth.ERROR,
@@ -124,10 +126,9 @@ class MainActivity : ComponentActivity() {
                         resolvedHostLabel = resolvedLabel,
                         certSummary = TesmapsRuntime.queryCertSummary(state.pairingCode, ""),
                         statusDetail = msg,
-                        showVpnRecoveryActions = false,
+                        vpnBlock = null,
                     )
                 }
-                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                 return
             }
             TesmapsRuntime.updateState {
@@ -135,7 +136,7 @@ class MainActivity : ComponentActivity() {
                     resolvedHostIp = resolvedIp,
                     resolvedHostLabel = resolvedLabel,
                     certSummary = TesmapsRuntime.queryCertSummary(state.pairingCode, resolvedIp),
-                    showVpnRecoveryActions = false,
+                    vpnBlock = null,
                 )
             }
             launchSmokeServer(useVpn = false, targetIp = resolvedIp)
@@ -152,7 +153,7 @@ class MainActivity : ComponentActivity() {
 
     private fun launchSmokeServer(useVpn: Boolean, targetIp: String) {
         val state = TesmapsRuntime.uiState.value
-        TesmapsRuntime.updateState { it.copy(showVpnRecoveryActions = false) }
+        TesmapsRuntime.updateState { it.copy(vpnBlock = null) }
         SmokeTestForegroundService.startServer(
             context = this,
             pairingCode = state.pairingCode,
@@ -222,7 +223,7 @@ class MainActivity : ComponentActivity() {
                 virtualIpPreset = preset,
                 resolvedHostIp = resolvedIp,
                 resolvedHostLabel = resolvedLabel,
-                showVpnRecoveryActions = false,
+                vpnBlock = null,
                 vpnStage = StageHealth.OFF,
                 statusDetail = null,
                 certSummary = TesmapsRuntime.queryCertSummary(code, resolvedIp),

@@ -2,7 +2,7 @@ package com.tesmaps.telemetry
 
 /**
  * Thread-safe fixed-capacity ring buffer storing the last [capacity] telemetry samples
- * (default 1,800 samples = 30 minutes at 1 Hz).
+ * (default 1,800 samples = 2.5 hours at one every 5 s).
  */
 class TelemetryRingBuffer<T>(
     val capacity: Int = DEFAULT_CAPACITY,
@@ -53,6 +53,6 @@ class TelemetryRingBuffer<T>(
     }
 
     companion object {
-        const val DEFAULT_CAPACITY: Int = 1_800 // 30 min @ 1 Hz
+        const val DEFAULT_CAPACITY: Int = 1_800
     }
 }

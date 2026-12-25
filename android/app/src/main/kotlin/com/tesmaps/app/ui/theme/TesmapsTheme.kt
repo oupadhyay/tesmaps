@@ -1,43 +1,61 @@
 package com.tesmaps.app.ui.theme
 
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.ExperimentalTextApi
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontVariation
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
+import com.tesmaps.app.R
 
-object TesmapsColors {
-    val Background = Color(0xFF0A0A0A)
-    val Surface = Color(0xFF171717)
-    val SurfaceElevated = Color(0xFF1F1F22)
-    val Hairline = Color(0xFF2A2A2E)
-    val TextPrimary = Color(0xFFF4F4F6)
-    val TextSecondary = Color(0xFF9CA3AF)
-    val TextMuted = Color(0xFF6B7280)
-    val AccentBlue = Color(0xFF3E6AE1)
-    val StatusGreen = Color(0xFF22C55E)
-    val StatusAmber = Color(0xFFF59E0B)
-    val StatusRed = Color(0xFFEF4444)
-    val StatusOff = Color(0xFF4B5563)
+/** [filled]: the main button is a solid plate. On black it is an outline, because lit pixels cost battery. */
+@Immutable
+data class SignPalette(val sign: Color, val legend: Color, val edge: Color, val filled: Boolean) {
+    companion object {
+        val Blue = SignPalette(Color(0xFF004F8F), Color.White, Color.White, filled = true)
+        val Orange = SignPalette(Color(0xFFFF8C24), Color(0xFF17110A), Color(0xFF17110A), filled = true)
+        val Black = SignPalette(Color.Black, Color(0xFF5CC4A0), Color(0xFF17493A), filled = false)
+        val Details = SignPalette(Color.Black, Color(0xFFC6D0D4), Color(0xFF38444A), filled = false)
+    }
 }
 
-private val TesmapsDarkScheme = darkColorScheme(
-    primary = TesmapsColors.AccentBlue,
-    onPrimary = Color.White,
-    background = TesmapsColors.Background,
-    onBackground = TesmapsColors.TextPrimary,
-    surface = TesmapsColors.Surface,
-    onSurface = TesmapsColors.TextPrimary,
-    surfaceVariant = TesmapsColors.SurfaceElevated,
-    onSurfaceVariant = TesmapsColors.TextSecondary,
-    outline = TesmapsColors.Hairline,
-    error = TesmapsColors.StatusRed,
-    onError = Color.White,
+@OptIn(ExperimentalTextApi::class)
+private fun overpass(weight: Int) = Font(
+    R.font.overpass,
+    FontWeight(weight),
+    variationSettings = FontVariation.Settings(FontVariation.weight(weight)),
 )
 
-@Composable
-fun TesmapsTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = TesmapsDarkScheme,
-        content = content,
-    )
+private val Overpass = FontFamily(overpass(600), overpass(700), overpass(800))
+
+private fun signText(size: Int, line: Int, weight: Int, spacing: TextUnit = TextUnit.Unspecified) = TextStyle(
+    fontFamily = Overpass,
+    fontWeight = FontWeight(weight),
+    fontSize = size.sp,
+    lineHeight = line.sp,
+    letterSpacing = spacing,
+    fontFeatureSettings = "tnum",
+    lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None),
+)
+
+object SignType {
+    val Body = signText(18, 26, 600)
+    val Tab = signText(18, 26, 700)
+    val Name = signText(20, 44, 800)
+    val Headline = signText(48, 50, 800, (-0.015).em)
+    val Address = signText(20, 26, 700)
+    val Code = signText(80, 78, 800, 0.02.em)
+    val ChoiceLabel = signText(14, 18, 600)
+    val Choice = signText(18, 22, 600)
+    val Plate = signText(20, 26, 800)
+    val Section = signText(20, 28, 800)
+    val Row = signText(17, 22, 600)
+    val RowValue = signText(17, 22, 700)
+    val Note = signText(14, 20, 600)
 }

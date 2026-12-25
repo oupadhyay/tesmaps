@@ -29,7 +29,7 @@ import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Samples [TelemetryCounters] and Android OS health metrics at 1 Hz into a 30-minute
+ * Samples [TelemetryCounters] and Android OS health metrics every 5 s, and memory once a minute, into a
  * [TelemetryRingBuffer] and writes rolling JSONL logs to `getExternalFilesDir("telemetry")`.
  */
 class TelemetryRecorder(
@@ -148,7 +148,7 @@ class TelemetryRecorder(
             BufferedWriter(FileWriter(exportFile, false)).use { out ->
                 val samples = ringBuffer.snapshot()
                 if (samples.isEmpty()) {
-                    out.write(TelemetryJson.eventLine("export_empty", "No 1 Hz samples recorded yet"))
+                    out.write(TelemetryJson.eventLine("export_empty", "No samples recorded yet"))
                     out.newLine()
                 } else {
                     for (s in samples) {
@@ -187,12 +187,7 @@ class TelemetryRecorder(
         val rt = Runtime.getRuntime()
         val jvmUsedMb = (rt.totalMemory() - rt.freeMemory()) / BYTES_PER_MB
         val jvmMaxMb = rt.maxMemory() / BYTES_PER_MB
-        val nativeHeapMb = Debug.getNativeHeapAllocatedSize() / BYTES_PER_MB
-
-        val memInfo = Debug.MemoryInfo()
-        Debug.getMemoryInfo(memInfo)
-        val pssMb = memInfo.totalPss / 1024.0
-        val rssMb = readProcessRssMb(fallbackMb = pssMb)
+        val memory = currentMemory()
 
         val batteryPct = batteryManager
             ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
@@ -207,9 +202,9 @@ class TelemetryRecorder(
             uptimeSec = uptimeSec,
             jvmHeapUsedMb = round2(jvmUsedMb),
             jvmHeapMaxMb = round2(jvmMaxMb),
-            nativeHeapMb = round2(nativeHeapMb),
-            pssMb = round2(pssMb),
-            rssMb = round2(rssMb),
+            nativeHeapMb = round2(memory.nativeHeapMb),
+            pssMb = round2(memory.pssMb),
+            rssMb = round2(memory.rssMb),
             videoEncodedFps = encFps,
             videoSentFps = sentFps,
             videoFramesDroppedTotal = counters.videoFramesDropped.get(),
@@ -239,6 +234,26 @@ class TelemetryRecorder(
             browserRttMs = counters.getBrowserRttMs()?.let { round2(it) },
             browserTelemetry = latestBrowserTelemetry.get(),
         )
+    }
+
+    private class Memory(val atElapsedMs: Long, val nativeHeapMb: Double, val pssMb: Double, val rssMb: Double)
+
+    @Volatile
+    private var lastMemory: Memory? = null
+
+    /** Android walks every memory mapping of the process to count this, so repeat the last value for a while. */
+    private fun currentMemory(): Memory {
+        val now = SystemClock.elapsedRealtime()
+        lastMemory?.takeIf { now - it.atElapsedMs < MEMORY_INTERVAL_MS }?.let { return it }
+        val memInfo = Debug.MemoryInfo()
+        Debug.getMemoryInfo(memInfo)
+        val pssMb = memInfo.totalPss / 1024.0
+        return Memory(
+            atElapsedMs = now,
+            nativeHeapMb = Debug.getNativeHeapAllocatedSize() / BYTES_PER_MB,
+            pssMb = pssMb,
+            rssMb = readProcessRssMb(fallbackMb = pssMb),
+        ).also { lastMemory = it }
     }
 
     private fun readProcessRssMb(fallbackMb: Double): Double {
@@ -330,7 +345,8 @@ class TelemetryRecorder(
 
     companion object {
         private const val TAG = "TelemetryRecorder"
-        private const val SAMPLE_INTERVAL_MS = 1_000L
+        private const val SAMPLE_INTERVAL_MS = 5_000L
+        private const val MEMORY_INTERVAL_MS = 60_000L
         private const val BYTES_PER_MB = 1024.0 * 1024.0
         private const val MAX_FILE_BYTES = 10L * 1024L * 1024L
         private const val MAX_RETAINED_FILES = 15
