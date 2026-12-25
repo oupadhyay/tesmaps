@@ -6,6 +6,7 @@ export type VideoRendererKind = "webgl2" | "canvas2d" | "none";
 export interface VideoStatsSnapshot {
   readonly supported: boolean;
   readonly renderer: VideoRendererKind;
+  readonly codec: string;
   readonly width: number;
   readonly height: number;
   readonly rxFps: number;
@@ -87,18 +88,18 @@ export function isWebCodecsSupported(): boolean {
   );
 }
 
-/** Check if an Annex-B byte buffer contains an H.264 SPS NALU (nal_unit_type == 7). */
-function containsSpsNalu(data: Uint8Array): boolean {
-  for (let i = 0; i + 4 < data.length; i++) {
-    if (data[i] === 0 && data[i + 1] === 0) {
-      if (data[i + 2] === 1) {
-        if ((data[i + 3]! & 0x1f) === 7) return true;
-      } else if (data[i + 2] === 0 && data[i + 3] === 1 && i + 4 < data.length) {
-        if ((data[i + 4]! & 0x1f) === 7) return true;
-      }
-    }
+/** H.264 baseline 3.1, used when the stream does not say, or when the browser refuses what it says. */
+export const FALLBACK_CODEC = "avc1.42E01F";
+
+/** Builds the codec string from the first SPS in an Annex-B buffer, or returns null if it has none. */
+export function codecFromSps(data: Uint8Array): string | null {
+  for (let i = 0; i + 6 < data.length; i++) {
+    if (data[i] !== 0 || data[i + 1] !== 0 || data[i + 2] !== 1 || (data[i + 3]! & 0x1f) !== 7) continue;
+    // Profile, constraint flags and level are the first three bytes of the SPS.
+    const bytes = data.subarray(i + 4, i + 7);
+    return `avc1.${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("").toUpperCase()}`;
   }
-  return false;
+  return null;
 }
 
 export class VideoPipeline {
@@ -122,6 +123,10 @@ export class VideoPipeline {
   private rafId: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
 
+  private codec = FALLBACK_CODEC;
+  /** The browser failed with this one before it gave out a picture. */
+  private refusedCodec: string | null = null;
+  private decodedAny = false;
   private waitingForKeyframe = true;
   private cachedSpsPps: Uint8Array | null = null;
   private lastIdrReqAt = Number.NEGATIVE_INFINITY;
@@ -263,23 +268,31 @@ export class VideoPipeline {
     }
   }
 
-  private ensureDecoder(): boolean {
+  /** [wanted] is the stream's codec if this is a keyframe with an SPS. Only a keyframe can start a new decoder. */
+  private ensureDecoder(wanted: string | null): boolean {
     if (!isWebCodecsSupported()) {
       this.lastError = "WebCodecs VideoDecoder unavailable (requires HTTPS SecureContext)";
       this.callbacks.onError?.(this.lastError);
       return false;
     }
-    if (this.decoder && this.decoder.state === "configured") {
+    const codec = wanted === null || wanted === this.refusedCodec ? this.codec : wanted;
+    if (this.decoder && this.decoder.state === "configured" && codec === this.codec) {
       return true;
     }
 
     this.closeDecoderOnly();
     this.dropEncoded();
+    this.codec = codec;
+    this.decodedAny = false;
     try {
       this.decoder = new VideoDecoder({
         output: (frame) => this.handleDecodedFrame(frame),
         error: (err) => {
           this.lastError = err instanceof Error ? err.message : String(err);
+          if (!this.decodedAny && this.codec !== FALLBACK_CODEC) {
+            this.refusedCodec = this.codec;
+            this.codec = FALLBACK_CODEC;
+          }
           this.waitingForKeyframe = true;
           this.dropEncoded();
           this.drops.decoder += this.inDecoder;
@@ -291,7 +304,7 @@ export class VideoPipeline {
 
       // Annex-B stream: omit `description` so Chromium accepts start-code NALUs directly.
       this.decoder.configure({
-        codec: "avc1.42E01F",
+        codec: this.codec,
         hardwareAcceleration: "prefer-hardware",
         optimizeForLatency: true
       });
@@ -299,6 +312,11 @@ export class VideoPipeline {
       this.lastError = null;
       return true;
     } catch (err) {
+      if (codec !== FALLBACK_CODEC) {
+        this.refusedCodec = codec;
+        this.codec = FALLBACK_CODEC;
+        return this.ensureDecoder(null);
+      }
       this.lastError = err instanceof Error ? err.message : "VideoDecoder configure failed";
       this.callbacks.onError?.(this.lastError);
       return false;
@@ -320,7 +338,9 @@ export class VideoPipeline {
       return;
     }
 
-    if (!this.ensureDecoder() || !this.decoder) {
+    const ownSps = pkt.isKeyframe ? codecFromSps(pkt.data) : null;
+    const codec = ownSps ?? (pkt.isKeyframe && this.cachedSpsPps ? codecFromSps(this.cachedSpsPps) : null);
+    if (!this.ensureDecoder(codec) || !this.decoder) {
       this.drops.decoder++;
       return;
     }
@@ -339,7 +359,7 @@ export class VideoPipeline {
     }
 
     let payload = pkt.data;
-    if (pkt.isKeyframe && this.cachedSpsPps && !containsSpsNalu(payload)) {
+    if (pkt.isKeyframe && this.cachedSpsPps && ownSps === null) {
       const merged = new Uint8Array(this.cachedSpsPps.byteLength + payload.byteLength);
       merged.set(this.cachedSpsPps, 0);
       merged.set(payload, this.cachedSpsPps.byteLength);
@@ -394,6 +414,7 @@ export class VideoPipeline {
   private handleDecodedFrame(frame: VideoFrame): void {
     const now = performance.now();
     this.inDecoder = Math.max(0, this.inDecoder - 1);
+    this.decodedAny = true;
     this.pacer.push(frame, frame.timestamp / 1000, now);
     if (this.rafId !== null && now - this.rafRequestedAt > NOT_DRAWING_MS) {
       this.pacer.drop(1, (old) => this.skipFrame(old, "hidden"));
@@ -513,6 +534,7 @@ export class VideoPipeline {
     return {
       supported: isWebCodecsSupported(),
       renderer: this.renderer,
+      codec: this.codec,
       width: this.videoWidth,
       height: this.videoHeight,
       rxFps: this.rxFps,

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { VideoPacket } from "../protocol/wire.ts";
-import { MAX_ENCODED_QUEUE, VideoPipeline } from "./decoder.ts";
+import { codecFromSps, FALLBACK_CODEC, MAX_ENCODED_QUEUE, VideoPipeline } from "./decoder.ts";
 
 let decoded = 0;
 
@@ -102,5 +102,50 @@ describe("VideoPipeline bursts", () => {
     });
     expect(frames.filter((f) => f.close.mock.calls.length === 0)).toHaveLength(1);
     expect(video.sampleStats().drops.hidden).toBe(59);
+  });
+});
+
+describe("codec string", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  // Start code, SPS (High profile, level 4.2), start code, IDR slice.
+  const high42 = new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a, 0xac, 0, 0, 0, 1, 0x65, 1]);
+
+  it("comes from the stream's SPS", () => {
+    expect(codecFromSps(high42)).toBe("avc1.64002A");
+    expect(codecFromSps(new Uint8Array([0, 0, 1, 0x65, 1, 2, 3, 4]))).toBeNull();
+  });
+
+  it("falls back when the browser refuses it, and does not try it again", () => {
+    vi.stubGlobal("window", { devicePixelRatio: 1, innerWidth: 1920, innerHeight: 1080 });
+    vi.stubGlobal("EncodedVideoChunk", class {});
+    const configured: string[] = [];
+    let fail: (err: Error) => void = () => {};
+    vi.stubGlobal(
+      "VideoDecoder",
+      class {
+        state = "unconfigured";
+        constructor(init: { error: (err: Error) => void }) {
+          fail = (err) => {
+            this.state = "closed";
+            init.error(err);
+          };
+        }
+        configure(config: { codec: string }): void {
+          configured.push(config.codec);
+          this.state = "configured";
+        }
+        decode(): void {}
+        close(): void {
+          this.state = "closed";
+        }
+      }
+    );
+    const video = pipeline(() => {});
+    const key = { ...packet(true), data: high42 } as VideoPacket;
+    video.enqueuePacket(key);
+    fail(new Error("Unsupported configuration"));
+    video.enqueuePacket(key);
+    video.enqueuePacket(key);
+    expect(configured).toEqual(["avc1.64002A", FALLBACK_CODEC]);
   });
 });
