@@ -77,6 +77,11 @@ describe("VideoPipeline bursts", () => {
 
     video.enqueuePacket(packet(true));
     expect(video.sampleStats().waitingForKeyframe).toBe(false);
+
+    // The old backlog must not make the new frames overflow at once and ask for another keyframe.
+    for (let i = 0; i < 40; i++) video.enqueuePacket(packet(false));
+    expect(video.sampleStats().waitingForKeyframe).toBe(false);
+    expect(reasons).toHaveLength(1);
   });
 
   it("keeps only the newest picture while the page is hidden", () => {

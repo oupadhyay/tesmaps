@@ -362,6 +362,12 @@ export class VideoPipeline {
       return;
     }
 
+    if (this.waitingForKeyframe) {
+      // The frames from before the gap would leave no room for the ones after this keyframe.
+      this.drops.backlog += this.encoded.length;
+      this.encoded.length = 0;
+    }
+
     let payload = pkt.data;
     if (pkt.isKeyframe && this.cachedSpsPps && ownSps === null) {
       const merged = new Uint8Array(this.cachedSpsPps.byteLength + payload.byteLength);
