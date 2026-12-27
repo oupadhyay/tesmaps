@@ -20,6 +20,7 @@ export interface ReplayResult {
   delayP50: number;
   delayP95: number;
   keyframeRequests: number;
+  lastDrawnTs: number;
 }
 
 interface Pipeline {
@@ -153,6 +154,7 @@ export function replay(
     });
   });
 
+  const endsAt = schedule.at(-1)!.at + 3000;
   while (events.length > 0) {
     let first = 0;
     for (let i = 1; i < events.length; i++) {
@@ -161,6 +163,8 @@ export function replay(
       if (a.at < b.at || (a.at === b.at && a.id < b.id)) first = i;
     }
     const event = events.splice(first, 1)[0]!;
+    // A pipeline that is stuck asks for display refreshes forever.
+    if (event.at > endsAt) break;
     now = event.at;
     event.run();
   }
@@ -175,6 +179,7 @@ export function replay(
     largestJumpMs: Math.max(...steps.map((s) => s.media)),
     delayP50: delays[Math.floor(delays.length * 0.5)]!,
     delayP95: delays[Math.floor(delays.length * 0.95)]!,
-    keyframeRequests
+    keyframeRequests,
+    lastDrawnTs: drawn.at(-1)?.ts ?? 0
   };
 }

@@ -80,7 +80,11 @@ export class FramePacer<T> {
     this.lastRefreshAt = now;
     if (sinceRefresh > 4 && sinceRefresh < 40) this.refreshMs += (sinceRefresh - this.refreshMs) * 0.05;
     this.slew(now);
-    if (this.offset === null) return null;
+    const oldest = this.queue[0];
+    if (!oldest) return null;
+    // The clock jumped while pictures were waiting. Start again from the first one: decoding goes on only when
+    // pictures leave this queue, so waiting for a new one to set the clock could wait forever.
+    if (this.offset === null || oldest.ts + this.offset - now > RESYNC_MS) this.offset = now - oldest.ts;
 
     // Two frames due at once are drawn on two refreshes. Only when a third one is due does the first lose its turn.
     while (this.queue.length > 1 && now - this.queue[1]!.ts - this.offset > this.refreshMs) {

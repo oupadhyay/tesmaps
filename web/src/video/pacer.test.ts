@@ -87,4 +87,27 @@ describe("replay of a car-like link", () => {
     expect(result.keyframeRequests).toBe(0);
     expect(result.delayP50).toBeLessThan(70);
   });
+
+  // Seen in the car on 2026-12-26: after a stall of 9 to 10 s the page drew nothing until it reconnected.
+  const stalls = [2_000, 9_000, 10_500].flatMap((stall) => [0, 20, 40, 80, 150].map((pause) => [stall, pause] as const));
+  it.each(stalls)("draws again after a stall of %i ms and %i ms more before live video", (stall, pause) => {
+    const held = 60;
+    const back = 5000 + stall;
+    const frames: ReplayFrame[] = [];
+    for (let i = 0; i < 1500; i++) {
+      const ts = i * REFRESH;
+      if (ts < 5000) frames.push({ ts, at: ts + 5 });
+      else if (ts < 5000 + held * REFRESH) frames.push({ ts, at: back + (i % held) * 0.2 });
+      else if (ts > back + 12 + pause) frames.push({ ts, at: ts + 5 });
+    }
+    frames.sort((a, b) => a.at - b.at || a.ts - b.ts);
+    const result = replay(
+      frames,
+      (canvas, onRequestIdr) => new VideoPipeline(canvas, { onRequestIdr }),
+      (name, value) => vi.stubGlobal(name, value)
+    );
+    expect(result.lastDrawnTs).toBeGreaterThan(frames.at(-1)!.ts - 100);
+    expect(result.keyframeRequests).toBe(0);
+    expect(result.drawn).toBeGreaterThan(frames.length - held - 40);
+  });
 });
