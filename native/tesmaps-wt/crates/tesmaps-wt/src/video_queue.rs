@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tokio::sync::Notify;
 
-/// Small bounded queue capacity (~67 ms max queue depth at 60 fps).
-pub const VIDEO_QUEUE_CAPACITY: usize = 4;
+/// One second at 60 fps. A dropped frame costs a restart of Android Auto's video, about 0.9 s without a picture, so
+/// waiting out a shorter Wi-Fi pause is better. The page catches up afterwards.
+pub const VIDEO_QUEUE_CAPACITY: usize = 60;
 
 #[derive(Debug, Clone)]
 pub struct VideoPacket {
@@ -192,6 +193,18 @@ mod tests {
         assert_eq!(q.dropped_count(), 3);
         assert_eq!(q.pop().await.unwrap().data, vec![5]);
         assert_eq!(q.pop().await.unwrap().data, vec![6]);
+    }
+
+    #[tokio::test]
+    async fn holds_a_half_second_burst_without_a_drop() {
+        let q = VideoQueue::new(VIDEO_QUEUE_CAPACITY);
+        for i in 0..30 {
+            assert!(q.push(vec![i], i == 0));
+        }
+        assert_eq!(q.dropped_count(), 0);
+        for i in 0..30 {
+            assert_eq!(q.pop().await.unwrap().data, vec![i]);
+        }
     }
 
     #[tokio::test]
