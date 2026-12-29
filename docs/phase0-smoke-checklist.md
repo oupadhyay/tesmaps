@@ -35,6 +35,12 @@ Hardware under test:
 - The app stops by itself after 10 minutes without a car. Start it again on the phone.
 - Telemetry has one sample every 5 s, and memory is measured once a minute.
 
+## Picture Shape (from 0.4.0-fit)
+
+The page tells the phone how much room it has, on connect and 0.7 s after a resize (`viewport` in the `config` message). The phone then restarts Android Auto (about 2 s) with margins that give this shape, and the page cuts the margins off. A change under 2% is ignored. The log records each shape as `picture_shape`.
+
+Check in the car: split view and full screen both fill the page, taps land on their buttons near all four edges, and search still shows the keyboard.
+
 ## Car Page and Log (from 0.3.0-smooth)
 
 - Signs: blue asks for the code or is connecting, orange means that the phone does not answer or refused the code.

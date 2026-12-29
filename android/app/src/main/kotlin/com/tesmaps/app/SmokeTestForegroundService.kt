@@ -18,6 +18,7 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import com.tesmaps.aap.AapVideoConfig
 import com.tesmaps.audio.HfpScoAudioManager
 import com.tesmaps.audio.MicProbeManager
 import com.tesmaps.audio.SyntheticAudioGenerator
@@ -110,6 +111,10 @@ class SmokeTestForegroundService : Service() {
 
     @Volatile
     private var activeVideoPreset: VideoPreset = VideoPreset.DEFAULT
+
+    /** Room for the picture on the car page. Null for plain 16:9. */
+    @Volatile
+    private var activeViewport: WireFormat.Viewport? = null
 
     @Volatile
     private var activePairingCode: String = ""
@@ -247,9 +252,16 @@ class SmokeTestForegroundService : Service() {
                     telemetry.recordEvent("client_hello", "${msg.role}/${msg.version}", msg.extra)
                 }
                 is WireFormat.ControlMessage.Config -> {
-                    telemetry.recordEvent("client_config", "${msg.videoPreset ?: "${msg.width}x${msg.height}"}@${msg.fps}")
+                    val changes = listOfNotNull(
+                        msg.videoPreset,
+                        msg.viewport?.let { "viewport ${it.width}x${it.height}" },
+                        msg.audioMode?.let { "sound $it" },
+                        msg.nightMode?.let { "night $it" },
+                    )
+                    telemetry.recordEvent("client_config", changes.joinToString())
                     if (msg.videoPreset != null) {
-                        switchVideoPresetAsync(VideoPreset.fromId(msg.videoPreset))
+                        // A page from before this setting sends no shape and shows only 16:9.
+                        switchPictureAsync(VideoPreset.fromId(msg.videoPreset), msg.viewport)
                     } else if (msg.width != null || msg.height != null) {
                         val nextPreset = VideoPreset.fromDimensions(msg.width, msg.height)
                         switchVideoPresetAsync(nextPreset)
@@ -324,6 +336,7 @@ class SmokeTestForegroundService : Service() {
                 activeVideoPreset = VideoPreset.fromId(
                     intent.getStringExtra(EXTRA_VIDEO_PRESET) ?: store.getVideoPreset().id
                 )
+                activeViewport = store.getViewport()
                 val padMs = intent.getIntExtra(EXTRA_HFP_PADDING_MS, store.getHfpPaddingMs())
                 hfpScoManager.setLeadingSilenceMs(padMs)
                 startSmokeServer()
@@ -597,11 +610,15 @@ class SmokeTestForegroundService : Service() {
 
     private fun startVideoEncoderLocked(preset: VideoPreset) {
         stopVideoEncoderLocked()
-        telemetry.counters.videoWidth.set(preset.width.toLong())
-        telemetry.counters.videoHeight.set(preset.height.toLong())
-        telemetry.counters.videoTargetFps.set(preset.fps.toLong())
-
         val kind = TesmapsRuntime.store(this).getVideoSource()
+        val view = activeViewport ?: WireFormat.Viewport.WIDE
+        val config = AapVideoConfig.fit(preset.height, preset.fps, view.width, view.height)
+        val ownShape = kind == VideoSourceKind.ANDROID_AUTO
+        telemetry.counters.videoWidth.set((if (ownShape) config.width else preset.width).toLong())
+        telemetry.counters.videoHeight.set((if (ownShape) config.height else preset.height).toLong())
+        telemetry.counters.videoTargetFps.set(preset.fps.toLong())
+        if (ownShape) telemetry.recordEvent("picture_shape", "${config.width}x${config.height} in ${config.resolution.name}, ${config.density} dpi")
+
         TesmapsRuntime.updateState { it.copy(videoPreset = preset, videoSource = kind, videoStage = StageHealth.PENDING) }
         val source = when (kind) {
             VideoSourceKind.TEST_PATTERN -> SyntheticH264Encoder(
@@ -614,7 +631,7 @@ class SmokeTestForegroundService : Service() {
             )
             VideoSourceKind.ANDROID_AUTO -> AndroidAutoSource(
                 identityDir = TesmapsRuntime.headUnitIdentityDir(this),
-                preset = preset,
+                config = config,
                 microphone = PhoneMicrophone(this) { event, detail -> telemetry.recordEvent(event, detail) },
                 onEncodedWireFrame = ::onEncodedFrame,
                 onStatus = { msg, health ->
@@ -712,10 +729,21 @@ class SmokeTestForegroundService : Service() {
      * thread or the Android main thread) and avoids redundant MediaCodec teardown/restart
      * when the requested preset already matches the active running encoder.
      */
-    private fun switchVideoPresetAsync(preset: VideoPreset) {
+    private fun switchVideoPresetAsync(preset: VideoPreset) = switchPictureAsync(preset) { activeViewport }
+
+    private fun switchPictureAsync(preset: VideoPreset, viewport: WireFormat.Viewport?) = switchPictureAsync(preset) { viewport }
+
+    private fun switchPictureAsync(preset: VideoPreset, viewport: () -> WireFormat.Viewport?) {
         serviceScope.launch {
             synchronized(encoderLock) {
-                val alreadyRunningSamePreset = (preset == activeVideoPreset && encoder != null)
+                val new = viewport()
+                val sameShape = (new ?: WireFormat.Viewport.WIDE).isClose(activeViewport ?: WireFormat.Viewport.WIDE)
+                if (!sameShape) {
+                    activeViewport = new
+                    TesmapsRuntime.store(this@SmokeTestForegroundService).setViewport(new)
+                }
+                val shapeCounts = TesmapsRuntime.store(this@SmokeTestForegroundService).getVideoSource() == VideoSourceKind.ANDROID_AUTO
+                val alreadyRunningSamePreset = preset == activeVideoPreset && (sameShape || !shapeCounts) && encoder != null
                 activeVideoPreset = preset
                 TesmapsRuntime.store(this@SmokeTestForegroundService).setVideoPreset(preset)
                 TesmapsRuntime.updateState { it.copy(videoPreset = preset) }

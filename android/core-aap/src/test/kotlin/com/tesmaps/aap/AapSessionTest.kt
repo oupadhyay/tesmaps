@@ -36,8 +36,8 @@ class AapSessionTest {
     }
     private val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
     private val microphone = FakeMicrophone()
-    private val session =
-        AapSession(identity, AapVideoConfig(AapResolution.P720), listener, port = server.localPort, microphone = microphone)
+    private var config = AapVideoConfig(AapResolution.P720)
+    private val session by lazy { AapSession(identity, config, listener, port = server.localPort, microphone = microphone) }
     private var phone: Socket? = null
 
     private class FakeMicrophone : AapMicrophone {
@@ -117,6 +117,22 @@ class AapSessionTest {
 
     private fun nal(type: Int, size: Int = 8) = byteArrayOf(0, 0, 0, 1, type.toByte()) + ByteArray(size) { 0x55 }
     private fun data(timestamp: Int, nal: ByteArray) = ByteArray(7) + timestamp.toByte() + nal
+
+    @Test
+    fun asksForMarginsAndCountsTouchesFromTheCornerOfThePicture() {
+        config = AapVideoConfig.fit(1080, 60, 1000, 1000)
+        val link = connect()
+        link.send(0, AapId.SERVICE_DISCOVERY_REQUEST, proto { string(4, "phone") })
+        val services = link.expect(0, AapId.SERVICE_DISCOVERY_RESPONSE).messages(1)
+        val video = services.first { it.int(1) == AapChannel.VIDEO }.message(3)!!.message(4)!!
+        assertEquals(listOf(3, 840, 0), listOf(video.int(1), video.int(3), video.int(4)))
+        val touch = services.first { it.int(1) == AapChannel.INPUT }.message(4)!!.message(2)!!
+        assertEquals(1920 to 1080, touch.int(1) to touch.int(2))
+
+        session.sendTouch(WireFormat.TouchEvent(WireFormat.TOUCH_ACTION_DOWN, 0, listOf(WireFormat.TouchPointer(0, 65535, 65535))))
+        val point = link.expect(AapChannel.INPUT, AapId.INPUT_REPORT).message(3)!!.messages(1).single()
+        assertEquals(1079 to 1079, point.int(1) to point.int(2))
+    }
 
     @Test
     fun streamsVideoAndTouchThenSaysGoodbye() {

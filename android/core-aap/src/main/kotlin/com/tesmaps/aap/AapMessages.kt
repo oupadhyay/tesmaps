@@ -51,6 +51,8 @@ internal object AapChannel {
 enum class AapResolution(internal val id: Int, val width: Int, val height: Int) {
     P720(2, 1280, 720),
     P1080(3, 1920, 1080),
+    P720_PORTRAIT(6, 720, 1280),
+    P1080_PORTRAIT(7, 1080, 1920),
 }
 
 data class AapVideoConfig(
@@ -58,7 +60,44 @@ data class AapVideoConfig(
     val fps: Int = 60,
     /** Higher values make the Android Auto interface larger. */
     val density: Int = 200,
-)
+    /**
+     * The part of the video that Android Auto draws in, centered between black margins. Its sizes are fixed, so this
+     * is how it fits other shapes. Touches count from the corner of this part, not of the whole video.
+     */
+    val width: Int = resolution.width,
+    val height: Int = resolution.height,
+) {
+    companion object {
+        /** Android Auto 18 shows no keyboard on a smaller screen than this, in dp (measured by cfraz89/slipstream). */
+        private const val KEYBOARD_WIDTH_DP = 800
+        private const val KEYBOARD_HEIGHT_DP = 432
+        private const val KEYBOARD_PORTRAIT_WIDTH_DP = 768
+        private const val KEYBOARD_PORTRAIT_HEIGHT_DP = 1006
+
+        /**
+         * Fills a screen of [viewWidth] by [viewHeight], with the interface as large as on a 16:9 screen of the same
+         * height. [lines] is 720 or 1080.
+         */
+        fun fit(lines: Int, fps: Int, viewWidth: Int, viewHeight: Int): AapVideoConfig {
+            val aspect = (viewWidth.toDouble() / viewHeight).coerceIn(0.4, 3.0)
+            val portrait = aspect < 1
+            val frame = when {
+                lines == 720 -> if (portrait) AapResolution.P720_PORTRAIT else AapResolution.P720
+                else -> if (portrait) AapResolution.P1080_PORTRAIT else AapResolution.P1080
+            }
+            // Multiples of 4, so that both margins of a pair are even.
+            fun size(value: Double, max: Int) = (Math.round(value / 4).toInt() * 4).coerceAtMost(max)
+            val width = size(frame.height * aspect, frame.width)
+            val height = size(frame.width / aspect, frame.height)
+            val density = minOf(
+                200 * height / minOf(frame.width, frame.height),
+                width * 160 / if (portrait) KEYBOARD_PORTRAIT_WIDTH_DP else KEYBOARD_WIDTH_DP,
+                height * 160 / if (portrait) KEYBOARD_PORTRAIT_HEIGHT_DP else KEYBOARD_HEIGHT_DP,
+            )
+            return AapVideoConfig(frame, fps, density, width, height)
+        }
+    }
+}
 
 internal const val SENSOR_NIGHT_MODE = 10
 internal const val SENSOR_DRIVING_STATUS = 13
@@ -88,8 +127,8 @@ internal fun serviceDiscoveryResponse(video: AapVideoConfig): ByteArray = proto 
         message(4) {
             int(1, video.resolution.id)
             int(2, if (video.fps >= 60) 1 else 2)
-            int(3, 0)
-            int(4, 0)
+            int(3, video.resolution.width - video.width)
+            int(4, video.resolution.height - video.height)
             int(5, video.density)
             int(10, 3)
         }

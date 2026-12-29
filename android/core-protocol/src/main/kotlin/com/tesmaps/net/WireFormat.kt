@@ -155,6 +155,21 @@ object WireFormat {
             }
     }
 
+    data class Viewport(val width: Int, val height: Int) {
+        /** Restarting Android Auto takes seconds, so a slightly different shape is not worth it. */
+        fun isClose(other: Viewport): Boolean {
+            val ratio = width.toDouble() * other.height / (height.toDouble() * other.width)
+            return ratio in 0.98..1.02
+        }
+
+        companion object {
+            val WIDE = Viewport(1920, 1080)
+
+            fun of(width: Int?, height: Int?): Viewport? =
+                if (width in 100..20_000 && height in 100..20_000) Viewport(width!!, height!!) else null
+        }
+    }
+
     sealed class ControlMessage {
         data class Hello(
             val role: String,
@@ -172,6 +187,8 @@ object WireFormat {
             val hfpPaddingMs: Int? = null,
             val transport: String? = null,
             val nightMode: Boolean? = null,
+            /** Room for the picture on the page, in any unit: only its shape counts. */
+            val viewport: Viewport? = null,
         ) : ControlMessage()
 
         /** [thermal] is Android's `PowerManager` status, 0 (cool) to 6. The page offers 720p when it rises. */
@@ -554,6 +571,9 @@ object WireFormat {
                 virtualIp = root["virtualIp"]?.jsonPrimitive?.content,
                 hfpPaddingMs = root["hfpPaddingMs"]?.jsonPrimitive?.intOrNull,
                 nightMode = root["nightMode"]?.jsonPrimitive?.booleanOrNull,
+                viewport = (root["viewport"] as? JsonObject)?.let {
+                    Viewport.of(it["width"]?.jsonPrimitive?.intOrNull, it["height"]?.jsonPrimitive?.intOrNull)
+                },
                 transport = root["transport"]?.jsonPrimitive?.content,
             )
             "phone_status" -> ControlMessage.PhoneStatus(root["thermal"]?.jsonPrimitive?.intOrNull ?: 0)

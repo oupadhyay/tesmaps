@@ -40,6 +40,7 @@ export interface DisplayRect {
 
 const VERT_SHADER_SRC = `#version 300 es
 precision highp float;
+uniform vec2 uShown;
 const vec2 POS[4] = vec2[4](
   vec2(-1.0, -1.0),
   vec2( 1.0, -1.0),
@@ -49,7 +50,7 @@ const vec2 POS[4] = vec2[4](
 out vec2 vUv;
 void main() {
   vec2 p = POS[gl_VertexID];
-  vUv = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+  vUv = 0.5 + vec2(p.x, -p.y) * 0.5 * uShown;
   gl_Position = vec4(p, 0.0, 1.0);
 }
 `;
@@ -112,6 +113,7 @@ export class VideoPipeline {
   private glProgram: WebGLProgram | null = null;
   private glVao: WebGLVertexArrayObject | null = null;
   private glTexture: WebGLTexture | null = null;
+  private glShown: WebGLUniformLocation | null = null;
   private ctx2d: CanvasRenderingContext2D | null = null;
   private renderer: VideoRendererKind = "none";
   private contextLost = false;
@@ -132,6 +134,9 @@ export class VideoPipeline {
   private waitingForKeyframe = true;
   private cachedSpsPps: Uint8Array | null = null;
   private lastIdrReqAt = Number.NEGATIVE_INFINITY;
+  /** The part of the video that holds the picture, as the phone says with each frame. */
+  private pictureWidth = 0;
+  private pictureHeight = 0;
   private videoWidth = 0;
   private videoHeight = 0;
   private hasActiveFrame = false;
@@ -248,6 +253,7 @@ export class VideoPipeline {
     const loc = gl.getUniformLocation(prog, "uTex");
     if (loc) gl.uniform1i(loc, 0);
 
+    this.glShown = gl.getUniformLocation(prog, "uShown");
     this.glProgram = prog;
     this.glVao = vao;
     this.glTexture = tex;
@@ -331,8 +337,8 @@ export class VideoPipeline {
     this.rxWindowCount++;
 
     if (pkt.width > 0 && pkt.height > 0) {
-      this.videoWidth = pkt.width;
-      this.videoHeight = pkt.height;
+      this.pictureWidth = pkt.width;
+      this.pictureHeight = pkt.height;
     }
 
     if (pkt.isSpsPpsOnly) {
@@ -452,17 +458,19 @@ export class VideoPipeline {
 
   private renderFrame(frame: VideoFrame): void {
     try {
-      const fw = frame.displayWidth || frame.codedWidth || this.videoWidth;
-      const fh = frame.displayHeight || frame.codedHeight || this.videoHeight;
-      if (fw > 0 && fh > 0) {
-        this.videoWidth = fw;
-        this.videoHeight = fh;
-      }
+      const fw = frame.displayWidth || frame.codedWidth || this.pictureWidth;
+      const fh = frame.displayHeight || frame.codedHeight || this.pictureHeight;
+      // Android Auto's picture can be smaller than the video. It is centered, with black margins around it.
+      const hasMargins = this.pictureWidth > 0 && this.pictureWidth <= fw && this.pictureHeight > 0 && this.pictureHeight <= fh;
+      const shownW = hasMargins ? this.pictureWidth : fw;
+      const shownH = hasMargins ? this.pictureHeight : fh;
+      this.videoWidth = shownW;
+      this.videoHeight = shownH;
 
       this.syncBackingStore();
       const cw = this.canvas.width;
       const ch = this.canvas.height;
-      const vp = computeAspectFitViewport(cw, ch, fw, fh);
+      const vp = computeAspectFitViewport(cw, ch, shownW, shownH);
 
       if (this.renderer === "webgl2" && this.gl && this.glProgram && this.glVao && this.glTexture && !this.contextLost) {
         const gl = this.gl;
@@ -473,6 +481,7 @@ export class VideoPipeline {
 
         gl.viewport(vp.x, ch - vp.y - vp.height, vp.width, vp.height);
         gl.useProgram(this.glProgram);
+        gl.uniform2f(this.glShown, shownW / fw, shownH / fh);
         gl.bindVertexArray(this.glVao);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.glTexture);
@@ -481,7 +490,7 @@ export class VideoPipeline {
       } else if (this.ctx2d) {
         this.ctx2d.fillStyle = "#000000";
         this.ctx2d.fillRect(0, 0, cw, ch);
-        this.ctx2d.drawImage(frame, vp.x, vp.y, vp.width, vp.height);
+        this.ctx2d.drawImage(frame, (fw - shownW) / 2, (fh - shownH) / 2, shownW, shownH, vp.x, vp.y, vp.width, vp.height);
       }
 
       this.totalRenderedFrames++;

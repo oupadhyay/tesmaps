@@ -132,6 +132,17 @@ class WireFormatTest {
     }
 
     @Test
+    fun readsTheShapeOfThePage() {
+        fun viewport(json: String) =
+            (WireFormat.decodeControlMessage("{\"type\":\"config\"$json}".toByteArray()) as WireFormat.ControlMessage.Config).viewport
+        assertEquals(WireFormat.Viewport(1100, 1000), viewport(",\"viewport\":{\"width\":1100,\"height\":1000}"))
+        assertEquals(null, viewport(""))
+        assertEquals(null, viewport(",\"viewport\":{\"width\":0,\"height\":1000}"))
+        assertTrue(WireFormat.Viewport(1100, 1000).isClose(WireFormat.Viewport(1110, 1000)))
+        assertTrue(!WireFormat.Viewport(1100, 1000).isClose(WireFormat.Viewport.WIDE))
+    }
+
+    @Test
     fun controlMessagesRoundTripJson() {
         val webPing = WireFormat.decodeControlMessage(
             """{"type":"ping","seq":42,"clientTsMs":123456789}""".toByteArray()

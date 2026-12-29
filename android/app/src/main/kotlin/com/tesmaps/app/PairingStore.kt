@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import com.tesmaps.audio.HfpScoAudioManager
 import com.tesmaps.net.TransportMode
 import com.tesmaps.net.VirtualIpPreset
+import com.tesmaps.net.WireFormat
 import java.security.SecureRandom
 
 object PairingCodeGenerator {
@@ -70,6 +71,16 @@ class PairingStore(context: Context) {
         prefs.edit().putString(KEY_VIDEO_PRESET, preset.id).apply()
     }
 
+    /** The car page's last shape, so that the next session starts with it. Null for plain 16:9. */
+    fun getViewport(): WireFormat.Viewport? =
+        prefs.getString(KEY_VIEWPORT, null)?.split('x')?.let {
+            WireFormat.Viewport.of(it.getOrNull(0)?.toIntOrNull(), it.getOrNull(1)?.toIntOrNull())
+        }
+
+    fun setViewport(viewport: WireFormat.Viewport?) {
+        prefs.edit().putString(KEY_VIEWPORT, viewport?.let { "${it.width}x${it.height}" }).apply()
+    }
+
     fun getTransportMode(): TransportMode = TransportMode.fromId(prefs.getString(KEY_TRANSPORT, null))
 
     fun setTransportMode(mode: TransportMode) {
@@ -98,6 +109,7 @@ class PairingStore(context: Context) {
         private const val PREFS_NAME = "tesmaps_phase0_prefs"
         private const val KEY_PAIRING_CODE = "pairing_code"
         private const val KEY_VIRTUAL_IP = "virtual_ip"
+        private const val KEY_VIEWPORT = "viewport"
         private const val KEY_VIDEO_PRESET = "video_preset"
         private const val KEY_TRANSPORT = "transport"
         private const val KEY_VIDEO_SOURCE = "video_source"

@@ -99,8 +99,8 @@ class AapSession(
             message(3) {
                 for (pointer in event.pointers) {
                     message(1) {
-                        int(1, scale(pointer.xNorm, video.resolution.width))
-                        int(2, scale(pointer.yNorm, video.resolution.height))
+                        int(1, scale(pointer.xNorm, video.width))
+                        int(2, scale(pointer.yNorm, video.height))
                         int(3, pointer.pointerId)
                     }
                 }

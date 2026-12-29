@@ -15,6 +15,7 @@ import {
 } from "./protocol/wire.ts";
 import { TelemetryCollector } from "./telemetry/collector.ts";
 import { CarPage } from "./ui/page.ts";
+import { ViewportWatch } from "./ui/viewport.ts";
 import { isWebCodecsSupported, VideoPipeline } from "./video/decoder.ts";
 
 function registerServiceWorker(): void {
@@ -79,6 +80,17 @@ function bootstrap(): void {
   });
   touch.setShowDots(settings.touchDotsVisible);
 
+  const viewport = new ViewportWatch(
+    canvas,
+    () => document.activeElement instanceof HTMLInputElement,
+    () => {
+      if (activeTransport.isConnected()) {
+        activeTransport.sendJson({ type: "config", videoPreset: settings.videoPreset, viewport: viewport.take() });
+      }
+    }
+  );
+  new ResizeObserver(() => viewport.onResize()).observe(canvas);
+
   const activeTransport = new TesmapsTransport({
     onStatusChange: () => refreshPage(),
     onConnected: () => {
@@ -104,7 +116,8 @@ function bootstrap(): void {
         width: dims.width,
         height: dims.height,
         fps: dims.fps,
-        nightMode: settings.theme === "dark"
+        nightMode: settings.theme === "dark",
+        viewport: viewport.take()
       });
       activeTransport.sendJson({ type: "idr_request", reason: "session_start", tsMs: Date.now() });
       refreshPage();

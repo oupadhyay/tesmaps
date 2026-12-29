@@ -1,6 +1,5 @@
 package com.tesmaps.desktop
 
-import com.tesmaps.aap.AapResolution
 import com.tesmaps.aap.AapSession
 import com.tesmaps.aap.AapVideoConfig
 import com.tesmaps.aap.HeadUnitIdentity
@@ -28,7 +27,8 @@ Shows Android Auto (or a recorded clip) in a desktop browser, through the same c
   --port <n>       page port (default 8443)
   --tls <folder>   serve HTTPS with fullchain.pem and privkey.pem instead of http://localhost
   --720            ask Android Auto for 720p instead of 1080p
-  --dpi <n>        Android Auto interface density (default 200)
+  --dpi <n>        Android Auto interface density (default: fits the shape)
+  --view <w>x<h>   shape of the picture, as the phone gets it from the page (default 16:9)
 """
 
 private interface Source {
@@ -49,7 +49,9 @@ fun main(args: Array<String>) {
     check(File(web, "index.html").isFile) { "$web has no web client. Run the web build first" }
     val port = option("--port")?.toInt() ?: 8443
     val tls = option("--tls")?.let { checkNotNull(TlsIdentity.load(File(it))) { "no certificate in $it" } }
-    val resolution = if ("--720" in args || clip != null) AapResolution.P720 else AapResolution.P1080
+    val lines = if ("--720" in args || clip != null) 720 else 1080
+    val view = option("--view")?.split('x')?.map(String::toInt) ?: listOf(16, 9)
+    val config = AapVideoConfig.fit(lines, 60, view[0], view[1]).let { fit -> option("--dpi")?.let { fit.copy(density = it.toInt()) } ?: fit }
 
     val secret = "TESMAPS1"
     val sequence = AtomicInteger()
@@ -90,8 +92,8 @@ fun main(args: Array<String>) {
             flags = if (isKeyframe) WireFormat.FLAG_VIDEO_KEYFRAME else 0,
             seq = sequence.getAndIncrement() and 0xFFFF,
             timestampUs = timestampUs,
-            width = resolution.width,
-            height = resolution.height,
+            width = config.width,
+            height = config.height,
             payload = annexB,
         )
         if (hub.sendVideo(frame, isKeyframe)) sent.incrementAndGet() else dropped.incrementAndGet()
@@ -104,7 +106,7 @@ fun main(args: Array<String>) {
         val identity = checkNotNull(HeadUnitIdentity.load(identityDir)) { "no headunit.crt and headunit.key in $identityDir" }
         AndroidAutoSource(
             identity,
-            AapVideoConfig(resolution, density = option("--dpi")?.toInt() ?: 200),
+            config,
             androidAuto!!.toInt(),
             ::send,
             done::countDown,

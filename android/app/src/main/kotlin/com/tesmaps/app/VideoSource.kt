@@ -1,7 +1,6 @@
 package com.tesmaps.app
 
 import com.tesmaps.aap.AapMicrophone
-import com.tesmaps.aap.AapResolution
 import com.tesmaps.aap.AapSession
 import com.tesmaps.aap.AapVideoConfig
 import com.tesmaps.aap.HeadUnitIdentity
@@ -35,7 +34,7 @@ interface VideoSource {
  */
 class AndroidAutoSource(
     private val identityDir: File,
-    private val preset: VideoPreset,
+    private val config: AapVideoConfig,
     private val microphone: AapMicrophone,
     private val onEncodedWireFrame: (wireFrame: ByteArray, isKeyframe: Boolean) -> Unit,
     private val onStatus: (message: String, health: StageHealth) -> Unit,
@@ -79,7 +78,7 @@ class AndroidAutoSource(
         var videoSeen = false
         val current = AapSession(
             identity,
-            AapVideoConfig(if (preset == VideoPreset.P720_60) AapResolution.P720 else AapResolution.P1080, preset.fps),
+            config,
             object : AapSession.Listener {
                 override fun onStatus(message: String) {
                     if (!videoSeen) onStatus(message, StageHealth.PENDING)
@@ -94,8 +93,9 @@ class AndroidAutoSource(
                         flags = if (isKeyframe) WireFormat.FLAG_VIDEO_KEYFRAME else 0,
                         seq = sequence.getAndIncrement() and 0xFFFF,
                         timestampUs = timestampUs,
-                        width = preset.width,
-                        height = preset.height,
+                        // Smaller than the video itself: the page shows only this part.
+                        width = config.width,
+                        height = config.height,
                         payload = annexB,
                     )
                     onEncodedWireFrame(frame, isKeyframe)

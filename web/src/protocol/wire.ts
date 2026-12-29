@@ -107,6 +107,11 @@ export interface HelloControlMessage extends ControlJsonBase {
   readonly webTransport: boolean;
 }
 
+export interface Viewport {
+  readonly width: number;
+  readonly height: number;
+}
+
 export interface ConfigControlMessage extends ControlJsonBase {
   readonly type: "config";
   readonly audioMode?: AudioMode;
@@ -115,6 +120,8 @@ export interface ConfigControlMessage extends ControlJsonBase {
   readonly height?: number;
   readonly fps?: number;
   readonly nightMode?: boolean;
+  /** Room for the picture on the page. The phone asks Android Auto for this shape. */
+  readonly viewport?: Viewport;
   /** Sent by the phone when the transport is switched in its app. */
   readonly transport?: "wt" | "ws";
 }
