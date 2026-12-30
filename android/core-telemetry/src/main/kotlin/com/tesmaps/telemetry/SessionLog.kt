@@ -15,15 +15,22 @@ import java.util.concurrent.TimeUnit
 /**
  * One JSONL file per session in [dir]. All file work runs on its own thread, because the callers are the threads that
  * carry the video. Every line passes [privacy] first.
+ *
+ * Routine lines wait in memory for up to [batchMs], so that the processor wakes up for the log only then and not for
+ * each line. If Android kills the app without a word, those lines are lost. An urgent line takes them all to the disk.
  */
 class SessionLog(
     private val dir: File,
     private val privacy: PrivacyFilter,
     private val now: () -> Long = System::currentTimeMillis,
     private val maxFileBytes: Long = 20L * 1024 * 1024,
+    private val batchMs: Long = 10_000L,
     private val onError: (Throwable) -> Unit = {},
 ) {
-    private val disk = Executors.newSingleThreadExecutor { Thread(it, "tesmaps-log").apply { isDaemon = true } }
+    private val disk = Executors.newSingleThreadScheduledExecutor { Thread(it, "tesmaps-log").apply { isDaemon = true } }
+
+    private val pendingLock = Any()
+    private var pending = ArrayList<JsonObject>()
 
     // Used only on the disk thread.
     private var file: File? = null
@@ -49,24 +56,46 @@ class SessionLog(
         prune()
     }
 
-    fun append(line: JsonObject) = onDisk { write(line) }
+    fun append(line: JsonObject, urgent: Boolean = false) {
+        val first = synchronized(pendingLock) {
+            pending.add(line)
+            pending.size == 1
+        }
+        if (urgent) onDisk {} else if (first) disk.schedule({ onDisk {} }, batchMs, TimeUnit.MILLISECONDS)
+    }
 
     /** Ends the session with its summary line. */
     fun stop() = onDisk { close() }
 
     /** The current session, or the last one. A session that still runs gets a summary up to now. */
     fun fileForExport(): File? {
-        onDisk { if (writer != null && summary.hasPageData) writeLine(summary.toJson(now(), partial = true)) }
+        onDisk {
+            if (writer != null && summary.hasPageData) writeLine(summary.toJson(now(), partial = true))
+            writer?.flush()
+        }
         return disk.submit<File?> { file?.takeIf(File::exists) ?: sessions().lastOrNull() }.get(5, TimeUnit.SECONDS)
     }
 
     /** Waits until everything so far is on disk. */
-    fun flush() {
-        disk.submit {}.get(5, TimeUnit.SECONDS)
+    fun flush(timeoutMs: Long = 5_000L) {
+        onDisk {}
+        disk.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS)
     }
 
-    private fun onDisk(work: () -> Unit) {
-        disk.execute { runCatching(work).onFailure(onError) }
+    /** Writes the waiting lines and then does [work]. A line that comes after this call waits for the next one. */
+    private fun onDisk(work: () -> Unit) = synchronized(pendingLock) {
+        val lines = pending
+        if (lines.isNotEmpty()) pending = ArrayList()
+        disk.execute {
+            runCatching { writeAll(lines) }.onFailure(onError)
+            runCatching(work).onFailure(onError)
+        }
+    }
+
+    private fun writeAll(lines: List<JsonObject>) {
+        if (lines.isEmpty()) return
+        lines.forEach(::write)
+        writer?.flush()
     }
 
     private fun write(line: JsonObject) {
@@ -82,7 +111,6 @@ class SessionLog(
         val text = line.toString()
         out.write(text)
         out.write("\n")
-        out.flush()
         writtenBytes += text.length + 1
     }
 

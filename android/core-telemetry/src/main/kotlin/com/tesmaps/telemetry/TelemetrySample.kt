@@ -53,6 +53,22 @@ data class TelemetrySample(
     val phoneWifiBand: String? = null,
     /** Android has no public API for it. */
     val hotspotBand: String = "unavailable",
+    val thermalHeadroom: Double? = null,
+    /** The sign differs between phones. With the voltage it gives the power of the whole phone while it does not charge. */
+    val batteryCurrentMa: Int? = null,
+    val batteryVoltageMv: Int? = null,
+    val batteryTempC: Double? = null,
+    /** CPU time of this app in ms for each second, over all cores: 10 is 1% of one core. */
+    val cpuMsPerSec: Double? = null,
+    val javaAllocKbPerSec: Int? = null,
+    val flowControl: Boolean = false,
+    val videoInFlight: Int = 0,
+    val videoDeliveryMs: DurationStats.Summary? = null,
+    val flowStallsTotal: Long = 0,
+    val videoRestartsTotal: Long = 0,
+    val maxFps: Int = 60,
+    /** What the heat rule asks for, also while the rule is only watched. */
+    val heatRuleFps: Int = 60,
 ) {
     fun toJson(): JsonObject = TelemetryJson.json.encodeToJsonElement(this).jsonObject
 }

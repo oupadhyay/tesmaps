@@ -136,6 +136,43 @@ class SessionLogTest {
     }
 
     @Test
+    fun routineLinesWaitForTheNextBatchOrTheNextUrgentLine() {
+        val log = SessionLog(folder.root, PrivacyFilter(), { clock }, batchMs = 300) { errors += it }
+        log.start(); log.flush()
+        log.append(page(1, 1)); log.append(page(2, 2))
+        assertEquals(0, files().single().length())
+        Thread.sleep(600)
+        assertEquals(2, lines(files().single()).size)
+
+        log.append(page(3, 3))
+        log.append(TelemetryJson.event("client_disconnected"), urgent = true)
+        Thread.sleep(150) // Less than a batch.
+        assertEquals(4, lines(files().single()).size)
+        assertEquals("\"client_disconnected\"", lines(files().single()).last().raw("event"))
+        assertTrue(errors.isEmpty())
+    }
+
+    @Test
+    fun linesAroundAQuickRestartGoToTheirOwnSession() {
+        val log = log()
+        log.start(); log.append(page(1, 1)); log.stop()
+        clock += 1000
+        log.start(); log.append(TelemetryJson.event("session_start")); log.stop(); log.flush()
+        assertEquals(listOf(2, 2), files().map { lines(it).size })
+        assertEquals("\"session_start\"", lines(files().last()).first().raw("event"))
+    }
+
+    @Test
+    fun aLineWithoutPrivateDataIsNotCopied() {
+        val filter = PrivacyFilter { listOf(code) }
+        val clean = page(10, 10)
+        assertTrue(filter.clean(clean) === clean)
+        val nested = TelemetryJson.event("e", data = buildJsonObject { put("ssid", "home"); put("text", "a $code b"); put("n", 5) })
+        assertEquals("""{"text":"a [code] b","n":5}""", filter.clean(nested).raw("data"))
+        assertEquals("home", (nested["data"] as JsonObject)["ssid"]!!.toString().trim('"')) // The original stays as it was.
+    }
+
+    @Test
     fun durationStatsStartAgainAfterEachRead() {
         val stats = DurationStats(capacity = 100)
         assertEquals(null, stats.drain())

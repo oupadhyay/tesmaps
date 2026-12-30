@@ -37,7 +37,22 @@ class TelemetryCounters {
     /** Time from a touch's arrival on the phone until it is sent to Android Auto. */
     val touchDelays = DurationStats()
 
+    /** From handing a frame to the network until it left the phone. Android Auto waits that long with flow control. */
+    val videoDelivery = DurationStats()
+    /** Accepted frames that have not left the phone yet. */
+    val videoInFlight = AtomicLong(0L)
+    val flowControl = AtomicLong(0L)
+    /** Times that the car was there but no delivery report came, so that all frames were released. */
+    val flowStalls = AtomicLong(0L)
+    /** Restarts of the video that a refused frame made necessary. */
+    val videoRestarts = AtomicLong(0L)
+
     val thermalStatus = AtomicLong(0L)
+    /** Share of the way to thermal level 3, which is 1.0. NaN if Android does not say. */
+    val thermalHeadroom = AtomicReference(Float.NaN)
+    /** The frame rate that the video source may use now, and the one that the heat rule asks for. */
+    val maxFps = AtomicLong(60L)
+    val heatRuleFps = AtomicLong(60L)
     /** "udp", "tcp" or null while no car is connected. */
     val link = AtomicReference<String?>(null)
 
@@ -83,5 +98,8 @@ class TelemetryCounters {
         videoDropsUntilKeyframe.set(0L)
         frameGaps.reset()
         touchDelays.reset()
+        videoDelivery.reset()
+        flowStalls.set(0L)
+        videoRestarts.set(0L)
     }
 }
