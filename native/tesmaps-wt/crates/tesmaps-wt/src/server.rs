@@ -37,8 +37,6 @@ const QUIC_DATAGRAM_BUFFER_BYTES: usize = 64 * 1024;
 /// Preferred UDP socket send buffer sizes (fallback gracefully on OS caps like macOS maxsockbuf).
 const UDP_SND_BUF_CANDIDATES: [usize; 3] = [1024 * 1024, 512 * 1024, 256 * 1024];
 const UDP_RCV_BUF_BYTES: usize = 256 * 1024;
-/// IP_TOS DSCP AF41 (34 << 2 = 0x88) maps to Wi-Fi WMM AC_VI (Video) priority.
-const DSCP_AF41_TOS: u32 = 0x88;
 
 #[derive(Debug, Error)]
 pub enum ServerError {
@@ -292,6 +290,9 @@ impl TesmapsServer {
                 None => return false,
             }
         };
+        if !video_queue.reserve_or_drop(is_keyframe) {
+            return false;
+        }
         let mut framed = video_queue.checkout_prefixed(payload_len);
         if !fill(framed.payload_mut()) {
             return false;
@@ -438,8 +439,11 @@ fn build_transport_config() -> quinn::TransportConfig {
     transport
 }
 
-/// Binds a UDP socket tuned for low-latency video streaming (large SO_SNDBUF/SO_RCVBUF and
-/// best-effort DSCP AF41 / WMM AC_VI Video QoS marking).
+/// Binds a UDP socket tuned for low-latency video streaming with generous `SO_SNDBUF`/`SO_RCVBUF`.
+///
+/// Note: DSCP/TOS is intentionally not set at the socket level because `quinn-udp` attaches a
+/// per-packet `IP_TOS` / `IPV6_TCLASS` ECN cmsg with the upper 6 DSCP bits zeroed on every
+/// `sendmsg`, overriding any socket-level TOS value.
 fn bind_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     let domain = match bind_addr {
         SocketAddr::V4(_) => socket2::Domain::IPV4,
@@ -457,16 +461,6 @@ fn bind_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<std::net::Udp
         }
     }
     let _ = socket.set_recv_buffer_size(UDP_RCV_BUF_BYTES);
-
-    match bind_addr {
-        SocketAddr::V4(_) => {
-            let _ = socket.set_tos_v4(DSCP_AF41_TOS);
-        }
-        SocketAddr::V6(_) => {
-            #[cfg(unix)]
-            let _ = socket.set_tclass_v6(DSCP_AF41_TOS);
-        }
-    }
 
     socket.bind(&bind_addr.into())?;
     Ok(std::net::UdpSocket::from(socket))

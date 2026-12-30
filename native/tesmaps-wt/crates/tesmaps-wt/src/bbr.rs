@@ -11,11 +11,16 @@
 //!
 //! This module implements a clean BBR controller (Startup -> Drain -> ProbeBw -> ProbeRtt) over
 //! `wtransport::quinn::congestion::Controller` with:
-//! - Aggregate per-RTT delivery-rate estimation (immune to batched-ACK `delta == 0`),
-//! - Proper 10 s `min_rtt` expiration anchored at connection creation (zero startup ProbeRtt stall),
+//! - Instantaneous per-ACK RTT sampling (`now - sent`, falling back to `rtt.get()`), so `min_rtt`
+//!   never freezes on `RttEstimator::min()` and `ProbeRtt` adapts upward if path RTT rises,
+//! - Delivery-rate estimation over full-RTT windows bounded by `max(ack_elapsed, send_elapsed)`
+//!   with idle/quiescence anchor resets (preventing both A-MPDU burst BW spikes and still-map pause
+//!   BW collapse),
 //! - Bounded Google-BBR ACK-aggregation (`max_extra_acked`) headroom so 802.11 A-MPDU Wi-Fi bursts
 //!   and host GSO/batching never starve the pipeline while preventing megabyte CUBIC bufferbloat,
-//! - Loss-resilient recovery that does not halve `cwnd` on transient cabin Wi-Fi packet loss.
+//! - Two-phase BBR loss recovery (`Conservation` -> `Growth`) with packet-conservation floor
+//!   (`in_flight + acked`) so continuous 5-10% Wi-Fi loss does not collapse `cwnd` to `4 * MTU`,
+//!   plus mild bounded ECN CE reaction.
 
 use quinn_proto::RttEstimator;
 use std::any::Any;
@@ -43,8 +48,12 @@ const MAX_EXTRA_ACKED_BYTES: u64 = 128 * 1024;
 
 const MIN_RTT_EXPIRY: Duration = Duration::from_secs(10);
 const PROBE_RTT_DURATION: Duration = Duration::from_millis(200);
-/// Minimum bandwidth sampling interval so sub-50us clock jitter cannot skew rate estimates.
+/// Floor on bandwidth sampling interval so sub-100us loopback jitter cannot skew rate estimates.
+/// On Wi-Fi paths where `min_rtt > 100us`, the full `min_rtt` is always required before sampling.
 const MIN_BW_SAMPLE_INTERVAL: Duration = Duration::from_micros(100);
+/// Mild bounded ECN CE step (keep 85% of cwnd, at most once per round).
+const ECN_CWND_NUMERATOR: u64 = 85;
+const ECN_CWND_DENOMINATOR: u64 = 100;
 
 /// Configuration factory for [`TesmapsBbr`].
 #[derive(Debug, Clone)]
@@ -79,6 +88,16 @@ enum Mode {
     Drain,
     ProbeBw,
     ProbeRtt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryState {
+    /// Normal operation (no active packet-loss conservation cap).
+    NotInRecovery,
+    /// First RTT after loss: preserve `in_flight + acked` while subtracting lost bytes.
+    Conservation,
+    /// Subsequent RTT in recovery: grow `recovery_window` by `acked` until `recovery_end_pn` is ACKed.
+    Growth,
 }
 
 /// Sliding-window maximum filter tracking the peak value over the last `window_rounds` rounds.
@@ -170,7 +189,6 @@ impl AckAggregation {
         if self.epoch_start.is_none() || self.epoch_acked <= expected {
             self.epoch_start = Some(now);
             self.epoch_acked = acked;
-            // A single large ACK batch itself represents burst aggregation.
             let extra = acked.min(MAX_EXTRA_ACKED_BYTES);
             self.max_extra_acked.update(round, extra);
             return extra;
@@ -193,6 +211,11 @@ impl AckAggregation {
     fn reset(&mut self) {
         self.max_extra_acked.reset();
     }
+
+    fn reset_epoch(&mut self) {
+        self.epoch_start = None;
+        self.epoch_acked = 0;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -204,11 +227,16 @@ pub struct TesmapsBbr {
     cwnd: u64,
     mode: Mode,
 
-    // Delivery rate / bandwidth estimation across full rounds / non-zero ACK intervals.
+    // Delivery-rate estimation over full-RTT windows bounded by max(ack_elapsed, send_elapsed).
     delivered_bytes: u64,
     batch_acked_bytes: u64,
+    batch_min_rtt: Option<Duration>,
     sample_start_delivered: u64,
     sample_start_time: Instant,
+    prev_window_max_sent: Option<Instant>,
+    window_max_sent: Option<Instant>,
+    last_sent_time: Option<Instant>,
+    idle_since_last_ack: bool,
     max_bw: WindowedMax, // bytes per second
     ack_agg: AckAggregation,
 
@@ -225,16 +253,19 @@ pub struct TesmapsBbr {
     cycle_idx: usize,
     cycle_stamp: Instant,
 
-    // min_rtt & ProbeRtt state (timer anchored to connection creation, NOT None).
+    // min_rtt & ProbeRtt state (anchored at creation; refreshed from per-ACK instantaneous RTT).
     min_rtt: Option<Duration>,
     min_rtt_stamp: Instant,
     probe_rtt_done_stamp: Option<Instant>,
+    probe_rtt_min_rtt: Option<Duration>,
 
-    // Brief loss conservation state (protects against burst loss without CUBIC 50% halving).
-    in_recovery: bool,
+    // Two-phase BBR loss recovery & ECN CE state.
+    recovery_state: RecoveryState,
     recovery_end_pn: u64,
     recovery_window: u64,
     batch_lost_bytes: u64,
+    batch_ecn_ce: bool,
+    last_ecn_round: Option<u64>,
 }
 
 impl TesmapsBbr {
@@ -251,8 +282,13 @@ impl TesmapsBbr {
             mode: Mode::Startup,
             delivered_bytes: 0,
             batch_acked_bytes: 0,
+            batch_min_rtt: None,
             sample_start_delivered: 0,
             sample_start_time: now,
+            prev_window_max_sent: None,
+            window_max_sent: None,
+            last_sent_time: None,
+            idle_since_last_ack: true,
             max_bw: WindowedMax::new(BW_FILTER_ROUNDS),
             ack_agg: AckAggregation::new(),
             round_count: 0,
@@ -267,10 +303,13 @@ impl TesmapsBbr {
             min_rtt: None,
             min_rtt_stamp: now,
             probe_rtt_done_stamp: None,
-            in_recovery: false,
+            probe_rtt_min_rtt: None,
+            recovery_state: RecoveryState::NotInRecovery,
             recovery_end_pn: 0,
             recovery_window: init_cwnd,
             batch_lost_bytes: 0,
+            batch_ecn_ce: false,
+            last_ecn_round: None,
         }
     }
 
@@ -310,26 +349,74 @@ impl TesmapsBbr {
         }
     }
 
-    fn update_bandwidth(&mut self, now: Instant, is_round_start: bool, app_limited: bool) {
-        let elapsed = now.saturating_duration_since(self.sample_start_time);
+    fn reset_bw_sample_anchor(&mut self, now: Instant) {
+        self.sample_start_time = now;
+        self.sample_start_delivered = self.delivered_bytes;
+        self.prev_window_max_sent = Some(now);
+        self.window_max_sent = None;
+        self.ack_agg.reset_epoch();
+    }
+
+    fn update_min_rtt(&mut self, now: Instant, sample_rtt: Option<Duration>) {
+        let Some(sample) = sample_rtt.filter(|d| !d.is_zero()) else {
+            return;
+        };
+
+        if self.mode == Mode::ProbeRtt {
+            self.probe_rtt_min_rtt = Some(match self.probe_rtt_min_rtt {
+                Some(cur) => cur.min(sample),
+                None => sample,
+            });
+        }
+
+        match self.min_rtt {
+            None => {
+                self.min_rtt = Some(sample);
+                self.min_rtt_stamp = now;
+            }
+            Some(cur) if sample <= cur => {
+                self.min_rtt = Some(sample);
+                self.min_rtt_stamp = now;
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn update_bandwidth(&mut self, now: Instant, app_limited: bool) {
+        let ack_elapsed = now.saturating_duration_since(self.sample_start_time);
+        // Always require at least one full `min_rtt` (floored at 100us for loopback) before
+        // publishing a delivery-rate sample so compressed A-MPDU ACK bursts arriving shortly after
+        // a window reset cannot divide a burst by a tiny sub-RTT interval.
         let min_window = self
             .min_rtt
             .unwrap_or(MIN_BW_SAMPLE_INTERVAL)
             .max(MIN_BW_SAMPLE_INTERVAL);
 
-        // Compute delivery rate once at least a full RTT (or >= 100us) has elapsed,
-        // aggregating EVERY byte ACKed across all batches in that interval.
-        if (is_round_start && elapsed >= MIN_BW_SAMPLE_INTERVAL) || elapsed >= min_window {
-            let delta_bytes = self.delivered_bytes.saturating_sub(self.sample_start_delivered);
-            if delta_bytes > 0 && elapsed.as_nanos() > 0 {
-                let bw_bps = ((u128::from(delta_bytes) * 1_000_000_000u128) / elapsed.as_nanos())
-                    as u64;
-                if !app_limited || bw_bps >= self.max_bw.get() {
-                    self.max_bw.update(self.round_count, bw_bps);
-                }
+        if ack_elapsed < min_window {
+            return;
+        }
+
+        let delta_bytes = self
+            .delivered_bytes
+            .saturating_sub(self.sample_start_delivered);
+        let send_elapsed = match (self.prev_window_max_sent, self.window_max_sent) {
+            (Some(prev), Some(curr)) => curr.saturating_duration_since(prev),
+            _ => Duration::ZERO,
+        };
+        let interval = ack_elapsed.max(send_elapsed);
+
+        if delta_bytes > 0 && !interval.is_zero() {
+            let bw_bps =
+                ((u128::from(delta_bytes) * 1_000_000_000u128) / interval.as_nanos()) as u64;
+            if !app_limited || bw_bps >= self.max_bw.get() {
+                self.max_bw.update(self.round_count, bw_bps);
             }
-            self.sample_start_delivered = self.delivered_bytes;
-            self.sample_start_time = now;
+        }
+
+        self.sample_start_delivered = self.delivered_bytes;
+        self.sample_start_time = now;
+        if let Some(max_sent) = self.window_max_sent.take() {
+            self.prev_window_max_sent = Some(max_sent);
         }
     }
 
@@ -393,6 +480,11 @@ impl TesmapsBbr {
                         }
                     }
                     Some(done_at) if is_round_start && now >= done_at => {
+                        // Adopt the fresh unloaded minimum RTT measured during ProbeRtt so
+                        // `min_rtt` adapts upward if the underlying path latency increased.
+                        if let Some(fresh_rtt) = self.probe_rtt_min_rtt.take() {
+                            self.min_rtt = Some(fresh_rtt);
+                        }
                         self.min_rtt_stamp = now;
                         self.probe_rtt_done_stamp = None;
                         if self.full_bw_reached {
@@ -413,6 +505,7 @@ impl TesmapsBbr {
         {
             self.mode = Mode::ProbeRtt;
             self.probe_rtt_done_stamp = None;
+            self.probe_rtt_min_rtt = None;
         }
     }
 
@@ -428,7 +521,61 @@ impl TesmapsBbr {
         self.target_cwnd(0.75, 0).max(self.min_cwnd)
     }
 
-    fn update_cwnd(&mut self, acked: u64, in_flight: u64, excess_acked: u64) {
+    fn update_recovery(&mut self, acked: u64, in_flight: u64, is_round_start: bool) {
+        let has_loss = self.batch_lost_bytes > 0;
+
+        match self.recovery_state {
+            RecoveryState::NotInRecovery => {
+                if has_loss {
+                    self.recovery_state = RecoveryState::Conservation;
+                    self.recovery_end_pn = self.max_sent_pn;
+                    self.current_round_end_pn = self.max_sent_pn;
+                    // Conservation starts at max(cwnd - lost, in_flight + acked) so a single
+                    // lost packet never halves cwnd, and packet conservation always holds.
+                    self.recovery_window = self
+                        .cwnd
+                        .saturating_sub(self.batch_lost_bytes)
+                        .max(in_flight.saturating_add(acked))
+                        .max(self.min_cwnd);
+                }
+            }
+            RecoveryState::Conservation | RecoveryState::Growth => {
+                if self.recovery_state == RecoveryState::Conservation && is_round_start {
+                    self.recovery_state = RecoveryState::Growth;
+                }
+
+                // Exit recovery once packets sent when recovery began are acknowledged;
+                // do NOT push `recovery_end_pn` forward on every subsequent loss, which would
+                // trap the sender in endless recovery under 5-10% random Wi-Fi loss.
+                if self.max_acked_pn > self.recovery_end_pn {
+                    self.recovery_state = RecoveryState::NotInRecovery;
+                    if has_loss {
+                        // Start a fresh bounded conservation round rather than decaying from old state.
+                        self.recovery_state = RecoveryState::Conservation;
+                        self.recovery_end_pn = self.max_sent_pn;
+                        self.recovery_window = self
+                            .cwnd
+                            .saturating_sub(self.batch_lost_bytes)
+                            .max(in_flight.saturating_add(acked))
+                            .max(self.min_cwnd);
+                    }
+                    return;
+                }
+
+                // Subtract newly lost bytes, add newly acked bytes in Growth (and always maintain
+                // the `in_flight + acked` packet-conservation floor so cwnd cannot decay to 4*MTU).
+                let mut rwnd = self.recovery_window.saturating_sub(self.batch_lost_bytes);
+                if self.recovery_state == RecoveryState::Growth {
+                    rwnd = rwnd.saturating_add(acked);
+                }
+                self.recovery_window = rwnd
+                    .max(in_flight.saturating_add(acked))
+                    .max(self.min_cwnd);
+            }
+        }
+    }
+
+    fn update_cwnd(&mut self, acked: u64, in_flight: u64, excess_acked: u64, is_round_start: bool) {
         if self.mode == Mode::ProbeRtt {
             return;
         }
@@ -451,70 +598,77 @@ impl TesmapsBbr {
             self.cwnd = (self.cwnd + acked).min(target.max(self.init_cwnd));
         }
 
-        self.cwnd = self.cwnd.max(self.min_cwnd);
-
-        // Manage brief packet-loss conservation window (at most 1 round trip, never halves BDP).
-        if self.batch_lost_bytes > 0 {
-            if !self.in_recovery {
-                self.in_recovery = true;
+        // Mild bounded reaction to ECN CE marks (at most once per round) without collapsing video.
+        if self.batch_ecn_ce && self.last_ecn_round != Some(self.round_count) {
+            self.last_ecn_round = Some(self.round_count);
+            self.cwnd = (self.cwnd * ECN_CWND_NUMERATOR / ECN_CWND_DENOMINATOR).max(self.min_cwnd);
+            if self.recovery_state == RecoveryState::NotInRecovery {
+                self.recovery_state = RecoveryState::Conservation;
                 self.recovery_end_pn = self.max_sent_pn;
-                self.recovery_window = self
-                    .cwnd
-                    .saturating_sub(self.batch_lost_bytes)
-                    .max(in_flight.saturating_add(acked))
-                    .max(self.min_cwnd);
-            } else {
-                self.recovery_end_pn = self.max_sent_pn;
-                self.recovery_window = self
-                    .recovery_window
-                    .saturating_sub(self.batch_lost_bytes)
-                    .max(self.min_cwnd);
-            }
-        } else if self.in_recovery {
-            if self.max_acked_pn > self.recovery_end_pn {
-                self.in_recovery = false;
-            } else {
-                self.recovery_window = self
-                    .recovery_window
-                    .saturating_add(acked)
-                    .max(in_flight.saturating_add(acked))
-                    .max(self.min_cwnd);
+                self.recovery_window = self.cwnd;
             }
         }
+
+        self.cwnd = self.cwnd.max(self.min_cwnd);
+        self.update_recovery(acked, in_flight, is_round_start);
     }
 
-    fn on_ack_sample(&mut self, now: Instant, bytes: u64, sample_min_rtt: Duration) {
+    fn record_ack_packet(&mut self, now: Instant, sent: Instant, bytes: u64, fallback_rtt: Duration) {
         self.batch_acked_bytes = self.batch_acked_bytes.saturating_add(bytes);
-        if !sample_min_rtt.is_zero() {
-            match self.min_rtt {
-                None => {
-                    self.min_rtt = Some(sample_min_rtt);
-                    self.min_rtt_stamp = now;
-                }
-                Some(cur) if sample_min_rtt <= cur => {
-                    self.min_rtt = Some(sample_min_rtt);
-                    self.min_rtt_stamp = now;
-                }
-                Some(_) => {}
-            }
+        self.window_max_sent = Some(match self.window_max_sent {
+            Some(cur) => cur.max(sent),
+            None => sent,
+        });
+        let inst_rtt = now.saturating_duration_since(sent);
+        let sample = if !inst_rtt.is_zero() {
+            inst_rtt
+        } else {
+            fallback_rtt
+        };
+        if !sample.is_zero() {
+            self.batch_min_rtt = Some(match self.batch_min_rtt {
+                Some(cur) => cur.min(sample),
+                None => sample,
+            });
         }
     }
 }
 
 impl Controller for TesmapsBbr {
-    fn on_sent(&mut self, _now: Instant, _bytes: u64, last_packet_number: u64) {
+    fn on_sent(&mut self, now: Instant, _bytes: u64, last_packet_number: u64) {
         self.max_sent_pn = last_packet_number;
+
+        // Reset delivery-rate sampling anchor when resuming after an idle pause (e.g., static
+        // Android Auto screen where in-flight drained to zero or no packets were sent for >2 RTTs)
+        // so the pause duration is not folded into the first burst's bandwidth denominator.
+        let idle_gap = self
+            .min_rtt
+            .map(|r| r.saturating_mul(2).max(Duration::from_millis(20)))
+            .unwrap_or(Duration::from_millis(30));
+        let sent_gap_exceeded = self
+            .last_sent_time
+            .is_some_and(|prev| now.saturating_duration_since(prev) > idle_gap);
+        if self.idle_since_last_ack
+            || (sent_gap_exceeded && self.delivered_bytes == self.sample_start_delivered)
+        {
+            self.reset_bw_sample_anchor(now);
+            self.idle_since_last_ack = false;
+        }
+        self.last_sent_time = Some(now);
     }
 
     fn on_ack(
         &mut self,
         now: Instant,
-        _sent: Instant,
+        sent: Instant,
         bytes: u64,
         _app_limited: bool,
         rtt: &RttEstimator,
     ) {
-        self.on_ack_sample(now, bytes, rtt.min());
+        // Use instantaneous per-packet RTT (`now - sent`), falling back to smoothed `rtt.get()`.
+        // Never use `rtt.min()`, which is monotonically non-increasing for the connection lifetime
+        // and would perpetually reset `min_rtt_stamp` and prevent ProbeRtt from adapting upward.
+        self.record_ack_packet(now, sent, bytes, rtt.get());
     }
 
     fn on_end_acks(
@@ -525,6 +679,7 @@ impl Controller for TesmapsBbr {
         largest_packet_num_acked: Option<u64>,
     ) {
         let acked = std::mem::take(&mut self.batch_acked_bytes);
+        let batch_rtt = self.batch_min_rtt.take();
         self.delivered_bytes = self.delivered_bytes.saturating_add(acked);
 
         if let Some(largest) = largest_packet_num_acked {
@@ -541,7 +696,8 @@ impl Controller for TesmapsBbr {
             false
         };
 
-        self.update_bandwidth(now, is_round_start, app_limited);
+        self.update_min_rtt(now, batch_rtt);
+        self.update_bandwidth(now, app_limited);
         let excess_acked = self
             .ack_agg
             .update(now, acked, self.round_count, self.max_bw.get());
@@ -549,8 +705,13 @@ impl Controller for TesmapsBbr {
             self.check_full_bw_reached(app_limited);
         }
         self.advance_mode(now, in_flight, is_round_start);
-        self.update_cwnd(acked, in_flight, excess_acked);
+        self.update_cwnd(acked, in_flight, excess_acked, is_round_start);
+
         self.batch_lost_bytes = 0;
+        self.batch_ecn_ce = false;
+        if in_flight == 0 {
+            self.idle_since_last_ack = true;
+        }
     }
 
     fn on_congestion_event(
@@ -562,11 +723,17 @@ impl Controller for TesmapsBbr {
     ) {
         if is_persistent_congestion {
             self.cwnd = self.min_cwnd;
-            self.in_recovery = false;
+            self.recovery_state = RecoveryState::NotInRecovery;
             self.batch_lost_bytes = 0;
+            self.batch_ecn_ce = false;
             return;
         }
-        self.batch_lost_bytes = self.batch_lost_bytes.saturating_add(lost_bytes);
+        if lost_bytes == 0 {
+            // `quinn-proto` signals ECN CE marks via `on_congestion_event(..., false, 0)`.
+            self.batch_ecn_ce = true;
+        } else {
+            self.batch_lost_bytes = self.batch_lost_bytes.saturating_add(lost_bytes);
+        }
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
@@ -580,7 +747,7 @@ impl Controller for TesmapsBbr {
         if self.mode == Mode::ProbeRtt {
             return self.probe_rtt_cwnd();
         }
-        if self.in_recovery && self.mode != Mode::Startup {
+        if self.recovery_state != RecoveryState::NotInRecovery && self.mode != Mode::Startup {
             return self.cwnd.min(self.recovery_window);
         }
         self.cwnd
@@ -609,6 +776,147 @@ impl Controller for TesmapsBbr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Mutex;
+    use wtransport::tls::Sha256Digest;
+    use wtransport::{ClientConfig, Endpoint, Identity, ServerConfig};
+
+    /// Obtains a genuine `quinn_proto::RttEstimator` from a fast loopback QUIC handshake
+    /// (so `rtt.min()` is small and monotonically non-increasing, exercising the real trait path).
+    async fn capture_real_rtt_estimator() -> RttEstimator {
+        struct SpyFactory {
+            captured: Arc<Mutex<Option<RttEstimator>>>,
+        }
+        struct SpyController {
+            inner: Box<dyn Controller>,
+            captured: Arc<Mutex<Option<RttEstimator>>>,
+        }
+        impl ControllerFactory for SpyFactory {
+            fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+                let inner = Arc::new(TesmapsBbrConfig::default()).build(now, current_mtu);
+                Box::new(SpyController {
+                    inner,
+                    captured: Arc::clone(&self.captured),
+                })
+            }
+        }
+        impl Controller for SpyController {
+            fn on_sent(&mut self, now: Instant, bytes: u64, pn: u64) {
+                self.inner.on_sent(now, bytes, pn);
+            }
+            fn on_ack(
+                &mut self,
+                now: Instant,
+                sent: Instant,
+                bytes: u64,
+                app_limited: bool,
+                rtt: &RttEstimator,
+            ) {
+                let mut g = self.captured.lock().unwrap();
+                *g = Some(*rtt);
+                self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+            }
+            fn on_end_acks(
+                &mut self,
+                now: Instant,
+                in_flight: u64,
+                app_limited: bool,
+                largest: Option<u64>,
+            ) {
+                self.inner
+                    .on_end_acks(now, in_flight, app_limited, largest);
+            }
+            fn on_congestion_event(
+                &mut self,
+                now: Instant,
+                sent: Instant,
+                persistent: bool,
+                lost: u64,
+            ) {
+                self.inner
+                    .on_congestion_event(now, sent, persistent, lost);
+            }
+            fn on_mtu_update(&mut self, new_mtu: u16) {
+                self.inner.on_mtu_update(new_mtu);
+            }
+            fn window(&self) -> u64 {
+                self.inner.window()
+            }
+            fn clone_box(&self) -> Box<dyn Controller> {
+                Box::new(SpyController {
+                    inner: self.inner.clone_box(),
+                    captured: Arc::clone(&self.captured),
+                })
+            }
+            fn initial_window(&self) -> u64 {
+                self.inner.initial_window()
+            }
+            fn into_any(self: Box<Self>) -> Box<dyn Any> {
+                self
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(None));
+        let cert = tesmaps_cert::generate_cert(
+            "TESMAPS1",
+            tesmaps_cert::current_epoch(),
+            Ipv4Addr::LOCALHOST,
+        )
+        .unwrap();
+        let identity = Identity::new(
+            wtransport::tls::CertificateChain::single(
+                wtransport::tls::Certificate::from_der(cert.cert_der.clone()).unwrap(),
+            ),
+            wtransport::tls::PrivateKey::from_der_pkcs8(cert.pkcs8_key_der.clone()),
+        );
+        let mut transport = wtransport::quinn::TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(SpyFactory {
+            captured: Arc::clone(&captured),
+        }));
+        let server_cfg = ServerConfig::builder()
+            .with_bind_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .with_custom_transport(identity, transport)
+            .build();
+        let server_ep = Endpoint::server(server_cfg).unwrap();
+        let port = server_ep.local_addr().unwrap().port();
+
+        let accept_task = tokio::spawn(async move {
+            let incoming = server_ep.accept().await;
+            let req = incoming.await.unwrap();
+            let conn = req.accept().await.unwrap();
+            let mut uni = conn.open_uni().await.unwrap().await.unwrap();
+            uni.write_all(b"probe-rtt-capture").await.unwrap();
+            let _ = uni.finish().await;
+            conn
+        });
+
+        let client_cfg = ClientConfig::builder()
+            .with_bind_default()
+            .with_server_certificate_hashes([Sha256Digest::new(cert.sha256_hash)])
+            .build();
+        let client_ep = Endpoint::client(client_cfg).unwrap();
+        let client_conn = client_ep
+            .connect(format!("https://127.0.0.1:{port}/wt"))
+            .await
+            .unwrap();
+        let mut recv = client_conn.accept_uni().await.unwrap();
+        let mut buf = [0u8; 32];
+        let _ = recv.read(&mut buf).await;
+        let server_conn = accept_task.await.unwrap();
+
+        // Wait briefly for final ACK to populate `captured`.
+        let mut result = None;
+        for _ in 0..50 {
+            if let Some(rtt) = *captured.lock().unwrap() {
+                result = Some(rtt);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        client_conn.close(wtransport::VarInt::from_u32(0), b"done");
+        server_conn.close(wtransport::VarInt::from_u32(0), b"done");
+        result.expect("handshake must produce RttEstimator sample")
+    }
 
     #[test]
     fn startup_does_not_stall_in_probe_rtt_on_first_ack() {
@@ -618,9 +926,9 @@ mod tests {
         let rtt = Duration::from_millis(5);
 
         bbr.on_sent(t0, 24_000, 20);
-        let t1 = t0 + Duration::from_millis(5);
+        let t1 = t0 + rtt;
         for _ in 0..20 {
-            bbr.on_ack_sample(t1, 1200, rtt);
+            bbr.record_ack_packet(t1, t0, 1200, rtt);
         }
         bbr.on_end_acks(t1, 12_000, false, Some(20));
 
@@ -640,10 +948,10 @@ mod tests {
         let rtt = Duration::from_millis(2);
 
         // 20 packets (24,000 bytes) ACKed in a single batch after 2ms => 12 MB/s (96 Mbps).
-        let t1 = t0 + Duration::from_millis(2);
+        let t1 = t0 + rtt;
         bbr.on_sent(t0, 24_000, 20);
         for _ in 0..20 {
-            bbr.on_ack_sample(t1, 1200, rtt);
+            bbr.record_ack_packet(t1, t0, 1200, rtt);
         }
         bbr.on_end_acks(t1, 12_000, false, Some(20));
 
@@ -654,28 +962,321 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn controller_on_ack_triggers_probe_rtt_and_adapts_min_rtt_upward() {
+        // Real RttEstimator from loopback has tiny monotonic `rtt.min()` (<5ms).
+        let frozen_rtt = capture_real_rtt_estimator().await;
+        assert!(
+            frozen_rtt.min() < Duration::from_millis(10),
+            "expected fast loopback rtt.min(), got {:?}",
+            frozen_rtt.min()
+        );
+
+        let t0 = Instant::now();
+        let cfg = Arc::new(TesmapsBbrConfig::default());
+        let mut bbr = TesmapsBbr::new(cfg, t0, 1200);
+
+        // Initial fast phase at 2ms RTT.
+        let fast_rtt = Duration::from_millis(2);
+        bbr.on_sent(t0, 12_000, 10);
+        let t1 = t0 + fast_rtt;
+        for _ in 0..10 {
+            <TesmapsBbr as Controller>::on_ack(&mut bbr, t1, t0, 1200, false, &frozen_rtt);
+        }
+        bbr.on_end_acks(t1, 12_000, false, Some(10));
+        assert_eq!(bbr.min_rtt, Some(fast_rtt));
+        assert_ne!(bbr.mode, Mode::ProbeRtt);
+
+        // Path RTT permanently rises to 15ms while `frozen_rtt.min()` stays tiny (<2ms).
+        // Calling actual `Controller::on_ack` for >10s must NOT reset `min_rtt_stamp`.
+        let high_rtt = Duration::from_millis(15);
+        let mut now = t1;
+        let mut pn = 10u64;
+        let mut entered_probe_rtt = false;
+        for _ in 0..15 {
+            now += Duration::from_secs(1);
+            let sent = now - high_rtt;
+            pn += 10;
+            bbr.on_sent(sent, 12_000, pn);
+            for _ in 0..10 {
+                <TesmapsBbr as Controller>::on_ack(&mut bbr, now, sent, 1200, false, &frozen_rtt);
+            }
+            bbr.on_end_acks(now, 12_000, false, Some(pn));
+            if bbr.mode == Mode::ProbeRtt {
+                entered_probe_rtt = true;
+                break;
+            }
+        }
+        assert!(
+            entered_probe_rtt,
+            "ProbeRtt must trigger after 10s when actual RTT rises above min_rtt despite frozen RttEstimator::min()"
+        );
+
+        // Drain in_flight to start the 200ms ProbeRtt timer, then observe 15ms RTT until exit.
+        now += high_rtt;
+        pn += 4;
+        let sent_drain = now - high_rtt;
+        bbr.on_sent(sent_drain, 4800, pn);
+        <TesmapsBbr as Controller>::on_ack(&mut bbr, now, sent_drain, 1200, false, &frozen_rtt);
+        bbr.on_end_acks(now, 1200, false, Some(pn));
+        assert_eq!(bbr.mode, Mode::ProbeRtt);
+
+        now += Duration::from_millis(220);
+        pn += 4;
+        let sent_exit = now - high_rtt;
+        bbr.on_sent(sent_exit, 4800, pn);
+        <TesmapsBbr as Controller>::on_ack(&mut bbr, now, sent_exit, 1200, false, &frozen_rtt);
+        bbr.on_end_acks(now, 1200, false, Some(pn));
+
+        assert_ne!(bbr.mode, Mode::ProbeRtt, "must exit ProbeRtt after 200ms");
+        assert_eq!(
+            bbr.min_rtt,
+            Some(high_rtt),
+            "min_rtt must adapt upward to 15ms after ProbeRtt (got {:?})",
+            bbr.min_rtt
+        );
+    }
+
+    #[test]
+    fn wifi_ampdu_burst_after_window_reset_does_not_inflate_bandwidth() {
+        // Counterexample 1: 15ms Wi-Fi RTT, true link capacity = 20 Mbps (2.5 MB/s = 37.5 KB / 15ms).
+        let t0 = Instant::now();
+        let cfg = Arc::new(TesmapsBbrConfig::default());
+        let mut bbr = TesmapsBbr::new(cfg, t0, 1200);
+        let rtt = Duration::from_millis(15);
+        let true_bw_bps: u64 = 2_500_000; // 20 Mbps
+
+        // Warm up two 15ms rounds at true 20 Mbps (37.5 KB per 15ms => ~31 packets).
+        let mut now = t0;
+        let mut pn = 0u64;
+        for _ in 0..3 {
+            let sent = now;
+            pn += 31;
+            bbr.on_sent(sent, 31 * 1200, pn);
+            now += rtt;
+            for _ in 0..31 {
+                bbr.record_ack_packet(now, sent, 1200, rtt);
+            }
+            bbr.on_end_acks(now, 31 * 1200, false, Some(pn));
+        }
+
+        // Just 150us after window reset, a 10-packet A-MPDU burst (12 KB) advances the round.
+        // Previously this divided 12KB / 150us = 80 MB/s (640 Mbps, 32x spike!).
+        let burst_sent = now - rtt + Duration::from_micros(150);
+        pn += 10;
+        bbr.on_sent(now, 10 * 1200, pn);
+        now += Duration::from_micros(150);
+        for _ in 0..10 {
+            bbr.record_ack_packet(now, burst_sent, 1200, rtt);
+        }
+        bbr.on_end_acks(now, 25 * 1200, false, Some(pn));
+
+        // Finish the rest of the 15ms round (21 more packets at true 20 Mbps).
+        let rest_sent = now;
+        now += rtt - Duration::from_micros(150);
+        pn += 21;
+        bbr.on_sent(rest_sent, 21 * 1200, pn);
+        for _ in 0..21 {
+            bbr.record_ack_packet(now, rest_sent, 1200, rtt);
+        }
+        bbr.on_end_acks(now, 31 * 1200, false, Some(pn));
+
+        let est_bw = bbr.max_bw.get();
+        assert!(
+            est_bw <= true_bw_bps * 2,
+            "150us A-MPDU burst inflated BW >2x true 20 Mbps: got {} Mbps",
+            (est_bw * 8) / 1_000_000
+        );
+    }
+
+    #[test]
+    fn still_map_500ms_pause_followed_by_idr_burst_does_not_collapse_bandwidth() {
+        // Counterexample 2: 15ms Wi-Fi RTT, 20 Mbps link, 500ms static-map pause, then 80 KB IDR.
+        let t0 = Instant::now();
+        let cfg = Arc::new(TesmapsBbrConfig::default());
+        let mut bbr = TesmapsBbr::new(cfg, t0, 1200);
+        let rtt = Duration::from_millis(15);
+
+        // Initial steady 20 Mbps rounds, then pipe drains to in_flight == 0 (static screen).
+        let mut now = t0;
+        let mut pn = 0u64;
+        for round in 0..4 {
+            let sent = now;
+            pn += 31;
+            bbr.on_sent(sent, 31 * 1200, pn);
+            now += rtt;
+            for _ in 0..31 {
+                bbr.record_ack_packet(now, sent, 1200, rtt);
+            }
+            let in_flight = if round == 3 { 0 } else { 31 * 1200 };
+            bbr.on_end_acks(now, in_flight, false, Some(pn));
+        }
+        let bw_before_pause = bbr.max_bw.get();
+        assert!(bw_before_pause >= 2_000_000);
+
+        // 500ms static map pause (no packets sent).
+        now += Duration::from_millis(500);
+
+        // 80 KB IDR arrives and blasts out, filling cwnd (`app_limited = false`).
+        let idr_sent = now;
+        pn += 66;
+        bbr.on_sent(idr_sent, 66 * 1200, pn);
+
+        // 15ms later, first 24 KB (20 pkts) of the IDR is ACKed.
+        now += rtt;
+        for _ in 0..20 {
+            bbr.record_ack_packet(now, idr_sent, 1200, rtt);
+        }
+        bbr.on_end_acks(now, 46 * 1200, false, Some(pn - 46));
+
+        // Deliver next 10 rounds at 20 Mbps so the old pre-pause BW expires from the 10-round max filter.
+        for _ in 0..11 {
+            let sent = now;
+            pn += 31;
+            bbr.on_sent(sent, 31 * 1200, pn);
+            now += rtt;
+            for _ in 0..31 {
+                bbr.record_ack_packet(now, sent, 1200, rtt);
+            }
+            bbr.on_end_acks(now, 31 * 1200, false, Some(pn));
+        }
+
+        // BW must stay near 12-20 Mbps (never collapsed to 0.37 Mbps / 700 B BDP!).
+        let est_bw = bbr.max_bw.get();
+        assert!(
+            est_bw >= 1_500_000,
+            "500ms pause collapsed estimated BW to {} B/s ({} Mbps)",
+            est_bw,
+            (est_bw * 8) as f64 / 1_000_000.0
+        );
+        assert!(
+            bbr.window() >= 40_000,
+            "cwnd collapsed after 500ms pause: {}",
+            bbr.window()
+        );
+    }
+
+    #[test]
+    fn continuous_ten_percent_ampdu_loss_does_not_collapse_cwnd() {
+        // P1 #3: 10% packet loss across 32-pkt A-MPDU batches at 15ms RTT over 30 rounds
+        // must NOT decay cwnd to 4*MTU and must sustain >15 Mbps (>28.1 KB/round).
+        let t0 = Instant::now();
+        let cfg = Arc::new(TesmapsBbrConfig::default());
+        let mut bbr = TesmapsBbr::new(cfg, t0, 1200);
+        let rtt = Duration::from_millis(15);
+
+        let mut now = t0;
+        let mut pn = 0u64;
+
+        // Establish 20 Mbps baseline over 5 clean rounds so BBR exits Startup into ProbeBw.
+        for _ in 0..5 {
+            let sent = now;
+            pn += 32;
+            bbr.on_sent(sent, 32 * 1200, pn);
+            now += rtt;
+            for _ in 0..32 {
+                bbr.record_ack_packet(now, sent, 1200, rtt);
+            }
+            bbr.on_end_acks(now, 32 * 1200, false, Some(pn));
+        }
+
+        // Now run 30 consecutive rounds with 10% packet loss (~3 of 32 packets lost EVERY round).
+        let min_cwnd_for_15_mbps = (15_000_000u64 / 8) * 15 / 1000; // 28,125 bytes per 15ms RTT
+        for round in 0..30 {
+            let sent = now;
+            let cwnd_before = bbr.window();
+            let pkts_to_send = (cwnd_before / 1200).clamp(1, 32);
+            let lost_pkts = (pkts_to_send / 10).max(1);
+            let acked_pkts = pkts_to_send.saturating_sub(lost_pkts);
+            let in_flight = pkts_to_send * 1200;
+
+            pn += pkts_to_send;
+            bbr.on_sent(sent, in_flight, pn);
+
+            now += rtt;
+            bbr.on_congestion_event(now, sent, false, lost_pkts * 1200);
+            for _ in 0..acked_pkts {
+                bbr.record_ack_packet(now, sent, 1200, rtt);
+            }
+            // Remaining in-flight equals next burst in flight (~acked_pkts * 1200).
+            bbr.on_end_acks(now, acked_pkts * 1200, false, Some(pn));
+
+            assert!(
+                bbr.window() > MIN_CWND_PACKETS * 1200,
+                "cwnd collapsed to 4*MTU on lossy round {round}: {}",
+                bbr.window()
+            );
+            assert!(
+                bbr.window() >= min_cwnd_for_15_mbps,
+                "cwnd dropped below 15 Mbps budget on round {round}: {} < {min_cwnd_for_15_mbps}",
+                bbr.window()
+            );
+        }
+    }
+
+    #[test]
+    fn ecn_ce_triggers_mild_bounded_reduction_without_collapsing_cwnd() {
+        let t0 = Instant::now();
+        let cfg = Arc::new(TesmapsBbrConfig::default());
+        let mut bbr = TesmapsBbr::new(cfg, t0, 1200);
+        let rtt = Duration::from_millis(5);
+
+        let mut now = t0;
+        let mut pn = 0u64;
+        for _ in 0..6 {
+            let sent = now;
+            pn += 60;
+            bbr.on_sent(sent, 60 * 1200, pn);
+            now += rtt;
+            for _ in 0..60 {
+                bbr.record_ack_packet(now, sent, 1200, rtt);
+            }
+            bbr.on_end_acks(now, 60 * 1200, false, Some(pn));
+        }
+        let before = bbr.window();
+
+        // ECN CE event (`lost_bytes == 0`, `is_persistent_congestion == false`).
+        let sent = now;
+        pn += 60;
+        bbr.on_sent(sent, 60 * 1200, pn);
+        now += rtt;
+        bbr.on_congestion_event(now, sent, false, 0);
+        for _ in 0..60 {
+            bbr.record_ack_packet(now, sent, 1200, rtt);
+        }
+        bbr.on_end_acks(now, 60 * 1200, false, Some(pn));
+
+        let after = bbr.window();
+        assert!(
+            after < before,
+            "ECN CE should apply a mild reduction: before={before}, after={after}"
+        );
+        assert!(
+            after >= before * 75 / 100,
+            "ECN CE reduction must be bounded (~15%), not a collapse: before={before}, after={after}"
+        );
+    }
+
     #[test]
     fn ack_aggregation_headroom_prevents_wifi_burst_starvation_while_bounding_bloat() {
         let t0 = Instant::now();
         let cfg = Arc::new(TesmapsBbrConfig::default());
         let mut bbr = TesmapsBbr::new(cfg, t0, 1452);
-        // Tiny empty-link min_rtt (100us) with 64KB aggregated ACK bursts.
         let rtt = Duration::from_micros(100);
 
         let mut now = t0;
         let mut pn = 0u64;
         for _ in 0..10 {
+            let sent = now;
             pn += 45;
-            bbr.on_sent(now, 45 * 1452, pn);
+            bbr.on_sent(sent, 45 * 1452, pn);
             now += Duration::from_micros(300);
             for _ in 0..45 {
-                bbr.on_ack_sample(now, 1452, rtt);
+                bbr.record_ack_packet(now, sent, 1452, rtt);
             }
             bbr.on_end_acks(now, 65_340, false, Some(pn));
         }
 
-        // Must preserve >=64KB burst headroom (does not starve on 100us min_rtt BDP ~20KB),
-        // yet stay tightly bounded well below CUBIC's 1.25MB bufferbloat!
         let cwnd = bbr.window();
         assert!(
             (64 * 1024..=512 * 1024).contains(&cwnd),
@@ -690,15 +1291,15 @@ mod tests {
         let mut bbr = TesmapsBbr::new(cfg, t0, 1200);
         let rtt = Duration::from_millis(5);
 
-        // Drive steady 20 MB/s over 5ms RTT (BDP = 100 KB, cwnd ~ 200+ KB).
         let mut now = t0;
         let mut pn = 0u64;
         for _ in 0..8 {
+            let sent = now;
             pn += 80;
-            bbr.on_sent(now, 80 * 1200, pn);
-            now += Duration::from_millis(5);
+            bbr.on_sent(sent, 80 * 1200, pn);
+            now += rtt;
             for _ in 0..80 {
-                bbr.on_ack_sample(now, 1200, rtt);
+                bbr.record_ack_packet(now, sent, 1200, rtt);
             }
             bbr.on_end_acks(now, 96_000, false, Some(pn));
         }
@@ -706,12 +1307,13 @@ mod tests {
         assert!(steady_cwnd >= 100_000, "steady cwnd={steady_cwnd}");
 
         // Single lost packet (1200 B) must NOT slash cwnd in half like CUBIC.
-        bbr.on_congestion_event(now, now - Duration::from_millis(5), false, 1200);
+        let sent = now;
         pn += 40;
-        bbr.on_sent(now, 40 * 1200, pn);
-        now += Duration::from_millis(5);
+        bbr.on_sent(sent, 40 * 1200, pn);
+        now += rtt;
+        bbr.on_congestion_event(now, sent, false, 1200);
         for _ in 0..39 {
-            bbr.on_ack_sample(now, 1200, rtt);
+            bbr.record_ack_packet(now, sent, 1200, rtt);
         }
         bbr.on_end_acks(now, 90_000, false, Some(pn));
         assert!(
@@ -721,45 +1323,7 @@ mod tests {
         );
 
         // Persistent congestion must safely collapse to min_cwnd.
-        bbr.on_congestion_event(now, now - Duration::from_millis(5), true, 12_000);
+        bbr.on_congestion_event(now, sent, true, 12_000);
         assert_eq!(bbr.window(), MIN_CWND_PACKETS * 1200);
-    }
-
-    #[test]
-    fn probe_rtt_triggers_after_ten_seconds_and_exits_after_200ms() {
-        let t0 = Instant::now();
-        let cfg = Arc::new(TesmapsBbrConfig::default());
-        let mut bbr = TesmapsBbr::new(cfg, t0, 1200);
-        let rtt_low = Duration::from_millis(2);
-        let rtt_high = Duration::from_millis(5);
-
-        bbr.on_sent(t0, 12_000, 10);
-        let t1 = t0 + Duration::from_millis(2);
-        for _ in 0..10 {
-            bbr.on_ack_sample(t1, 1200, rtt_low);
-        }
-        bbr.on_end_acks(t1, 12_000, false, Some(10));
-        assert_ne!(bbr.mode, Mode::ProbeRtt);
-
-        // 11s later with higher RTT -> enters ProbeRtt.
-        let t2 = t1 + Duration::from_secs(11);
-        bbr.on_sent(t2, 12_000, 20);
-        bbr.on_ack_sample(t2, 1200, rtt_high);
-        bbr.on_end_acks(t2, 1200, false, Some(20));
-        assert_eq!(bbr.mode, Mode::ProbeRtt);
-
-        // First call with low in_flight schedules probe_rtt_done_stamp = t3 + 200ms.
-        let t3 = t2 + Duration::from_millis(10);
-        bbr.on_sent(t3, 1200, 25);
-        bbr.on_ack_sample(t3, 1200, rtt_high);
-        bbr.on_end_acks(t3, 1200, false, Some(25));
-        assert_eq!(bbr.mode, Mode::ProbeRtt);
-
-        // After 200ms and a round start -> exits ProbeRtt cleanly.
-        let t4 = t3 + Duration::from_millis(210);
-        bbr.on_sent(t4, 1200, 30);
-        bbr.on_ack_sample(t4, 1200, rtt_high);
-        bbr.on_end_acks(t4, 1200, false, Some(30));
-        assert_ne!(bbr.mode, Mode::ProbeRtt);
     }
 }

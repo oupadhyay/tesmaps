@@ -149,12 +149,16 @@ struct QueueState {
     packets: VecDeque<QueueEntry>,
     closed: bool,
     waiting_for_keyframe: bool,
+    /// True while the single consumer task (`video_task`) is parked inside `pop_entry_slow`.
+    /// Single-consumer (MPSC) invariant: only one consumer may await `pop`/`pop_bytes` at a time.
     consumer_waiting: bool,
 }
 
 /// Bounded low-latency video frame queue with IDR (keyframe) prioritization.
 ///
-/// - Never blocks the producer (safe to call from Android MediaCodec/JNI thread).
+/// - **MPSC (single-consumer):** safe for concurrent producers (e.g. Android MediaCodec/JNI
+///   threads), with a single consumer task draining frames via [`Self::pop`] or [`Self::pop_bytes`].
+/// - Never blocks the producer.
 /// - When full:
 ///   - Incoming keyframe (`is_keyframe == true`): drops all queued non-keyframe (delta)
 ///     frames first so the IDR jumps ahead with minimal latency (if still full of keyframes,
@@ -185,6 +189,28 @@ impl VideoQueue {
             dropped_frames: AtomicU64::new(0),
             pool: Arc::new(VideoBufferPool::new()),
         }
+    }
+
+    /// Checks whether an incoming frame will be accepted BEFORE checking out a buffer or copying
+    /// payload bytes (e.g. JNI `GetByteArrayRegion`).
+    ///
+    /// If the queue is closed, returns `false`. If the frame is a delta that would be dropped
+    /// (because the queue is full or waiting for a keyframe), records the drop immediately and
+    /// sets `waiting_for_keyframe = true`, returning `false` so callers skip the 60 KB payload copy.
+    pub fn reserve_or_drop(&self, is_keyframe: bool) -> bool {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.closed {
+            return false;
+        }
+        if !is_keyframe && (guard.waiting_for_keyframe || guard.packets.len() >= self.capacity) {
+            guard.waiting_for_keyframe = true;
+            self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
     }
 
     /// Checks out a recycled pre-framed buffer sized for `payload_len` bytes, with the 4-byte LE
@@ -318,6 +344,10 @@ impl VideoQueue {
         }
     }
 
+    /// Dequeues the next [`VideoPacket`].
+    ///
+    /// Precondition: single consumer only (`VideoQueue` is MPSC; concurrent `pop`/`pop_bytes`
+    /// callers are not supported because `consumer_waiting` tracks one waiting consumer).
     pub async fn pop(&self) -> Option<VideoPacket> {
         let entry = self.pop_entry().await?;
         let data = match entry.payload {
@@ -334,6 +364,8 @@ impl VideoQueue {
 
     /// Pops the next frame ready for zero-copy QUIC `write_chunk` / `write_all_chunks`.
     /// Uses `header_slab` to amortize 4-byte length prefixes for un-prefixed `Raw` frames.
+    ///
+    /// Precondition: single consumer only (`VideoQueue` is MPSC).
     pub async fn pop_bytes(&self, header_slab: &mut BytesMut) -> Option<VideoFrameBytes> {
         let entry = self.pop_entry().await?;
         match entry.payload {
@@ -527,5 +559,34 @@ mod tests {
             .expect("no lost wakeup timeout")
             .expect("consumer join");
         assert_eq!(got, 500);
+    }
+
+    #[tokio::test]
+    async fn reserve_or_drop_skips_copy_on_full_and_waiting_deltas() {
+        let q = VideoQueue::new(2);
+        assert!(q.reserve_or_drop(true));
+        assert!(q.push(vec![1], true));
+        assert!(q.reserve_or_drop(false));
+        assert!(q.push(vec![2], false));
+
+        // Queue is now full: delta must be rejected before checkout/copy and counted once.
+        assert!(!q.reserve_or_drop(false));
+        assert_eq!(q.dropped_count(), 1);
+
+        // Even after draining one slot, waiting_for_keyframe rejects further deltas cleanly.
+        assert_eq!(q.pop().await.unwrap().data, vec![1]);
+        assert!(!q.reserve_or_drop(false));
+        assert_eq!(q.dropped_count(), 2);
+
+        // Keyframe is accepted and clears waiting_for_keyframe upon push.
+        assert!(q.reserve_or_drop(true));
+        assert!(q.push(vec![3], true));
+        assert!(q.reserve_or_drop(false));
+
+        // Closed queue returns false without incrementing dropped_count.
+        q.close();
+        let drops_before_close = q.dropped_count();
+        assert!(!q.reserve_or_drop(true));
+        assert_eq!(q.dropped_count(), drops_before_close);
     }
 }
