@@ -2,6 +2,7 @@ package com.tesmaps.aap
 
 import com.tesmaps.net.AnnexBHelper
 import com.tesmaps.net.WireFormat
+import java.io.Closeable
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.Executors
@@ -33,7 +34,17 @@ class AapSession(
     private val videoWindow: Int = if (flowControl) FLOW_CONTROL_WINDOW else VIDEO_WINDOW,
     /** Major and minor protocol version to ask for. */
     private val protocolVersion: Pair<Int, Int> = 1 to 6,
+    private val readHook: ((Socket) -> ReadHook)? = null,
 ) {
+    /**
+     * Lets the app do to the socket what plain Java cannot. Closed together with the socket, and possibly more than
+     * once.
+     */
+    interface ReadHook : Closeable {
+        /** Called on the session thread after each read that brought data. Must not fail. */
+        fun afterRead()
+    }
+
     /** Called on the session thread, except for [onStatus] about voice input. */
     interface Listener {
         fun onStatus(message: String)
@@ -67,6 +78,7 @@ class AapSession(
 
     @Volatile private var sessionThread: Thread? = null
     @Volatile private var socket: Socket? = null
+    @Volatile private var openHook: ReadHook? = null
     @Volatile private var connection: AapConnection? = null
     @Volatile private var stopReason: String? = null
     @Volatile private var closedByUser = false
@@ -233,6 +245,8 @@ class AapSession(
     }
 
     private fun closeSocket() {
+        // It may hold the connection open, and Android Auto has to learn that this one is over.
+        runCatching { openHook?.close() }
         runCatching { socket?.close() }
     }
 
@@ -261,10 +275,11 @@ class AapSession(
         } catch (t: java.io.IOException) {
             return "Android Auto's head unit server is not running (${t.message})"
         }
-        if (stopReason != null) return "stopped"
         tcp.soTimeout = READ_TIMEOUT_MS
 
-        val live = AapConnection(identity.engine(), tcp.getInputStream(), tcp.getOutputStream())
+        val hook = readHook?.invoke(tcp).also { openHook = it }
+        if (stopReason != null) return "stopped" // Its closing may have come before the hook.
+        val live = AapConnection(identity.engine(), tcp.getInputStream(), tcp.getOutputStream()) { hook?.afterRead() }
         live.sendPlain(AapId.VERSION_REQUEST, AapConnection.u16(protocolVersion.first) + AapConnection.u16(protocolVersion.second))
         val version = try {
             live.receive()

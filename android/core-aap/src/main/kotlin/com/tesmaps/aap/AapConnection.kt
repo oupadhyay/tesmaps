@@ -37,6 +37,8 @@ internal class AapConnection(
     private val engine: SSLEngine,
     private val input: InputStream,
     private val output: OutputStream,
+    /** Runs after each read that brought data, before anything is done with it. */
+    private val afterRead: () -> Unit = {},
 ) {
     /** Bytes from the socket, from [netStart] to [netEnd]. Larger than any frame. */
     private val net = ByteArray(NET_BUFFER_BYTES)
@@ -164,6 +166,7 @@ internal class AapConnection(
         while (netEnd - netStart < count) {
             val read = input.read(net, netEnd, net.size - netEnd)
             if (read < 0) throw EOFException()
+            afterRead()
             netEnd += read
         }
     }

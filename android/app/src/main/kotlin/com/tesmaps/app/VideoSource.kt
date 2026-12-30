@@ -1,11 +1,16 @@
 package com.tesmaps.app
 
+import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
+import android.util.Log
 import com.tesmaps.aap.AapMicrophone
 import com.tesmaps.aap.AapSession
 import com.tesmaps.aap.AapVideoConfig
 import com.tesmaps.aap.HeadUnitIdentity
 import com.tesmaps.net.WireFormat
 import java.io.File
+import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -35,6 +40,42 @@ interface VideoSource {
 }
 
 /**
+ * Makes the kernel acknowledge Android Auto's data at once.
+ *
+ * Android Auto writes a frame above 16 KB in several pieces, and its side of the connection seems to use Nagle's
+ * algorithm: the last piece waits until the first one is acknowledged. Our kernel holds that back for up to 40 ms,
+ * because the connection carries short messages both ways. Each such frame comes late, and the picture jerks.
+ * `core-aap/quickack` measures it.
+ *
+ * TCP_QUICKACK does not stay on, so it is set after each read.
+ */
+class QuickAck(socket: Socket, private val isOn: () -> Boolean) : AapSession.ReadHook {
+    // A second descriptor of the same socket: Android has no public way to the first one.
+    private val descriptor: ParcelFileDescriptor? = runCatching { ParcelFileDescriptor.fromSocket(socket) }.getOrNull()
+    @Volatile private var works = true
+
+    override fun afterRead() {
+        if (!works || !isOn()) return
+        try {
+            Os.setsockoptInt(checkNotNull(descriptor).fileDescriptor, OsConstants.IPPROTO_TCP, TCP_QUICKACK, 1)
+        } catch (t: Exception) {
+            works = false
+            Log.w("QuickAck", "Android Auto's data is not acknowledged at once: ${t.message}")
+        }
+    }
+
+    override fun close() {
+        works = false
+        descriptor?.close()
+    }
+
+    private companion object {
+        /** From linux/tcp.h. [OsConstants] does not have it. */
+        const val TCP_QUICKACK = 12
+    }
+}
+
+/**
  * Android Auto on this phone, through its own head unit server. Reconnects by itself after an error, but not after
  * the user leaves Android Auto from its screen.
  */
@@ -47,6 +88,8 @@ class AndroidAutoSource(
     private val onTouchSent: (delayMs: Double) -> Unit,
     @Volatile private var night: Boolean,
     private val flowControl: Boolean,
+    /** Asked after each read, so a change takes effect at once. */
+    private val quickAck: () -> Boolean,
 ) : VideoSource {
     private val stopped = CountDownLatch(1)
     private val sequence = AtomicInteger()
@@ -120,6 +163,7 @@ class AndroidAutoSource(
             microphone = microphone,
             nightMode = night,
             flowControl = flowControl,
+            readHook = { QuickAck(it, quickAck) },
         )
         // For each session, so that a restarted one gets no credit for frames of the last.
         producer = VideoProducer(current::onVideoDelivered)
