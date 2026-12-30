@@ -18,6 +18,8 @@ APP = "com.tesmaps.app"
 GEARHEAD = "com.google.android.projection.gearhead"
 SDK = Path("/opt/homebrew/share/android-commandlinetools")
 OUT = Path(__file__).resolve().parents[2] / ".perf"
+# -d: only a phone on USB, never an emulator that somebody else runs. Set the variable to try the scripts on one.
+TARGET = os.environ.get("TESMAPS_ADB_TARGET", "-d").split()
 THERMAL = ["none", "light", "moderate", "severe", "critical", "emergency", "shutdown"]
 
 
@@ -34,8 +36,7 @@ def adb_path():
 
 
 def adb(*args, check=True, **kwargs):
-    # -d: only a phone on USB, never an emulator that somebody else runs.
-    result = subprocess.run([adb_path(), "-d", *args], capture_output=True, text=True, **kwargs)
+    result = subprocess.run([adb_path(), *TARGET, *args], capture_output=True, text=True, **kwargs)
     if check and result.returncode:
         raise SystemExit(f"adb {args[0]} failed: {result.stderr.strip() or result.stdout.strip()}")
     return result.stdout.replace("\r", "")
@@ -46,7 +47,7 @@ def shell(command, **kwargs):
 
 
 def require_phone():
-    state = subprocess.run([adb_path(), "-d", "get-state"], capture_output=True, text=True)
+    state = subprocess.run([adb_path(), *TARGET, "get-state"], capture_output=True, text=True)
     if state.stdout.strip() != "device":
         raise SystemExit(f"No phone over USB: {state.stderr.strip() or state.stdout.strip()}")
 

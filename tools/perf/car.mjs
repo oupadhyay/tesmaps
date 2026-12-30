@@ -5,6 +5,7 @@
  *   node car.mjs --phone [--seconds 60] [--move|--still] [--headed]    the page that the phone serves
  *   node car.mjs --url http://localhost:18530/#code=... --seconds 60   any other page
  *
+ *   --relay 18520:18530   with --phone: reach the phone through relay.py on these UDP and TCP ports, see ab.py outage
  *   --move    pans and pinches the map in a fixed pattern (default with --phone). --still touches nothing
  *   --taps    taps now and then to measure touches (used by e2e.py)
  *   --size 1920x1080   --out <file>.json   --wait-for-go  (starts to measure when a line arrives on stdin)
@@ -80,7 +81,10 @@ function phonePage() {
         `  sudo route -n add -host ${host} "$(adb -d shell ip -4 -o addr show | grep -E ' (wlan|ap_br|swlan)' | head -1 | awk '{print $4}' | cut -d/ -f1)"`
     );
   }
-  return { url: `https://${name}:8443/#code=${code}&host=${host}`, rules: [`MAP ${name} ${host}`] };
+  const page = `https://${name}:8443/#code=${code}&host=${host}`;
+  if (!has("--relay")) return { url: page, rules: [`MAP ${name} ${host}`] };
+  const [udp, tcp] = option("--relay").split(":");
+  return { url: `${page}&port=${udp}`, rules: [`MAP ${name}:8443 127.0.0.1:${tcp}`, `MAP ${host} 127.0.0.1`] };
 }
 
 class Chrome {
@@ -221,6 +225,7 @@ const size = option("--size", "1920x1080").split("x").map(Number);
 const seconds = Number(option("--seconds", "60"));
 const phone = has("--phone");
 const page = phone ? phonePage() : { url: option("--url") ?? fail("Give --phone or --url"), rules: [] };
+if (has("--map")) page.rules = option("--map").split(",").map((pair) => `MAP ${pair.replace("=", " ")}`);
 const chrome = await Chrome.start({ headed: has("--headed"), size, rules: page.rules });
 let stopping = false;
 const quit = async (code) => {
@@ -240,7 +245,7 @@ try {
     if (count > 5 && before > 0 && count > before) break;
     if (tries > 45) throw new Error("No moving picture within 45 s");
     before = count;
-    if (tries && phone && !has("--still")) await moveMap(chrome, size, Date.now() + 100); // A still map sends nothing.
+    if (tries && phone) await moveMap(chrome, size, Date.now() + 100); // A still map sends nothing.
     await sleep(1000);
   }
   console.log(JSON.stringify({ event: "playing" }));

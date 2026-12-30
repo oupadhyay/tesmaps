@@ -32,6 +32,7 @@ Shows Android Auto (or a recorded clip) in a desktop browser, through the same c
   --view <w>x<h>   shape of the picture, as the phone gets it from the page (default 16:9)
   --udp <port>     send over WebTransport on this port, through the Rust server, as the phone does by default. Needs
                    JAVA_OPTS=-Djava.library.path=<folder of libtesmaps_wt.dylib>, see tools/perf/e2e.py
+  --address <ip>   the address that the page connects to, which the certificate of --udp names (default 127.0.0.1)
   --no-flow        acknowledge each frame at once, so that Android Auto never waits for the link
   --max-fps <n>    pace Android Auto to this rate
 """
@@ -67,6 +68,7 @@ fun main(args: Array<String>) {
     lateinit var source: Source
 
     val udpPort = option("--udp")?.toInt()
+    val address = option("--address") ?: "127.0.0.1"
     val bridge = WebTransportBridge()
     var udpServer = 0L
     lateinit var hub: WebSocketHub
@@ -175,10 +177,10 @@ fun main(args: Array<String>) {
     server.start(tls, "127.0.0.1", port)
     if (udpPort != null) {
         check(WebTransportBridge.isNativeLoaded) { "no Rust server: ${WebTransportBridge.nativeLoadError}" }
-        udpServer = bridge.start("127.0.0.1", udpPort, secret, "127.0.0.1", callback)
+        udpServer = bridge.start("127.0.0.1", udpPort, secret, address, callback)
         check(udpServer != 0L) { "the Rust server did not start on port $udpPort" }
     }
-    val udpPart = if (udpPort != null) "&host=127.0.0.1&port=$udpPort" else ""
+    val udpPart = if (udpPort != null) "&host=$address&port=$udpPort" else ""
     println("open ${if (tls == null) "http://localhost" else "https://${tls.hostName}"}:$port/#code=$secret$udpPart")
 
     // Say goodbye on Ctrl+C, or Android Auto's server stops accepting connections.

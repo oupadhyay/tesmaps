@@ -134,11 +134,17 @@ class Socket(asyncio.DatagramProtocol):
         pass  # An earlier packet found nobody. The next one may.
 
 
-def udp(port):
+def address(text):
+    """'18521' on this Mac, or '<host>:<port>' elsewhere, such as the phone."""
+    host, _, port = text.rpartition(":")
+    return host or "127.0.0.1", int(port)
+
+
+def udp(port, host="127.0.0.1"):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
         sock.setsockopt(socket.SOL_SOCKET, option, 1 << 21)
-    sock.bind(("127.0.0.1", port))
+    sock.bind((host, port))
     return sock
 
 
@@ -159,29 +165,29 @@ async def tcp_side(relay, reader, writer):
 async def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--listen", type=int, required=True)
-    parser.add_argument("--to", type=int, required=True)
+    parser.add_argument("--to", type=address, required=True)
     parser.add_argument("--tcp-listen", type=int)
-    parser.add_argument("--tcp-to", type=int)
+    parser.add_argument("--tcp-to", type=address)
     parser.add_argument("--radio", choices=["clean", "hold", "lossy"], default="hold")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--seconds", type=float, default=60)
     parser.add_argument("--outage", nargs="*", default=[])
     args = parser.parse_args()
     relay = Relay(args)
-    server = ("127.0.0.1", args.to)
+    server = args.to
 
     def from_car(data, address):
         relay.car = address
         up.push(data)
 
     front, _ = await relay.loop.create_datagram_endpoint(lambda: Socket(from_car), sock=udp(args.listen))
-    back, _ = await relay.loop.create_datagram_endpoint(lambda: Socket(lambda data, _: down.push(data)), sock=udp(0))
+    back, _ = await relay.loop.create_datagram_endpoint(lambda: Socket(lambda data, _: down.push(data)), sock=udp(0, "0.0.0.0"))
     up = Direction(relay, lambda p: back.sendto(p, server))
     down = Direction(relay, lambda p: relay.car and front.sendto(p, relay.car))
     if args.tcp_listen:
         async def connected(reader, writer):
             try:
-                far_reader, far_writer = await asyncio.open_connection("127.0.0.1", args.tcp_to)
+                far_reader, far_writer = await asyncio.open_connection(*args.tcp_to)
             except OSError:
                 return writer.close()
             await asyncio.gather(tcp_side(relay, reader, far_writer), tcp_side(relay, far_reader, writer))
