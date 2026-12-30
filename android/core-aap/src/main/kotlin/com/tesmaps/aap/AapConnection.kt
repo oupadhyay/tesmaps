@@ -56,6 +56,9 @@ internal class AapConnection(
     /** Messages in several frames, by channel. */
     private val partial = arrayOfNulls<Assembly>(256)
 
+    /** Asked once: on Android's TLS library the question costs more than encrypting an acknowledgement. */
+    private val recordRoom = maxOf(engine.session.packetBufferSize, MAX_RECORD_BYTES)
+
     private val sendLock = Any()
     private var out = ByteBuffer.allocate(64 * 1024) // Guarded by sendLock.
 
@@ -215,7 +218,7 @@ internal class AapConnection(
     /** Adds [source] to [out] as TLS records. An empty source still lets the engine send what it has to. */
     private fun encrypt(source: ByteBuffer) {
         do {
-            reserve(engine.session.packetBufferSize)
+            reserve(recordRoom)
             val result = engine.wrap(source, out)
             if (result.status != Status.OK) throw IOException("TLS wrap: ${result.status}")
         } while (source.hasRemaining())
@@ -269,6 +272,8 @@ internal class AapConnection(
         private const val FRAME_HEADER_BYTES = 4
         private const val FIRST_FRAME_HEADER_BYTES = 8
         private const val NET_BUFFER_BYTES = 128 * 1024
+        /** The largest record that TLS 1.2 allows. */
+        private const val MAX_RECORD_BYTES = 5 + 0x4000 + 2048
         private const val MAX_FRAGMENT = 0x4000
         private const val MAX_MESSAGE = 8 * 1024 * 1024
 

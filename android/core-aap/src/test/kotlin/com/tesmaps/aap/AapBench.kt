@@ -11,6 +11,8 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.security.KeyStore
+import java.security.Provider
+import java.security.Security
 import java.util.Base64
 import java.util.Random
 import java.util.concurrent.CountDownLatch
@@ -45,10 +47,14 @@ object AapBench {
 
     @JvmStatic
     fun main(args: Array<String>) {
+        // Android's own TLS library, if bench.sh put it on the class path.
+        runCatching { Class.forName("org.conscrypt.Conscrypt") }.onSuccess {
+            Security.insertProviderAt(it.getMethod("newProvider").invoke(null) as Provider, 1)
+        }
         val folder = Files.createTempDirectory("aap-bench").toFile()
         try {
             val certificates = Certificates(folder)
-            println("java ${System.getProperty("java.version")}, ${certificates.pair().first.session.cipherSuite}, $RUNS runs of $FRAMES frames")
+            println("${SSLContext.getInstance("TLS").provider.name}, java ${System.getProperty("java.version")}, ${certificates.pair().first.session.cipherSuite}, $RUNS runs of $FRAMES frames")
             report("TLS decryption only, in memory", tlsOnly(certificates))
             report("floor: socket, TLS, one ACK, no copies", floor(certificates))
             report("AapSession to wire frame", session(certificates, flowControl = false))

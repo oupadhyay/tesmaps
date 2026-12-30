@@ -1,6 +1,7 @@
 #!/bin/sh
 # Measures one video frame in core-aap: `bench.sh` for the working tree, `bench.sh <commit>` for that commit with the
 # bench of the working tree. Needs JAVA_HOME (JDK 21).
+# CONSCRYPT_JAR=<conscrypt-openjdk-uber jar from Maven Central> measures with the TLS library that Android uses.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -16,7 +17,7 @@ cat > "$work/bench.gradle" <<'G'
 allprojects {
   if (path == ":core-aap") afterEvaluate {
     tasks.register("aapBench", JavaExec) {
-      classpath = sourceSets.test.runtimeClasspath
+      classpath = sourceSets.test.runtimeClasspath + files(System.getenv("CONSCRYPT_JAR") ?: [])
       mainClass = "com.tesmaps.aap.AapBench"
       jvmArgs "-Xmx1g", "-XX:+UseSerialGC"
     }
