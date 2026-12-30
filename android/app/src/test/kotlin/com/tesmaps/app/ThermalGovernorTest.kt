@@ -150,6 +150,72 @@ class ThermalGovernorTest {
     }
 
     @Test
+    fun reconnectAndResizeWhileSteppedDownKeepThrottledPresetAndAllowCoolStepUp() {
+        var nowMs = 0L
+        val gov = ThermalGovernor(initialPreset = VideoPreset.P1080_60, clockMs = { nowMs })
+
+        // Heat up -> step down 1080p60 -> 720p60 -> 720p30.
+        gov.evaluate(2)
+        nowMs += 45_000L
+        assertEquals(VideoPreset.P720_60, gov.evaluate(2)!!.to)
+        nowMs += 120_000L
+        assertEquals(VideoPreset.P720_30, gov.evaluate(3)!!.to)
+        assertEquals(VideoPreset.P1080_60, gov.targetPreset)
+        assertTrue(gov.isSteppedDown)
+
+        // Browser reconnects or resizes sending its saved 1080p60 preference while phone is still at thermal 3:
+        // must NOT bump the hot phone back up to 1080p60 and must NOT clobber targetPreset or set lockout.
+        assertEquals(VideoPreset.P720_30, gov.onClientConfig(VideoPreset.P1080_60))
+        assertEquals(VideoPreset.P720_30, gov.currentPreset)
+        assertEquals(VideoPreset.P1080_60, gov.targetPreset)
+        assertTrue(gov.isSteppedDown)
+
+        // Another resize event still stays at 720p30.
+        nowMs += 10_000L
+        assertEquals(VideoPreset.P720_30, gov.onClientConfig(VideoPreset.P1080_60))
+
+        // Phone cools to NONE (0) for 180s -> smoothly steps back up 720p30 -> 720p60 -> 1080p60.
+        assertNull(gov.evaluate(0))
+        nowMs += 180_000L
+        val up1 = gov.evaluate(0)
+        assertNotNull(up1)
+        assertEquals(ThermalGovernor.ActionKind.STEP_UP, up1!!.kind)
+        assertEquals(VideoPreset.P720_60, up1.to)
+
+        // Another reconnect while still stepped down at 720p60 keeps 720p60 and preserves cool step-up to 1080p60.
+        assertEquals(VideoPreset.P720_60, gov.onClientConfig(VideoPreset.P1080_60))
+        nowMs += 180_000L
+        val up2 = gov.evaluate(0)
+        assertNotNull(up2)
+        assertEquals(ThermalGovernor.ActionKind.STEP_UP, up2!!.kind)
+        assertEquals(VideoPreset.P1080_60, up2.to)
+        assertFalse(gov.isSteppedDown)
+    }
+
+    @Test
+    fun clientConfigNeverLocksOutThermalProtectionAndHonorsOlderPageCeiling() {
+        var nowMs = 0L
+        val gov = ThermalGovernor(initialPreset = VideoPreset.P1080_60, clockMs = { nowMs })
+
+        // Initial browser connect reporting 720p60 must not trigger the 180s manual override grace.
+        assertEquals(VideoPreset.P720_60, gov.onClientConfig(VideoPreset.P720_60))
+        assertEquals(VideoPreset.P720_60, gov.targetPreset)
+        gov.evaluate(2)
+        nowMs += 45_000L
+        assertEquals(VideoPreset.P720_30, gov.evaluate(2)!!.to)
+
+        // An older 0.4.1 page reconnecting with 720p60 while stepped down at 720p30 must stay at 720p30
+        // and cap future cool step-up at 720p60.
+        assertEquals(VideoPreset.P720_30, gov.onClientConfig(VideoPreset.P720_60))
+        assertEquals(VideoPreset.P720_60, gov.targetPreset)
+        gov.evaluate(0)
+        nowMs += 180_000L
+        assertEquals(VideoPreset.P720_60, gov.evaluate(0)!!.to)
+        nowMs += 300_000L
+        assertNull(gov.evaluate(0))
+    }
+
+    @Test
     fun dec29DriveTrajectoryAchievesMassiveIpcAndPixelRateReductions() {
         // Real Dec 29 120-minute thermal trajectory matching ThermalPerfBenchmark.
         val timeline = listOf(

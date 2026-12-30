@@ -110,6 +110,8 @@ class SessionLog(
         // A very long session keeps only its summary from here on.
         if (writtenBytes < maxFileBytes) {
             writeLine(clean, atMs, forceFlush = isCriticalEvent(clean))
+        } else if (dirty) {
+            flushWriter(atMs)
         }
     }
 
@@ -124,7 +126,7 @@ class SessionLog(
         out.write(charBuf, 0, len)
         writtenBytes += len
         dirty = true
-        if (forceFlush || atMs - lastFlushMs >= FLUSH_INTERVAL_MS) {
+        if (forceFlush || writtenBytes >= maxFileBytes || atMs - lastFlushMs >= FLUSH_INTERVAL_MS) {
             flushWriter(atMs)
         }
     }

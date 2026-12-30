@@ -153,14 +153,15 @@ class MainActivity : ComponentActivity() {
 
     private fun launchSmokeServer(useVpn: Boolean, targetIp: String) {
         val state = TesmapsRuntime.uiState.value
-        TesmapsRuntime.updateState { it.copy(vpnBlock = null) }
+        val persistedPreset = TesmapsRuntime.store(this).getVideoPreset()
+        TesmapsRuntime.updateState { it.copy(vpnBlock = null, videoPreset = persistedPreset) }
         SmokeTestForegroundService.startServer(
             context = this,
             pairingCode = state.pairingCode,
             virtualIp = state.virtualIpPreset,
             targetIp = targetIp,
             useVpn = useVpn,
-            videoPreset = state.videoPreset,
+            videoPreset = persistedPreset,
             hfpPaddingMs = state.hfpPaddingMs,
         )
     }

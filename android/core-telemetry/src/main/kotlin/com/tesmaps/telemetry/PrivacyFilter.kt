@@ -37,7 +37,7 @@ class PrivacyFilter(private val secrets: () -> List<String> = { emptyList() }) {
         }
         val firstLo: Char
         val firstHi: Char
-        if (singleSecret != null && singleSecret[0].code < 128) {
+        if (singleSecret != null && isPureAscii(singleSecret)) {
             val c = singleSecret[0]
             firstLo = if (c in 'A'..'Z') (c.code or 0x20).toChar() else c
             firstHi = if (c in 'a'..'z') (c.code and 0xDF).toChar() else c
@@ -179,7 +179,9 @@ class PrivacyFilter(private val secrets: () -> List<String> = { emptyList() }) {
     ): String {
         val len = text.length
         val maxSecretIdx = if (singleSecret != null && len >= singleSecret.length) {
-            if (firstLo == '\u0000') return cleanTextSlow(key, text, singleSecret, 3, 7, true)
+            if (firstLo == '\u0000') {
+                return redactAddresses(key, text.replace(singleSecret, "[code]", ignoreCase = true))
+            }
             len - singleSecret.length
         } else {
             -1
@@ -189,9 +191,11 @@ class PrivacyFilter(private val secrets: () -> List<String> = { emptyList() }) {
         var hasDoubleColon = false
         var prevColon = false
         var secretHit = false
+        var orBits = 0
         var i = 0
         while (i < len) {
             val c = text[i]
+            orBits = orBits or c.code
             if (c == '.') {
                 dots++
                 prevColon = false
@@ -207,8 +211,18 @@ class PrivacyFilter(private val secrets: () -> List<String> = { emptyList() }) {
             }
             i++
         }
-        if (!secretHit && dots < 3 && colons < 5 && !hasDoubleColon) return text
-        return cleanTextSlow(key, text, if (secretHit) singleSecret else null, dots, colons, hasDoubleColon)
+        // Any non-ASCII char may Unicode case-fold to ASCII (e.g. \u212A->K, \u017F->s, \u0130->I).
+        val unicodeSecretFallback = maxSecretIdx >= 0 && (orBits and 0x7F.inv()) != 0
+        if (!secretHit && !unicodeSecretFallback && dots < 3 && colons < 5 && !hasDoubleColon) return text
+        return cleanTextSlow(
+            key,
+            text,
+            if (secretHit || unicodeSecretFallback) singleSecret else null,
+            dots,
+            colons,
+            hasDoubleColon,
+            unicodeFallback = unicodeSecretFallback,
+        )
     }
 
     private fun cleanTextSlow(
@@ -218,11 +232,14 @@ class PrivacyFilter(private val secrets: () -> List<String> = { emptyList() }) {
         dots: Int,
         colons: Int,
         hasDoubleColon: Boolean,
+        unicodeFallback: Boolean = false,
     ): String {
         var out = text
-        if (secret != null && containsIgnoreCase(out, secret)) {
-            out = out.replace(secret, "[code]", ignoreCase = true)
-            return redactAddresses(key, out)
+        if (secret != null && (unicodeFallback || containsIgnoreCase(out, secret))) {
+            val replaced = out.replace(secret, "[code]", ignoreCase = true)
+            if (replaced !== out) {
+                return redactAddresses(key, replaced)
+            }
         }
         if (dots < 3 && colons < 5 && !hasDoubleColon) return out
         if (key == "userAgent") return out
@@ -239,10 +256,15 @@ class PrivacyFilter(private val secrets: () -> List<String> = { emptyList() }) {
         multiSecrets: List<String>,
     ): String {
         var out = text
+        val asciiText = isPureAscii(out)
         for (i in 0 until multiSecrets.size) {
             val secret = multiSecrets[i]
-            if (out.length >= secret.length && containsIgnoreCase(out, secret)) {
-                out = out.replace(secret, "[code]", ignoreCase = true)
+            if (out.length >= secret.length) {
+                if (!asciiText || !isPureAscii(secret)) {
+                    out = out.replace(secret, "[code]", ignoreCase = true)
+                } else if (containsIgnoreCase(out, secret)) {
+                    out = out.replace(secret, "[code]", ignoreCase = true)
+                }
             }
         }
         return redactAddresses(key, out)
@@ -288,6 +310,12 @@ class PrivacyFilter(private val secrets: () -> List<String> = { emptyList() }) {
             "browserTelemetry",
             -> true
             else -> false
+        }
+
+        fun isPureAscii(s: String): Boolean {
+            var orBits = 0
+            for (i in 0 until s.length) orBits = orBits or s[i].code
+            return (orBits and 0x7F.inv()) == 0
         }
 
         fun hasAtLeastFourDigits(s: String): Boolean {

@@ -284,10 +284,14 @@ class SmokeTestForegroundService : Service() {
                             )
                         }
                         // A page from before this setting sends no shape and shows only 16:9.
-                        switchPictureAsync(chosen ?: pagePreset, msg.viewport)
+                        if (chosen != null) {
+                            switchPictureAsync(chosen, msg.viewport, persist = true, isUserAction = true)
+                        } else {
+                            reconcileClientConfigAsync(pagePreset, msg.viewport)
+                        }
                     } else if (msg.width != null || msg.height != null) {
                         val nextPreset = VideoPreset.fromDimensions(msg.width, msg.height, msg.fps)
-                        switchVideoPresetAsync(nextPreset)
+                        reconcileClientConfigAsync(nextPreset, null, keepViewport = true)
                     }
                     msg.hfpPaddingMs?.let { updateHfpPadding(it) }
                     msg.nightMode?.let {
@@ -422,7 +426,9 @@ class SmokeTestForegroundService : Service() {
         telemetry.counters.videoTargetFps.set(activeVideoPreset.fps.toLong())
         telemetry.counters.thermalStatus.set(thermalStatus.toLong())
         telemetry.start()
-        thermalGovernor.reset(activeVideoPreset)
+        synchronized(encoderLock) {
+            thermalGovernor.reset(activeVideoPreset)
+        }
         thermalTickJob?.cancel()
         thermalTickJob = serviceScope.launch {
             while (isActive && serverRunning.get()) {
@@ -570,9 +576,11 @@ class SmokeTestForegroundService : Service() {
         releaseWakeLock()
         telemetry.stop()
 
+        val persistedPreset = TesmapsRuntime.store(this).getVideoPreset()
         TesmapsRuntime.updateState {
             it.copy(
                 isServerRunning = false,
+                videoPreset = persistedPreset,
                 vpnStage = StageHealth.OFF,
                 wtStage = StageHealth.OFF,
                 webStage = StageHealth.OFF,
@@ -761,18 +769,53 @@ class SmokeTestForegroundService : Service() {
         videoBoost.stop()
     }
 
+    /** Evaluates thermal status and applies any preset transition atomically under [encoderLock]. */
     private fun evaluateThermalGovernor() {
         if (!streamWanted()) return
-        val decision = thermalGovernor.evaluate(thermalStatus) ?: return
-        telemetry.recordEvent(
-            "thermal_governor",
-            "${decision.kind.name.lowercase(Locale.ROOT)} ${decision.from.id}->${decision.to.id} (${decision.reason})",
-        )
-        switchPictureAsync(preset = decision.to, persist = false, isUserAction = false) { activeViewport }
+        serviceScope.launch {
+            synchronized(encoderLock) {
+                if (!streamWanted()) return@synchronized
+                val decision = thermalGovernor.evaluate(thermalStatus) ?: return@synchronized
+                telemetry.recordEvent(
+                    "thermal_governor",
+                    "${decision.kind.name.lowercase(Locale.ROOT)} ${decision.from.id}->${decision.to.id} (${decision.reason})",
+                )
+                applyPictureSwitchLocked(
+                    preset = decision.to,
+                    viewport = activeViewport,
+                    persistPreset = false,
+                    sendPresetToClient = false,
+                )
+            }
+        }
     }
 
     /**
-     * Dispatches video preset changes onto [serviceScope] (never blocking the Rust JNI/Tokio
+     * Handles an automatic browser `client_config` (connect, reconnect, or resize) atomically under
+     * [encoderLock] without bumping a thermally throttled stream back up or overwriting `localStorage`.
+     */
+    private fun reconcileClientConfigAsync(
+        pagePreset: VideoPreset,
+        viewport: WireFormat.Viewport?,
+        keepViewport: Boolean = false,
+    ) {
+        serviceScope.launch {
+            synchronized(encoderLock) {
+                val effectivePreset = thermalGovernor.onClientConfig(pagePreset)
+                // Always persist the user's preferred ceiling, never a transient thermal step-down.
+                TesmapsRuntime.store(this@SmokeTestForegroundService).setVideoPreset(pagePreset)
+                applyPictureSwitchLocked(
+                    preset = effectivePreset,
+                    viewport = if (keepViewport) activeViewport else viewport,
+                    persistPreset = false,
+                    sendPresetToClient = false,
+                )
+            }
+        }
+    }
+
+    /**
+     * Dispatches explicit user video preset changes onto [serviceScope] (never blocking the Rust JNI/Tokio
      * thread or the Android main thread) and avoids redundant MediaCodec teardown/restart
      * when the requested preset already matches the active running encoder.
      */
@@ -800,25 +843,38 @@ class SmokeTestForegroundService : Service() {
                 if (isUserAction) {
                     thermalGovernor.onUserPresetSelected(preset)
                 }
-                val new = viewport()
-                val sameShape = (new ?: WireFormat.Viewport.WIDE).isClose(activeViewport ?: WireFormat.Viewport.WIDE)
-                if (!sameShape) {
-                    activeViewport = new
-                    TesmapsRuntime.store(this@SmokeTestForegroundService).setViewport(new)
-                }
-                val shapeCounts = TesmapsRuntime.store(this@SmokeTestForegroundService).getVideoSource() == VideoSourceKind.ANDROID_AUTO
-                val alreadyRunningSamePreset = preset == activeVideoPreset && (sameShape || !shapeCounts) && encoder != null
-                activeVideoPreset = preset
-                if (persist) {
-                    TesmapsRuntime.store(this@SmokeTestForegroundService).setVideoPreset(preset)
-                }
-                TesmapsRuntime.updateState { it.copy(videoPreset = preset) }
-                if (!streamWanted()) return@synchronized
-                if (alreadyRunningSamePreset) {
-                    encoder?.requestIdr()
-                    return@synchronized
-                }
-                startVideoEncoderLocked(preset)
+                applyPictureSwitchLocked(
+                    preset = preset,
+                    viewport = viewport(),
+                    persistPreset = persist,
+                    sendPresetToClient = isUserAction,
+                )
+            }
+        }
+    }
+
+    /** Must be called while holding [encoderLock]. */
+    private fun applyPictureSwitchLocked(
+        preset: VideoPreset,
+        viewport: WireFormat.Viewport?,
+        persistPreset: Boolean,
+        sendPresetToClient: Boolean,
+    ) {
+        val sameShape = (viewport ?: WireFormat.Viewport.WIDE).isClose(activeViewport ?: WireFormat.Viewport.WIDE)
+        if (!sameShape) {
+            activeViewport = viewport
+            TesmapsRuntime.store(this@SmokeTestForegroundService).setViewport(viewport)
+        }
+        val shapeCounts = TesmapsRuntime.store(this@SmokeTestForegroundService).getVideoSource() == VideoSourceKind.ANDROID_AUTO
+        val alreadyRunningSamePreset = preset == activeVideoPreset && (sameShape || !shapeCounts) && encoder != null
+        activeVideoPreset = preset
+        if (persistPreset) {
+            TesmapsRuntime.store(this@SmokeTestForegroundService).setVideoPreset(preset)
+        }
+        TesmapsRuntime.updateState { it.copy(videoPreset = preset) }
+        if (!streamWanted()) return
+        if (alreadyRunningSamePreset) {
+            if (sendPresetToClient) {
                 sendControlMessage(
                     WireFormat.ControlMessage.Config(
                         width = preset.width,
@@ -827,9 +883,21 @@ class SmokeTestForegroundService : Service() {
                         videoPreset = preset.id,
                     )
                 )
-                telemetry.recordEvent("video_preset_changed", preset.label)
             }
+            encoder?.requestIdr()
+            return
         }
+        startVideoEncoderLocked(preset)
+        sendControlMessage(
+            WireFormat.ControlMessage.Config(
+                width = preset.width,
+                height = preset.height,
+                fps = preset.fps,
+                // Omit videoPreset on transient thermal steps so the browser does not clobber localStorage.
+                videoPreset = if (sendPresetToClient) preset.id else null,
+            )
+        )
+        telemetry.recordEvent("video_preset_changed", preset.label)
     }
 
     private fun updateHfpPadding(paddingMs: Int) {

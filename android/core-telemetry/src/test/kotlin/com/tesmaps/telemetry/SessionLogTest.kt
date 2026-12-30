@@ -261,4 +261,60 @@ class SessionLogTest {
         SessionLog.appendJsonElement(sb, tricky)
         assertEquals(tricky.toString(), sb.toString())
     }
+
+    @Test
+    fun privacyFilterRedactsUnicodeCaseFoldsOfSecrets() {
+        // Kelvin sign (\u212A -> K), long s (\u017F -> s), dotted capital I (\u0130 -> I) all fold to ASCII under JVM ignoreCase.
+        val singleK = PrivacyFilter { listOf("KTEST123") }
+        val kelvinEvent = buildJsonObject {
+            put("a", "leak \u212Atest123 ok")
+            put("b", "café 10.0.0.9 ok")
+        }
+        val cleanedK = singleK.clean(kelvinEvent).toString()
+        assertFalse("Kelvin fold bypassed redaction: $cleanedK", cleanedK.contains("\u212A"))
+        assertTrue(cleanedK.contains("[code]"))
+        assertFalse("IPv4 after non-ASCII bypassed redaction: $cleanedK", cleanedK.contains("10.0.0.9"))
+        assertTrue(cleanedK.contains("[address]"))
+
+        val singleS = PrivacyFilter { listOf("SECRET99") }
+        val longSEvent = buildJsonObject { put("s", "token \u017Fecret99 end") }
+        val cleanedS = singleS.clean(longSEvent).toString()
+        assertFalse("Long-s fold bypassed redaction: $cleanedS", cleanedS.contains("\u017F"))
+        assertTrue(cleanedS.contains("[code]"))
+
+        val singleI = PrivacyFilter { listOf("INFO4321") }
+        val dottedIEvent = buildJsonObject { put("i", "val \u0130nfo4321 end") }
+        val cleanedI = singleI.clean(dottedIEvent).toString()
+        assertFalse("Dotted-I fold bypassed redaction: $cleanedI", cleanedI.contains("\u0130"))
+        assertTrue(cleanedI.contains("[code]"))
+
+        val multi = PrivacyFilter { listOf("KTEST123", "INFO4321", "SECRET99") }
+        val multiEvent = buildJsonObject {
+            put("all", "\u212Atest123 \u0130nfo4321 \u017Fecret99")
+        }
+        val cleanedMulti = multi.clean(multiEvent).toString()
+        assertFalse(cleanedMulti.contains("\u212A"))
+        assertFalse(cleanedMulti.contains("\u0130"))
+        assertFalse(cleanedMulti.contains("\u017F"))
+        assertEquals(3, "[code]".toRegex(RegexOption.LITERAL).findAll(cleanedMulti).count())
+    }
+
+    @Test
+    fun sessionLogFlushesBufferedBytesImmediatelyUponReachingMaxFileBytes() {
+        val log = log(maxBytes = 300)
+        log.start()
+        // Append events within the same second (never hitting the 10s flush timer) until cap is exceeded.
+        repeat(10) { i -> log.append(page(rx = i * 60, drawn = i * 60)) }
+        // Without calling flush() or stop() and without advancing clock by 10s, hitting maxFileBytes
+        // must flush buffered bytes to disk automatically.
+        val deadline = System.nanoTime() + 2_000_000_000L
+        while (System.nanoTime() < deadline && log.diskFlushCount.get() == 0L) {
+            Thread.sleep(5)
+        }
+        assertTrue("Expected automatic flush upon hitting maxFileBytes", log.diskFlushCount.get() >= 1L)
+        val file = files().single()
+        assertTrue("Expected flushed content on disk at cap, length=${file.length()}", file.length() >= 300)
+        log.stop()
+        log.flush()
+    }
 }

@@ -166,4 +166,30 @@ class WebSocketHubTest {
         ws.sendClose(WebSocket.NORMAL_CLOSURE, "").get(5, SECONDS)
         assertEquals("disconnected: closed by client", nextEvent())
     }
+
+    @Test
+    fun sendVideoSliceRejectsInvalidBoundsWithoutCorruptingConnection() {
+        val client = Client()
+        val ws = connect(client, "TESMAPS1")
+        assertEquals("connected", nextEvent())
+
+        val buf = ByteArray(32) { it.toByte() }
+        assertFalse(hub.sendVideoSlice(buf, -1, 10, true))
+        assertFalse(hub.sendVideoSlice(buf, 0, -1, true))
+        assertFalse(hub.sendVideoSlice(buf, 0, Int.MIN_VALUE, true))
+        assertFalse(hub.sendVideoSlice(buf, 33, 0, true))
+        assertFalse(hub.sendVideoSlice(buf, 0, 33, true))
+        assertFalse(hub.sendVideoSlice(buf, 20, 13, true))
+        assertFalse(hub.sendVideoSlice(buf, Int.MAX_VALUE, 1, true))
+        assertFalse(hub.sendVideoSlice(buf, 1, Int.MAX_VALUE, true))
+
+        // Valid slice immediately after rejected bounds must still frame and deliver intact.
+        buf[4] = WireFormat.TYPE_VIDEO.toByte()
+        val expected = buf.copyOfRange(4, 24)
+        assertTrue(hub.sendVideoSlice(buf, 4, 20, true))
+        assertArrayEquals(expected, client.received.poll(5, SECONDS))
+
+        ws.sendClose(WebSocket.NORMAL_CLOSURE, "").get(5, SECONDS)
+        assertEquals("disconnected: closed by client", nextEvent())
+    }
 }

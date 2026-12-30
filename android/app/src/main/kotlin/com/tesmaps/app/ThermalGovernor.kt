@@ -68,6 +68,29 @@ class ThermalGovernor(
     }
 
     /**
+     * Reconciles a non-explicit `client_config` sent automatically by the browser on connect,
+     * Wi-Fi reconnect, or viewport resize with its saved [pagePreset].
+     *
+     * Never bumps an actively thermally stepped-down stream back up and never starts a manual
+     * override lockout; returns the effective preset that should be streamed right now.
+     */
+    @Synchronized
+    fun onClientConfig(pagePreset: VideoPreset): VideoPreset {
+        val wasSteppedDown = isSteppedDown
+        targetPreset = pagePreset
+        if (wasSteppedDown) {
+            if (pagePreset.pixelRatePerSec < currentPreset.pixelRatePerSec) {
+                currentPreset = pagePreset
+                coolSinceMs = null
+            }
+            return currentPreset
+        }
+        currentPreset = pagePreset
+        coolSinceMs = null
+        return currentPreset
+    }
+
+    /**
      * Evaluates [thermalStatus] (`PowerManager.THERMAL_STATUS_*`, 0=NONE..6=SHUTDOWN) at the current clock
      * time and returns a [Decision] if the preset should change.
      */

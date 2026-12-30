@@ -37,8 +37,10 @@ class WebSocketHub(
     fun sendVideo(frame: ByteArray, isKeyframe: Boolean): Boolean = active?.offerVideo(frame, isKeyframe) ?: false
 
     /** Zero-allocation slice enqueue using per-session recycled video buffers with in-place WS header headroom. */
-    fun sendVideoSlice(buffer: ByteArray, offset: Int, length: Int, isKeyframe: Boolean): Boolean =
-        active?.offerVideoSlice(buffer, offset, length, isKeyframe) ?: false
+    fun sendVideoSlice(buffer: ByteArray, offset: Int, length: Int, isKeyframe: Boolean): Boolean {
+        if (offset < 0 || length < 0 || offset > buffer.size - length) return false
+        return active?.offerVideoSlice(buffer, offset, length, isKeyframe) ?: false
+    }
 
     fun sendAudio(frame: ByteArray): Boolean = active?.offer(frame, isAudio = true) ?: false
     fun sendControl(jsonUtf8: ByteArray): Boolean = active?.offer(jsonUtf8, isAudio = false) ?: false
@@ -173,6 +175,7 @@ class WebSocketHub(
         }
 
         fun offerVideoSlice(buffer: ByteArray, offset: Int, length: Int, isKeyframe: Boolean): Boolean {
+            if (offset < 0 || length < 0 || offset > buffer.size - length) return false
             // 1. Check capacity & grab a pooled slot under lock (O(1), no copy while holding lock).
             val recycled: VideoSlot? = synchronized(monitor) {
                 if (closed) return false
