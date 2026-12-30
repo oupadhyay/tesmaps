@@ -35,6 +35,7 @@ class VideoCredits(
     /** Set after a stall without any report: this link does not report, so waiting for it would stop the picture. */
     private var reportsMissing = false
     private var reportSeen = false
+    private var reportSinceLastFrame = false
 
     val inFlight: Int @Synchronized get() = count
 
@@ -48,6 +49,7 @@ class VideoCredits(
             val slot = (head + count++) % CAPACITY
             owners[slot] = if (atOnce) null else producer
             sentAtNs[slot] = nowNs()
+            reportSinceLastFrame = false
         }
         oldest?.onVideoDelivered(1)
         if (atOnce) producer.onVideoDelivered(1)
@@ -72,6 +74,7 @@ class VideoCredits(
     fun onDelivered(frames: Int) {
         synchronized(this) {
             reportSeen = true
+            reportSinceLastFrame = true
             reportsMissing = false
         }
         giveBack(frames, measure = true)
@@ -85,9 +88,14 @@ class VideoCredits(
 
     /**
      * Call when the car says something, which it does every 2 s. A car that is there while the same frame waits for
-     * [STALL_MS] means that a report got lost, so this gives everything back. Returns true if it did.
+     * [STALL_MS] means that a report got lost, so this gives everything back.
+     *
+     * Returns true if the reports stopped. If one came after the newest frame, they work and only a single one got lost
+     * earlier: since then each report counted for the frame before its own, which nobody notices until the picture
+     * stands still.
      */
     fun onCarAlive(): Boolean {
+        val stopped: Boolean
         synchronized(this) {
             val now = nowNs()
             if (count == 0 || watchedFrame != removed) {
@@ -97,10 +105,11 @@ class VideoCredits(
             }
             if (now - watchedSinceNs < STALL_MS * 1_000_000) return false
             watchedFrame = -1
+            stopped = !reportSinceLastFrame
             if (!reportSeen) reportsMissing = true
         }
         giveBack(Int.MAX_VALUE, measure = false)
-        return true
+        return stopped
     }
 
     /** Calls the producers outside the lock: they may write to a socket. */
@@ -133,7 +142,10 @@ class VideoCredits(
     }
 
     companion object {
-        /** More than the send queues hold (180 frames), or a long outage would give frames back too early. Without flow control the oldest frames then only lose their measurement. */
+        /**
+         * More than the send queues hold (180 frames), or a long outage would give frames back too early. Without flow
+         * control the oldest frames then only lose their measurement.
+         */
         const val CAPACITY = 256
         const val STALL_MS = 3_000L
     }

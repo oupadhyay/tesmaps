@@ -67,8 +67,7 @@ class SmokeTestForegroundService : Service() {
     private val wtHandle = AtomicLong(0L)
     private val clientConnected = AtomicBoolean(false)
     private val serverRunning = AtomicBoolean(false)
-    // The server that the current client connected through; it can differ from the selected mode during a switch.
-    private val activeLink = AtomicReference<TransportMode?>(null)
+    private val activeLink = ActiveLink { credits }
     private val lastDropIdrMs = AtomicLong(0L)
     /** Sequence number of the last frame accepted for the current client, or -1. */
     private val lastSentVideoSeq = AtomicInteger(-1)
@@ -154,11 +153,9 @@ class SmokeTestForegroundService : Service() {
     private var micJob: Job? = null
     private var isInForeground: Boolean = false
 
-    private inner class LinkCallback(private val link: TransportMode) : WebTransportBridge.NativeCallback {
-        override fun onClientConnected(remoteAddr: String) {
-            Log.i(TAG, "Tesla client connected over ${link.id}: $remoteAddr")
-            activeLink.set(link)
-            credits.onLinkChanged()
+    private inner class LinkCallback(private val link: TransportMode) :
+        LinkListener(link, activeLink, log = { Log.i(TAG, it) }) {
+        override fun onCarConnected(remoteAddr: String) {
             lastSentVideoSeq.set(-1)
             sendQueueBroken = false
             clientConnected.set(true)
@@ -207,12 +204,8 @@ class SmokeTestForegroundService : Service() {
             startStreamForCar()
         }
 
-        override fun onClientDisconnected(reason: String) {
-            Log.i(TAG, "Tesla client disconnected from ${link.id}: $reason")
-            // After a transport switch, the old link times out while the new one is already streaming.
-            if (!activeLink.compareAndSet(link, null)) return
+        override fun onCarGone(reason: String) {
             clientConnected.set(false)
-            credits.onLinkChanged()
             telemetry.counters.clientConnected.set(0L)
             telemetry.counters.link.set(null)
             telemetry.recordEvent("client_disconnected", "${link.linkName} $reason")
@@ -231,11 +224,6 @@ class SmokeTestForegroundService : Service() {
             }
         }
 
-        override fun onVideoDelivered(frames: Int) {
-            // The old link can still report while the new one carries the video.
-            if (activeLink.get() == link) credits.onDelivered(frames)
-        }
-
         override fun onControlMessage(jsonUtf8: ByteArray) {
             telemetry.counters.controlMessagesReceived.incrementAndGet()
             val msg = try {
@@ -248,7 +236,7 @@ class SmokeTestForegroundService : Service() {
 
             when (msg) {
                 is WireFormat.ControlMessage.Ping -> {
-                    if (activeLink.get() == link && credits.onCarAlive()) {
+                    if (activeLink.onCarAlive(link)) {
                         telemetry.counters.flowStalls.incrementAndGet()
                         telemetry.recordEvent("flow_control", "stalled: no delivery report for ${VideoCredits.STALL_MS} ms")
                     }
@@ -550,7 +538,7 @@ class SmokeTestForegroundService : Service() {
         carWaitJob.getAndSet(null)?.cancel()
         heatJob?.cancel()
         webServer.stop()
-        activeLink.set(null)
+        activeLink.clear()
 
         webAudioJob?.cancel()
         hfpJob?.cancel()
@@ -622,20 +610,16 @@ class SmokeTestForegroundService : Service() {
         stopSelf()
     }
 
-    /**
-     * Runs apart from the caller, which is the thread that reads the car's messages.
-     *
-     * The page sends its resolution and shape within 0.1 s, and that starts the stream. Starting before it with other
-     * values cost a restart, which Android Auto answered with a refusal and 5 s more without a picture.
-     */
+    /** Runs apart from the caller, which is the thread that reads the car's messages. */
     private fun startStreamForCar() {
         serviceScope.launch {
-            if (encoder == null) delay(PAGE_CONFIG_WAIT_MS)
-            synchronized(encoderLock) {
-                if (!serverRunning.get() || !clientConnected.get()) return@launch
-                acquireWifiLock()
-                if (encoder == null) startVideoEncoderLocked(activeVideoPreset)
-            }
+            StreamStart.afterConnect(
+                lock = encoderLock,
+                isRunning = { encoder != null },
+                isWanted = { serverRunning.get() && clientConnected.get() },
+                prepare = ::acquireWifiLock,
+                start = { startVideoEncoderLocked(activeVideoPreset) },
+            )
         }
     }
 
@@ -684,8 +668,7 @@ class SmokeTestForegroundService : Service() {
                 },
                 onTouchSent = telemetry.counters.touchDelays::add,
                 night = nightMode,
-                flowControl = TesmapsRuntime.tuning.value.flowControl,
-                quickAck = { TesmapsRuntime.tuning.value.quickAck },
+                tuning = { TesmapsRuntime.tuning.value },
             )
         }
         encoder = source
@@ -729,8 +712,7 @@ class SmokeTestForegroundService : Service() {
         telemetry.counters.frameGaps.mark()
         val hot = thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
         videoBoost.onFrame(if (hot) PerformanceHint.OFF else TesmapsRuntime.tuning.value.performanceHint)
-        credits.onSending(producer)
-        if (sendVideo(wireFrame, isKeyframe)) {
+        if (activeLink.send(producer) { link -> sendVideo(link, wireFrame, isKeyframe) }) {
             lastSentVideoSeq.set(WireFormat.videoSeq(wireFrame))
             sendQueueBroken = false
             telemetry.counters.videoInFlight.set(credits.inFlight.toLong())
@@ -738,7 +720,6 @@ class SmokeTestForegroundService : Service() {
             telemetry.counters.videoBytesSent.addAndGet(wireFrame.size.toLong())
             if (isKeyframe) telemetry.counters.videoKeyframesSent.incrementAndGet()
         } else {
-            credits.onRefused(producer)
             telemetry.counters.videoFramesDropped.incrementAndGet()
             // One refused frame makes the ones after it useless until the next keyframe.
             val reason = if (sendQueueBroken) telemetry.counters.videoDropsUntilKeyframe else telemetry.counters.videoDropsQueueFull
@@ -757,13 +738,12 @@ class SmokeTestForegroundService : Service() {
         }
     }
 
-    private fun sendVideo(frame: ByteArray, isKeyframe: Boolean): Boolean = when (activeLink.get()) {
+    private fun sendVideo(link: TransportMode, frame: ByteArray, isKeyframe: Boolean): Boolean = when (link) {
         TransportMode.WEBSOCKET -> webSockets.sendVideo(frame, isKeyframe)
         TransportMode.WEBTRANSPORT -> wtBridge.sendVideo(wtHandle.get(), frame, isKeyframe)
-        null -> false
     }
 
-    private fun sendAudio(frame: ByteArray): Boolean = when (activeLink.get()) {
+    private fun sendAudio(frame: ByteArray): Boolean = when (activeLink.mode) {
         TransportMode.WEBSOCKET -> webSockets.sendAudio(frame)
         TransportMode.WEBTRANSPORT -> wtBridge.sendAudio(wtHandle.get(), frame)
         null -> false
@@ -786,7 +766,7 @@ class SmokeTestForegroundService : Service() {
     private fun switchTransport() {
         val mode = TesmapsRuntime.store(this).getTransportMode()
         telemetry.recordEvent("transport_selected", mode.id)
-        if (activeLink.get() != mode) {
+        if (activeLink.mode != mode) {
             sendControlMessage(
                 WireFormat.ControlMessage.Config(width = null, height = null, fps = null, transport = mode.id)
             )
@@ -1176,7 +1156,7 @@ class SmokeTestForegroundService : Service() {
     private fun sendControlMessage(message: WireFormat.ControlMessage) {
         if (!clientConnected.get()) return
         val bytes = WireFormat.encodeControlMessage(message)
-        val sent = when (activeLink.get()) {
+        val sent = when (activeLink.mode) {
             TransportMode.WEBSOCKET -> webSockets.sendControl(bytes)
             TransportMode.WEBTRANSPORT -> wtBridge.sendControl(wtHandle.get(), bytes)
             null -> false
@@ -1377,8 +1357,6 @@ class SmokeTestForegroundService : Service() {
         private const val CHANNEL_ID = "tesmaps_smoke_channel"
         private const val NOTIFICATION_ID = 4433
         private const val DROP_IDR_INTERVAL_MS = 500L
-        /** A page that is too old to send its choice gets the last one after this. */
-        private const val PAGE_CONFIG_WAIT_MS = 500L
         private const val WT_BIND_IP = "0.0.0.0"
         const val WT_PORT = 4433
 
