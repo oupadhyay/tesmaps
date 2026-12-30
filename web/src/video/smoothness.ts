@@ -35,11 +35,18 @@ export class SmoothnessMeter {
 
   onDraw(tsMs: number, now: number): void {
     let still = 0;
-    this.stills = this.stills.filter((s) => {
-      if (s.until > tsMs) return true;
-      still = Math.max(still, s.ms);
-      return false;
-    });
+    if (this.stills.length > 0) {
+      let write = 0;
+      for (let i = 0; i < this.stills.length; i++) {
+        const s = this.stills[i]!;
+        if (s.until > tsMs) {
+          this.stills[write++] = s;
+        } else if (s.ms > still) {
+          still = s.ms;
+        }
+      }
+      this.stills.length = write;
+    }
     if (this.lastDrawAt !== null) {
       const gap = now - this.lastDrawAt;
       if (gap > FREEZE_MS && gap - still > STILL_TOLERANCE_MS) this.freezeCount++;

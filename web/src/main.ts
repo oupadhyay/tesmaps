@@ -6,6 +6,7 @@ import { loadSettings, saveSettings, withoutCode, type ClientSettings } from "./
 import { isWebTransportSupported, TesmapsTransport } from "./net/transport.ts";
 import { pageBuild, PageUpdate } from "./net/update.ts";
 import {
+  isVideoPreset,
   videoPresetDimensions,
   type AudioMode,
   type ConfigControlMessage,
@@ -64,26 +65,36 @@ function bootstrap(): void {
     onStateChange: () => refreshPage()
   });
 
+  let touch: TouchController | null = null;
+
   const video = new VideoPipeline(canvas, {
     onRequestIdr: (reason) => {
       transport?.sendJson({ type: "idr_request", reason, tsMs: Date.now() });
     },
-    onFirstFrame: () => refreshPage(),
+    onFirstFrame: () => {
+      touch?.invalidateDisplayRect();
+      refreshPage();
+    },
+    onVideoResize: () => {
+      touch?.invalidateDisplayRect();
+    },
     onError: () => refreshPage()
   });
 
-  const touch = new TouchController({
+  const activeTouch = new TouchController({
     surface: canvas,
     overlay: touchOverlay,
     getDisplayRect: () => video.getVideoDisplayRect(),
     onSendTouch: (action, actionIndex, pointers) => {
+      video.notifyTouch();
       transport?.sendTouch(action, actionIndex, pointers);
     },
     onUserActivity: () => {
       page?.closePanel();
     }
   });
-  touch.setShowDots(settings.touchDotsVisible);
+  touch = activeTouch;
+  activeTouch.setShowDots(settings.touchDotsVisible);
 
   const viewport = new ViewportWatch(
     canvas,
@@ -94,7 +105,10 @@ function bootstrap(): void {
       }
     }
   );
-  new ResizeObserver(() => viewport.onResize()).observe(canvas);
+  new ResizeObserver(() => {
+    activeTouch.invalidateDisplayRect();
+    viewport.onResize();
+  }).observe(canvas);
 
   const ownBuild = pageBuild(document.head.innerHTML);
   const update = new PageUpdate({
@@ -165,9 +179,9 @@ function bootstrap(): void {
           sendTelemetrySnapshot("heat_offer");
         }
       } else if (msg.type === "config") {
-        // Chosen in the phone app. Without this, the next connection would bring the old choice back.
+        // Chosen in the phone app (or stepped by ThermalGovernor). Without this, the next connection would bring the old choice back.
         const { videoPreset } = msg as ConfigControlMessage;
-        if (videoPreset === "1080p60" || videoPreset === "720p60") persistAndApply({ videoPreset });
+        if (isVideoPreset(videoPreset)) persistAndApply({ videoPreset });
       }
     },
     onVideoPacket: (pkt) => {
@@ -244,7 +258,7 @@ function bootstrap(): void {
     },
     onTouchDotsToggle: (visible: boolean) => {
       persistAndApply({ touchDotsVisible: visible });
-      touch.setShowDots(visible);
+      activeTouch.setShowDots(visible);
     },
     onMark: () => {
       const entry = telemetry.addMark(
@@ -272,7 +286,7 @@ function bootstrap(): void {
         audio: audio.getStats(),
         videoPreset: settings.videoPreset,
         audioMode: settings.audioMode,
-        touchEventsSent: touch.getEventsSent()
+        touchEventsSent: activeTouch.getEventsSent()
       });
       telemetry.downloadReport(report);
     },
@@ -308,7 +322,7 @@ function bootstrap(): void {
         drops: vStats.drops,
         bufferedFrames: vStats.bufferedFrames,
         bufferDelayMs: vStats.bufferDelayMs,
-        touchSendMs: touch.sendDelays.take(),
+        touchSendMs: activeTouch.sendDelays.take(),
         decodeQueueSize: sample.decodeQueueSize,
         codec: vStats.codec,
         videoWidth: sample.videoWidth,

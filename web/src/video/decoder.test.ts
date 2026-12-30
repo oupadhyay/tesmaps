@@ -37,7 +37,8 @@ function pipeline(onRequestIdr: (reason: string) => void): VideoPipeline {
     clientWidth: 1920,
     clientHeight: 1080,
     getContext: () => null,
-    addEventListener: () => {}
+    addEventListener: () => {},
+    removeEventListener: () => {}
   } as unknown as HTMLCanvasElement;
   return new VideoPipeline(canvas, { onRequestIdr });
 }
@@ -108,6 +109,80 @@ describe("VideoPipeline bursts", () => {
     expect(frames.filter((f) => f.close.mock.calls.length === 0)).toHaveLength(1);
     expect(video.sampleStats().drops.hidden).toBe(59);
   });
+
+  it("drains a severe 120-frame burst at hardware decode speed without decode_queue_overflow IDR storms", () => {
+    let output: (frame: unknown) => void = () => {};
+    const rafQueue: (() => void)[] = [];
+    let now = 0;
+    const decodedQueue: number[] = [];
+
+    vi.stubGlobal("performance", { now: () => now });
+    vi.stubGlobal("window", {
+      devicePixelRatio: 1,
+      innerWidth: 1920,
+      innerHeight: 1080,
+      requestAnimationFrame: (cb: () => void) => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      },
+      cancelAnimationFrame: () => {
+        rafQueue.length = 0;
+      }
+    });
+    vi.stubGlobal(
+      "EncodedVideoChunk",
+      class {
+        timestamp: number;
+        constructor(init: { timestamp: number }) {
+          this.timestamp = init.timestamp;
+        }
+      }
+    );
+    vi.stubGlobal(
+      "VideoDecoder",
+      class extends FakeVideoDecoder {
+        constructor(init: { output: (frame: unknown) => void }) {
+          super();
+          output = init.output;
+        }
+        override decode(chunk?: { timestamp: number }): void {
+          super.decode();
+          if (chunk) decodedQueue.push(chunk.timestamp);
+        }
+      }
+    );
+
+    const onIdr = vi.fn();
+    const video = pipeline(onIdr);
+
+    // Prime decoder with first keyframe + draw so decodedAny = true.
+    video.enqueuePacket({ ...packet(true), timestampUs: 0n });
+    const firstTs = decodedQueue.shift()!;
+    output({ timestamp: firstTs, displayWidth: 1920, displayHeight: 1080, close: () => {} });
+    now = 16.67;
+    rafQueue.shift()?.();
+
+    // Feed a 120-frame burst (> MAX_ENCODED_QUEUE = 90) arriving across 120ms while decoder outputs at 3ms/frame.
+    for (let i = 1; i <= 120; i++) {
+      now = 2000 + i * 1;
+      video.enqueuePacket({ ...packet(false), timestampUs: BigInt(i * 16_667) });
+      // Every 3ms hardware decoder outputs one frame.
+      if (i % 3 === 0 && decodedQueue.length > 0) {
+        const ts = decodedQueue.shift()!;
+        output({ timestamp: ts, displayWidth: 1920, displayHeight: 1080, close: () => {} });
+      }
+      // Every 16ms active display rAF ticks.
+      if (i % 16 === 0) {
+        rafQueue.shift()?.();
+      }
+    }
+
+    expect(onIdr).not.toHaveBeenCalled();
+    expect(video.sampleStats().waitingForKeyframe).toBe(false);
+    expect(video.sampleStats().drops.backlog).toBe(0);
+    expect(video.sampleStats().drops.catch_up).toBeGreaterThan(0);
+    video.destroy();
+  });
 });
 
 describe("codec string", () => {
@@ -118,6 +193,170 @@ describe("codec string", () => {
   it("comes from the stream's SPS", () => {
     expect(codecFromSps(high42)).toBe("avc1.64002A");
     expect(codecFromSps(new Uint8Array([0, 0, 1, 0x65, 1, 2, 3, 4]))).toBeNull();
+    // 3-byte start code SPS after an AUD NALU (type 9)
+    expect(codecFromSps(new Uint8Array([0, 0, 1, 0x09, 0x10, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f]))).toBe("avc1.42E01F");
+    // Early exit at VCL slice (type 1 / 5) ignores accidental start-code bytes inside slice entropy data
+    expect(
+      codecFromSps(new Uint8Array([0, 0, 0, 1, 0x41, 0x99, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a]))
+    ).toBeNull();
+  });
+
+  it("caches WebGL2 state, skips fullscreen gl.clear, keeps desynchronized off, and avoids per-frame reflows", () => {
+    let output: (frame: unknown) => void = () => {};
+    const rafQueue: (() => void)[] = [];
+    let now = 0;
+
+    vi.stubGlobal("performance", { now: () => now });
+    vi.stubGlobal("window", {
+      devicePixelRatio: 1,
+      innerWidth: 1920,
+      innerHeight: 1080,
+      requestAnimationFrame: (cb: () => void) => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      },
+      cancelAnimationFrame: () => {
+        rafQueue.length = 0;
+      }
+    });
+    vi.stubGlobal("EncodedVideoChunk", class {});
+    vi.stubGlobal(
+      "VideoDecoder",
+      class extends FakeVideoDecoder {
+        constructor(init: { output: (frame: unknown) => void }) {
+          super();
+          output = init.output;
+        }
+      }
+    );
+
+    const glCalls: Record<string, number> = {};
+    const count = (name: string) => {
+      glCalls[name] = (glCalls[name] ?? 0) + 1;
+    };
+    const fakeGl = {
+      VERTEX_SHADER: 1,
+      FRAGMENT_SHADER: 2,
+      COMPILE_STATUS: 3,
+      LINK_STATUS: 4,
+      FRAMEBUFFER: 5,
+      TEXTURE_2D: 6,
+      TEXTURE_WRAP_S: 7,
+      TEXTURE_WRAP_T: 8,
+      TEXTURE_MIN_FILTER: 9,
+      TEXTURE_MAG_FILTER: 10,
+      CLAMP_TO_EDGE: 11,
+      LINEAR: 12,
+      TEXTURE0: 13,
+      RGBA: 14,
+      UNSIGNED_BYTE: 15,
+      COLOR_BUFFER_BIT: 16,
+      TRIANGLE_STRIP: 17,
+      createShader: () => ({}),
+      shaderSource: () => {},
+      compileShader: () => {},
+      getShaderParameter: () => true,
+      deleteShader: () => {},
+      createProgram: () => ({}),
+      attachShader: () => {},
+      linkProgram: () => {},
+      getProgramParameter: () => true,
+      deleteProgram: () => {},
+      createVertexArray: () => ({}),
+      createTexture: () => ({}),
+      getUniformLocation: (_p: unknown, name: string) => ({ name }),
+      bindFramebuffer: () => count("bindFramebuffer"),
+      clearColor: () => count("clearColor"),
+      clear: () => count("clear"),
+      viewport: () => count("viewport"),
+      useProgram: () => count("useProgram"),
+      uniform1i: () => count("uniform1i"),
+      uniform2f: () => count("uniform2f"),
+      bindVertexArray: () => count("bindVertexArray"),
+      activeTexture: () => count("activeTexture"),
+      bindTexture: () => count("bindTexture"),
+      texParameteri: () => {},
+      texImage2D: () => count("texImage2D"),
+      drawArrays: () => count("drawArrays")
+    };
+
+    let glContextOptions: Record<string, unknown> | undefined;
+    let clientDimReads = 0;
+    let rectReads = 0;
+    const canvas = {
+      width: 0,
+      height: 0,
+      get clientWidth() {
+        clientDimReads++;
+        return 1920;
+      },
+      get clientHeight() {
+        clientDimReads++;
+        return 1080;
+      },
+      getBoundingClientRect: () => {
+        rectReads++;
+        return { left: 0, top: 0, width: 1920, height: 1080 };
+      },
+      getContext: (kind: string, opts?: Record<string, unknown>) => {
+        if (kind === "webgl2") {
+          glContextOptions = opts;
+          return fakeGl;
+        }
+        return null;
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    } as unknown as HTMLCanvasElement;
+
+    const video = new VideoPipeline(canvas, { onRequestIdr: () => {} });
+    // Strictly verify desynchronized is NOT enabled (prevents canvas flicker).
+    expect(glContextOptions?.desynchronized).not.toBe(true);
+
+    const initClientReads = clientDimReads;
+    const initClears = glCalls.clear ?? 0;
+    const initUseProgram = glCalls.useProgram ?? 0;
+    const initBindVao = glCalls.bindVertexArray ?? 0;
+    const initBindTex = glCalls.bindTexture ?? 0;
+
+    // Render 5 steady fullscreen 1920x1080 frames.
+    for (let i = 0; i < 5; i++) {
+      now = i * 16.67;
+      video.enqueuePacket({ ...packet(i === 0), timestampUs: BigInt(Math.round(now * 1000)) });
+      output({
+        timestamp: Math.round(now * 1000),
+        displayWidth: 1920,
+        displayHeight: 1080,
+        close: () => {}
+      });
+      now += 16.67;
+      rafQueue.shift()?.();
+    }
+
+    // Zero clientWidth/clientHeight reflow reads during 5 rendered frames!
+    expect(clientDimReads).toBe(initClientReads);
+    // Zero per-frame gl.clear on matching fullscreen aspect!
+    expect(glCalls.clear ?? 0).toBe(initClears);
+    // Cached program/VAO/texture bound only once at init!
+    expect(glCalls.useProgram).toBe(initUseProgram);
+    expect(glCalls.bindVertexArray).toBe(initBindVao);
+    expect(glCalls.bindTexture).toBe(initBindTex);
+    // Viewport and uShown set only once on the first frame (not all 5)!
+    expect(glCalls.uniform2f).toBe(1);
+    expect(glCalls.texImage2D).toBe(5);
+    expect(glCalls.drawArrays).toBe(5);
+
+    // getVideoDisplayRect caches getBoundingClientRect across repeated calls until syncBackingStore.
+    const r1 = video.getVideoDisplayRect();
+    const r2 = video.getVideoDisplayRect();
+    expect(r1).toEqual({ left: 0, top: 0, width: 1920, height: 1080 });
+    expect(r2).toEqual(r1);
+    expect(rectReads).toBe(1);
+    video.syncBackingStore();
+    video.getVideoDisplayRect();
+    expect(rectReads).toBe(2);
+
+    video.destroy();
   });
 
   it("falls back when the browser refuses it, and does not try it again", () => {

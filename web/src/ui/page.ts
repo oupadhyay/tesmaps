@@ -314,7 +314,8 @@ export class CarPage {
     this.mainView.append(
       this.choiceRow("Resolution", [
         ["1080p", (s) => s.videoPreset === "1080p60", () => this.callbacks.onVideoPresetChange("1080p60")],
-        ["720p", (s) => s.videoPreset === "720p60", () => this.callbacks.onVideoPresetChange("720p60")]
+        ["720p", (s) => s.videoPreset === "720p60", () => this.callbacks.onVideoPresetChange("720p60")],
+        ["720p 30", (s) => s.videoPreset === "720p30", () => this.callbacks.onVideoPresetChange("720p30")]
       ]),
       this.choiceRow("Sound", [
         ["Car Bluetooth", (s) => s.audioMode !== "web", () => this.callbacks.onAudioModeChange("bt")],
@@ -373,7 +374,7 @@ export class CarPage {
     label: string,
     options: [label: string, chosen: (s: ClientSettings) => boolean, choose: () => void][]
   ): HTMLElement {
-    const group = el("div", "choice");
+    const group = el("div", options.length === 3 ? "choice choice-3" : "choice");
     group.setAttribute("role", "group");
     group.setAttribute("aria-label", label);
     group.append(text("span", label));

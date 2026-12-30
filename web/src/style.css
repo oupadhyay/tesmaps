@@ -358,6 +358,10 @@ input.code {
   align-items: center;
 }
 
+.choice-3 {
+  grid-template-columns: 1fr repeat(3, minmax(150px, 180px));
+}
+
 /* Narrow enough to leave the search box and the speed sign free. */
 .heat {
   width: 384px;
@@ -410,6 +414,10 @@ input.code {
 
   .choice {
     grid-template-columns: 1fr 1fr;
+  }
+
+  .choice-3 {
+    grid-template-columns: repeat(3, 1fr);
   }
 
   .choice span {

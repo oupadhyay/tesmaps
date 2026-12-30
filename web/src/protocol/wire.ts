@@ -28,8 +28,12 @@ export const MAX_CONTROL_PAYLOAD_BYTES = 4 * 1024 * 1024;
 export const MAX_VIDEO_FRAME_BYTES = 8 * 1024 * 1024;
 
 export type AudioMode = "hfp" | "web" | "bt";
-export type VideoPreset = "1080p60" | "720p60";
+export type VideoPreset = "1080p60" | "720p60" | "720p30";
 export type ThemeMode = "dark" | "light";
+
+export function isVideoPreset(value: unknown): value is VideoPreset {
+  return value === "1080p60" || value === "720p60" || value === "720p30";
+}
 
 export type TouchAction =
   | typeof TOUCH_ACTION_DOWN
@@ -57,6 +61,8 @@ export interface VideoPacket {
   readonly isSpsPpsOnly: boolean;
   readonly seq: number;
   readonly timestampUs: bigint;
+  /** Timestamp in milliseconds computed directly without BigInt allocation. */
+  readonly timestampMs?: number;
   readonly width: number;
   readonly height: number;
   readonly data: Uint8Array;
@@ -211,23 +217,27 @@ export type ControlJsonMessage =
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+const TWO_POW_32 = 4_294_967_296;
 
 export function videoPresetDimensions(preset: VideoPreset): {
   width: number;
   height: number;
   fps: number;
 } {
-  return preset === "720p60"
-    ? { width: 1280, height: 720, fps: 60 }
-    : { width: 1920, height: 1080, fps: 60 };
+  if (preset === "720p30") return { width: 1280, height: 720, fps: 30 };
+  if (preset === "720p60") return { width: 1280, height: 720, fps: 60 };
+  return { width: 1920, height: 1080, fps: 60 };
 }
 
 /** Encode a Control Bidi Stream frame: `[msgType: u8][len: u32 LE][payload]`. */
 export function encodeControlFrame(msgType: number, payload: Uint8Array): Uint8Array {
-  const out = new Uint8Array(5 + payload.byteLength);
-  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  const len = payload.byteLength;
+  const out = new Uint8Array(5 + len);
   out[0] = msgType & 0xff;
-  view.setUint32(1, payload.byteLength, true);
+  out[1] = len & 0xff;
+  out[2] = (len >>> 8) & 0xff;
+  out[3] = (len >>> 16) & 0xff;
+  out[4] = (len >>> 24) & 0xff;
   out.set(payload, 5);
   return out;
 }
@@ -266,7 +276,6 @@ export function encodeTouchPayload(
     throw new RangeError("Touch packet requires at least 1 pointer");
   }
   const out = new Uint8Array(4 + count * 8);
-  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
   out[0] = TOUCH_MAGIC;
   out[1] = action & 0xff;
   out[2] = Math.min(actionIndex, count - 1) & 0xff;
@@ -274,10 +283,15 @@ export function encodeTouchPayload(
   for (let i = 0; i < count; i++) {
     const p = pointers[i]!;
     const base = 4 + i * 8;
-    view.setUint16(base, clampU16(p.pointerId), true);
-    view.setUint16(base + 2, clampU16(p.xNorm), true);
-    view.setUint16(base + 4, clampU16(p.yNorm), true);
-    view.setUint16(base + 6, 0, true);
+    const pointerId = clampU16(p.pointerId);
+    const xNorm = clampU16(p.xNorm);
+    const yNorm = clampU16(p.yNorm);
+    out[base] = pointerId & 0xff;
+    out[base + 1] = (pointerId >>> 8) & 0xff;
+    out[base + 2] = xNorm & 0xff;
+    out[base + 3] = (xNorm >>> 8) & 0xff;
+    out[base + 4] = yNorm & 0xff;
+    out[base + 5] = (yNorm >>> 8) & 0xff;
   }
   return out;
 }
@@ -309,15 +323,14 @@ export function decodeTouchPacket(payload: Uint8Array): TouchPacket {
   if (payload.byteLength < expectedLen) {
     throw new Error(`Truncated touch payload: got ${payload.byteLength}, expected ${expectedLen}`);
   }
-  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  const pointers: TouchPointer[] = [];
+  const pointers: TouchPointer[] = new Array(pointerCount);
   for (let i = 0; i < pointerCount; i++) {
     const base = 4 + i * 8;
-    pointers.push({
-      pointerId: view.getUint16(base, true),
-      xNorm: view.getUint16(base + 2, true),
-      yNorm: view.getUint16(base + 4, true)
-    });
+    pointers[i] = {
+      pointerId: payload[base]! | (payload[base + 1]! << 8),
+      xNorm: payload[base + 2]! | (payload[base + 3]! << 8),
+      yNorm: payload[base + 4]! | (payload[base + 5]! << 8)
+    };
   }
   return { action, actionIndex, pointers };
 }
@@ -330,12 +343,16 @@ export function decodeAudioPacket(payload: Uint8Array): AudioPacket {
   if (payload[0] !== AUDIO_MAGIC) {
     throw new Error(`Invalid audio magic: 0x${payload[0]!.toString(16)}`);
   }
-  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   const streamId = payload[1]!;
   const codec = payload[2]!;
   const flags = payload[3]!;
-  const sampleRate = view.getUint32(4, true);
-  const timestampUs = view.getBigUint64(8, true);
+  const sampleRate =
+    (payload[4]! | (payload[5]! << 8) | (payload[6]! << 16) | (payload[7]! << 24)) >>> 0;
+  const tsLo =
+    (payload[8]! | (payload[9]! << 8) | (payload[10]! << 16) | (payload[11]! << 24)) >>> 0;
+  const tsHi =
+    (payload[12]! | (payload[13]! << 8) | (payload[14]! << 16) | (payload[15]! << 24)) >>> 0;
+  const timestampUs = (BigInt(tsHi) << 32n) | BigInt(tsLo);
 
   const pcmByteLen = (payload.byteLength - 16) & ~1;
   const pcmBuf = new ArrayBuffer(pcmByteLen);
@@ -377,6 +394,44 @@ export function encodeAudioPacket(params: {
   return out;
 }
 
+class DecodedVideoPacket implements VideoPacket {
+  readonly flags: number;
+  readonly isKeyframe: boolean;
+  readonly isSpsPpsOnly: boolean;
+  readonly seq: number;
+  readonly timestampMs: number;
+  readonly width: number;
+  readonly height: number;
+  readonly data: Uint8Array;
+  private readonly tsLo: number;
+  private readonly tsHi: number;
+
+  constructor(
+    flags: number,
+    seq: number,
+    tsLo: number,
+    tsHi: number,
+    width: number,
+    height: number,
+    data: Uint8Array
+  ) {
+    this.flags = flags;
+    this.isKeyframe = (flags & VIDEO_FLAG_KEYFRAME) !== 0;
+    this.isSpsPpsOnly = (flags & VIDEO_FLAG_SPS_PPS_ONLY) !== 0;
+    this.seq = seq;
+    this.tsLo = tsLo;
+    this.tsHi = tsHi;
+    this.timestampMs = (tsLo + tsHi * TWO_POW_32) * 0.001;
+    this.width = width;
+    this.height = height;
+    this.data = data;
+  }
+
+  get timestampUs(): bigint {
+    return (BigInt(this.tsHi) << 32n) | BigInt(this.tsLo);
+  }
+}
+
 /** Decode a 16-byte aligned Video frame payload (`[0]=0x01`) from the Video Uni Stream. */
 export function decodeVideoPacket(payload: Uint8Array): VideoPacket {
   if (payload.byteLength < 16) {
@@ -385,24 +440,17 @@ export function decodeVideoPacket(payload: Uint8Array): VideoPacket {
   if (payload[0] !== VIDEO_MAGIC) {
     throw new Error(`Invalid video magic: 0x${payload[0]!.toString(16)}`);
   }
-  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   const flags = payload[1]!;
-  const seq = view.getUint16(2, true);
-  const timestampUs = view.getBigUint64(4, true);
-  const width = view.getUint16(12, true);
-  const height = view.getUint16(14, true);
+  const seq = payload[2]! | (payload[3]! << 8);
+  const tsLo =
+    (payload[4]! | (payload[5]! << 8) | (payload[6]! << 16) | (payload[7]! << 24)) >>> 0;
+  const tsHi =
+    (payload[8]! | (payload[9]! << 8) | (payload[10]! << 16) | (payload[11]! << 24)) >>> 0;
+  const width = payload[12]! | (payload[13]! << 8);
+  const height = payload[14]! | (payload[15]! << 8);
   const data = payload.subarray(16);
 
-  return {
-    flags,
-    isKeyframe: (flags & VIDEO_FLAG_KEYFRAME) !== 0,
-    isSpsPpsOnly: (flags & VIDEO_FLAG_SPS_PPS_ONLY) !== 0,
-    seq,
-    timestampUs,
-    width,
-    height,
-    data
-  };
+  return new DecodedVideoPacket(flags, seq, tsLo, tsHi, width, height, data);
 }
 
 /** Encode a `[len: u32 LE][16B header + annexB]` Video Uni Stream frame (for unit tests). */
@@ -471,8 +519,9 @@ class ByteAccumulator {
   }
 
   peekUint32LE(offset = 0): number {
-    const view = new DataView(this.buf.buffer, this.buf.byteOffset + this.readPos + offset, 4);
-    return view.getUint32(0, true);
+    const b = this.buf;
+    const p = this.readPos + offset;
+    return (b[p]! | (b[p + 1]! << 8) | (b[p + 2]! << 16) | (b[p + 3]! << 24)) >>> 0;
   }
 
   consumeCopy(skipHeader: number, length: number): Uint8Array {
@@ -515,22 +564,98 @@ export class ControlStreamParser {
 /**
  * Incremental parser for Video Uni Stream length-prefixed frames:
  * `[len: u32 LE][payload: len bytes]`.
+ *
+ * Emits zero-copy views into the incoming chunk or internal accumulator; consumers must consume
+ * synchronously (e.g., `new EncodedVideoChunk(...)` copies synchronously per WebCodecs spec) or `.slice()`.
  */
 export class VideoStreamParser {
-  private readonly acc = new ByteAccumulator(262_144);
+  private buf = new Uint8Array(131_072);
+  private readPos = 0;
+  private writePos = 0;
 
   push(chunk: Uint8Array, onPayload: (payload: Uint8Array) => void): void {
-    this.acc.append(chunk);
-    while (this.acc.available >= 4) {
-      const len = this.acc.peekUint32LE(0);
+    const chunkLen = chunk.byteLength;
+    if (chunkLen === 0) return;
+
+    // Zero-copy fast path when no partial frame is buffered.
+    if (this.readPos === this.writePos) {
+      let pos = 0;
+      while (chunkLen - pos >= 4) {
+        const len =
+          (chunk[pos]! | (chunk[pos + 1]! << 8) | (chunk[pos + 2]! << 16) | (chunk[pos + 3]! << 24)) >>> 0;
+        if (len > MAX_VIDEO_FRAME_BYTES) {
+          throw new Error(`Video frame length ${len} exceeds max ${MAX_VIDEO_FRAME_BYTES}`);
+        }
+        if (chunkLen - pos < 4 + len) {
+          break;
+        }
+        const start = pos + 4;
+        pos = start + len;
+        onPayload(chunk.subarray(start, pos));
+      }
+      if (pos === chunkLen) return;
+      const rem = pos > 0 ? chunk.subarray(pos) : chunk;
+      const remLen = rem.byteLength;
+      if (this.buf.byteLength < remLen) {
+        let nextCap = this.buf.byteLength;
+        while (nextCap < remLen) nextCap *= 2;
+        this.buf = new Uint8Array(nextCap);
+      }
+      this.buf.set(rem, 0);
+      this.readPos = 0;
+      this.writePos = remLen;
+      return;
+    }
+
+    const avail = this.writePos - this.readPos;
+    if (this.buf.byteLength - this.writePos < chunkLen) {
+      if (this.buf.byteLength - avail >= chunkLen && this.readPos > 0) {
+        this.buf.copyWithin(0, this.readPos, this.writePos);
+        this.writePos = avail;
+        this.readPos = 0;
+      } else {
+        let nextCap = this.buf.byteLength;
+        const needed = avail + chunkLen;
+        while (nextCap < needed) nextCap *= 2;
+        const grown = new Uint8Array(nextCap);
+        grown.set(this.buf.subarray(this.readPos, this.writePos), 0);
+        this.buf = grown;
+        this.writePos = avail;
+        this.readPos = 0;
+      }
+    }
+    const buf = this.buf;
+    buf.set(chunk, this.writePos);
+    let writePos = this.writePos + chunkLen;
+    let readPos = this.readPos;
+
+    while (writePos - readPos >= 4) {
+      const len =
+        (buf[readPos]! | (buf[readPos + 1]! << 8) | (buf[readPos + 2]! << 16) | (buf[readPos + 3]! << 24)) >>> 0;
       if (len > MAX_VIDEO_FRAME_BYTES) {
+        this.readPos = readPos;
+        this.writePos = writePos;
         throw new Error(`Video frame length ${len} exceeds max ${MAX_VIDEO_FRAME_BYTES}`);
       }
-      if (this.acc.available < 4 + len) {
+      if (writePos - readPos < 4 + len) {
         break;
       }
-      const payload = this.acc.consumeCopy(4, len);
-      onPayload(payload);
+      const start = readPos + 4;
+      readPos = start + len;
+      if (readPos === writePos) {
+        this.readPos = 0;
+        this.writePos = 0;
+      } else {
+        this.readPos = readPos;
+        this.writePos = writePos;
+      }
+      onPayload(buf.subarray(start, readPos));
+      if (this.writePos === 0) return;
+      readPos = this.readPos;
+      writePos = this.writePos;
     }
+
+    this.readPos = readPos;
+    this.writePos = writePos;
   }
 }

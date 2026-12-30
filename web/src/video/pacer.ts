@@ -1,28 +1,59 @@
 /** Decides when each decoded frame is drawn, from the phone's timestamps instead of the uneven arrival times. */
 
 /** Added delay never exceeds this, however uneven the link is. Longer stalls show as a pause, then a catch-up. */
-export const MAX_TARGET_DELAY_MS = 50;
-const JITTER_WINDOW_MS = 5000;
+export const MAX_TARGET_DELAY_MS = 36;
+/** Sliding window for jitter and fastest delivery (2.5s recovers 2x faster after transient spikes than 5s). */
+const JITTER_WINDOW_MS = 2500;
 const JITTER_PERCENTILE = 0.9;
+/** Ring capacity (power of two; 512 covers >8s at 60 fps). */
+const RING_CAP = 512;
+const RING_MASK = RING_CAP - 1;
+/** While touching the screen, bias target buffer delay toward 0ms for instant visual response. */
+const TOUCH_BOOST_MS = 500;
 /** The phone's clock restarted, or the link stopped for so long that catching up makes no sense. */
 const RESYNC_MS = 1500;
-/** While catching up, playback runs 15% to 80% faster, more when it is further behind. */
-const CATCH_UP_MIN = 0.15;
-const CATCH_UP_MAX = 0.8;
-const CATCH_UP_FULL_AT_MS = 100;
+/**
+ * Convex catch-up curve: gentle (10%) for small deficits <=40ms so natural source frame skips absorb delay
+ * without dropping frames, crisp (up to 80%) for 40..120ms Wi-Fi pauses, and rapid (up to 2.2x) for major stalls.
+ */
+const CATCH_UP_GENTLE = 0.1;
+const CATCH_UP_GENTLE_END_MS = 40;
+const CATCH_UP_CRISP_MAX = 0.8;
+const CATCH_UP_CRISP_END_MS = 120;
+const CATCH_UP_STALL_MAX = 2.2;
+const CATCH_UP_STALL_SPAN_MS = 300;
 /** Growing the buffer slows playback by this much. */
 const SLOW_DOWN = 0.05;
 const DEFAULT_REFRESH_MS = 1000 / 60;
-
-interface Queued<T> {
-  readonly frame: T;
-  readonly ts: number;
-}
+const INITIAL_QUEUE_CAP = 32;
+/** Consecutive overdue refreshes required to unlatch a 1-frame-behind queue on a clean/low-jitter link. */
+const UNLATCH_STREAK = 4;
 
 export class FramePacer<T> {
-  private readonly queue: Queued<T>[] = [];
-  /** [arrival, arrival - timestamp] of recent frames, oldest first. */
-  private readonly arrivals: (readonly [number, number])[] = [];
+  /** Zero-allocation ring buffer storing queued frames and their media timestamps (ms). */
+  private qFrames: (T | undefined)[] = new Array<T | undefined>(INITIAL_QUEUE_CAP);
+  private qTs = new Float64Array(INITIAL_QUEUE_CAP);
+  private qHead = 0;
+  private qSize = 0;
+  private qMask = INITIAL_QUEUE_CAP - 1;
+
+  /** O(1) arrival window ring + 1ms bucket histogram for exact O(1) sliding-window percentile. */
+  private readonly arrTimes = new Float64Array(RING_CAP);
+  private readonly arrBuckets = new Uint8Array(RING_CAP);
+  private arrHead = 0;
+  private arrSize = 0;
+  private readonly hist = new Int16Array(MAX_TARGET_DELAY_MS + 1);
+
+  /** O(1) monotonic deque of (arrivalNow, arrivalNow - ts) for exact sliding-window minimum. */
+  private readonly minTimes = new Float64Array(RING_CAP);
+  private readonly minLates = new Float64Array(RING_CAP);
+  private minHead = 0;
+  private minTail = 0;
+
+  private hasLast = false;
+  private lastLate = 0;
+  private fastest = 0;
+
   /** Local draw time minus timestamp. */
   private offset: number | null = null;
   /** The offset that this link needs: its fastest delivery plus the usual jitter. */
@@ -31,90 +62,282 @@ export class FramePacer<T> {
   private lastSlewAt = 0;
   private lastRefreshAt = 0;
   private refreshMs = DEFAULT_REFRESH_MS;
+  private overdueStreak = 0;
+  private lastTouchAt = Number.NEGATIVE_INFINITY;
+  private lastNow = 0;
 
   get depth(): number {
-    return this.queue.length;
+    return this.qSize;
   }
 
   /** Delay kept on purpose to hide uneven arrivals. */
   get targetDelayMs(): number {
-    return this.target;
+    return this.effectiveTarget(this.lastNow);
   }
 
   /** How far playback is behind the least delay this link allows. */
   get delayMs(): number {
-    return this.offset === null ? 0 : Math.max(0, this.offset - this.wanted + this.target);
+    if (this.offset === null) return 0;
+    const activeTarget = this.effectiveTarget(this.lastNow);
+    return Math.max(0, this.offset - this.wanted + activeTarget);
   }
 
-  /** Call for each frame as it arrives, before decoding. */
+  /** Signals recent touch input so the pacer temporarily biases buffer delay toward 0ms. */
+  notifyTouch(now = performance.now()): void {
+    this.lastTouchAt = now;
+    if (now > this.lastNow) this.lastNow = now;
+    if (this.hasLast) {
+      this.wanted = this.fastest + this.effectiveTarget(now);
+    }
+  }
+
+  /** Call for each frame as it arrives, before decoding. O(1) amortized, zero allocations. */
   onArrival(ts: number, now: number): void {
     const late = now - ts;
-    const previous = this.arrivals.at(-1);
-    if (previous && Math.abs(late - previous[1]) > RESYNC_MS) {
-      this.arrivals.length = 0;
-      this.offset = null;
-    }
-    this.arrivals.push([now, late]);
-    while (this.arrivals[0]![0] < now - JITTER_WINDOW_MS) this.arrivals.shift();
+    this.lastNow = now;
 
-    const sorted = this.arrivals.map((a) => a[1]).sort((a, b) => a - b);
-    const fastest = sorted[0]!;
-    this.target = Math.min(MAX_TARGET_DELAY_MS, sorted[Math.floor((sorted.length - 1) * JITTER_PERCENTILE)]! - fastest);
-    this.wanted = fastest + this.target;
+    if (this.hasLast && Math.abs(late - this.lastLate) > RESYNC_MS) {
+      this.arrHead = 0;
+      this.arrSize = 0;
+      this.minHead = 0;
+      this.minTail = 0;
+      this.hist.fill(0);
+      this.target = 0;
+      this.offset = null;
+      this.overdueStreak = 0;
+      this.hasLast = false;
+    }
+
+    this.hasLast = true;
+    this.lastLate = late;
+
+    const cutoff = now - JITTER_WINDOW_MS;
+    const arrTimes = this.arrTimes;
+    const arrBuckets = this.arrBuckets;
+    const hist = this.hist;
+
+    // Evict expired samples from the arrival ring and 1ms jitter histogram.
+    while (this.arrSize > 0 && arrTimes[this.arrHead]! < cutoff) {
+      hist[arrBuckets[this.arrHead]!]!--;
+      this.arrHead = (this.arrHead + 1) & RING_MASK;
+      this.arrSize--;
+    }
+
+    // Update sliding-window minimum via monotonic deque.
+    const minTimes = this.minTimes;
+    const minLates = this.minLates;
+    let mHead = this.minHead;
+    let mTail = this.minTail;
+    while (mHead !== mTail && minTimes[mHead]! < cutoff) {
+      mHead = (mHead + 1) & RING_MASK;
+    }
+    while (mHead !== mTail && minLates[(mTail - 1) & RING_MASK]! >= late) {
+      mTail = (mTail - 1) & RING_MASK;
+    }
+    const nextMTail = (mTail + 1) & RING_MASK;
+    if (nextMTail === mHead) {
+      mHead = (mHead + 1) & RING_MASK;
+    }
+    minTimes[mTail] = now;
+    minLates[mTail] = late;
+    this.minHead = mHead;
+    this.minTail = nextMTail;
+
+    const fastest = minLates[mHead]!;
+    this.fastest = fastest;
+
+    // Insert quantized jitter bucket into the sliding histogram.
+    const rawJitter = late - fastest;
+    const bucket =
+      rawJitter <= 0
+        ? 0
+        : rawJitter >= MAX_TARGET_DELAY_MS
+          ? MAX_TARGET_DELAY_MS
+          : (rawJitter + 0.5) | 0;
+
+    if (this.arrSize === RING_CAP) {
+      hist[arrBuckets[this.arrHead]!]!--;
+      this.arrHead = (this.arrHead + 1) & RING_MASK;
+      this.arrSize--;
+    }
+    const tail = (this.arrHead + this.arrSize) & RING_MASK;
+    arrTimes[tail] = now;
+    arrBuckets[tail] = bucket;
+    hist[bucket]!++;
+    this.arrSize++;
+
+    // O(MAX_TARGET_DELAY_MS) scan (~33 tiny integer adds) for the exact sliding percentile.
+    const rank = ((this.arrSize - 1) * JITTER_PERCENTILE) | 0;
+    let cum = 0;
+    let pBucket = MAX_TARGET_DELAY_MS;
+    for (let b = 0; b <= MAX_TARGET_DELAY_MS; b++) {
+      cum += hist[b]!;
+      if (cum > rank) {
+        pBucket = b;
+        break;
+      }
+    }
+
+    this.target = pBucket;
+    this.wanted = fastest + this.effectiveTarget(now);
   }
 
   push(frame: T, ts: number, now: number): void {
+    this.lastNow = now;
     this.slew(now);
     if (this.offset === null) {
       this.offset = Math.max(this.wanted, now - ts);
-    } else if (this.queue.length === 0 && now - ts > this.offset) {
+    } else if (this.qSize === 0 && now - ts > this.offset) {
       // Playback ran dry. Continue from this frame and catch up from there, so that the picture does not jump.
       this.offset = now - ts;
     }
-    this.queue.push({ frame, ts });
+    if (this.qSize === this.qFrames.length) {
+      this.growQueue();
+    }
+    const tail = (this.qHead + this.qSize) & this.qMask;
+    this.qFrames[tail] = frame;
+    this.qTs[tail] = ts;
+    this.qSize++;
   }
 
   /** The frame to draw at this display refresh, or null. Frames that lost their turn go to [skip]. */
   next(now: number, skip: (frame: T) => void): T | null {
+    this.lastNow = now;
     const sinceRefresh = now - this.lastRefreshAt;
     this.lastRefreshAt = now;
     if (sinceRefresh > 4 && sinceRefresh < 40) this.refreshMs += (sinceRefresh - this.refreshMs) * 0.05;
     this.slew(now);
-    const oldest = this.queue[0];
-    if (!oldest) return null;
+    if (this.qSize === 0) {
+      this.overdueStreak = 0;
+      return null;
+    }
+
+    const oldestTs = this.qTs[this.qHead]!;
     // The clock jumped while pictures were waiting. Start again from the first one: decoding goes on only when
     // pictures leave this queue, so waiting for a new one to set the clock could wait forever.
-    if (this.offset === null || oldest.ts + this.offset - now > RESYNC_MS) this.offset = now - oldest.ts;
+    if (this.offset === null || oldestTs + this.offset - now > RESYNC_MS) this.offset = now - oldestTs;
 
     // Two frames due at once are drawn on two refreshes. Only when a third one is due does the first lose its turn.
-    while (this.queue.length > 1 && now - this.queue[1]!.ts - this.offset > this.refreshMs) {
-      skip(this.queue.shift()!.frame);
+    while (
+      this.qSize > 1 &&
+      now - this.qTs[(this.qHead + 1) & this.qMask]! - this.offset > this.refreshMs
+    ) {
+      const skipped = this.qFrames[this.qHead]!;
+      this.qFrames[this.qHead] = undefined;
+      this.qHead = (this.qHead + 1) & this.qMask;
+      this.qSize--;
+      this.overdueStreak = 0;
+      skip(skipped);
     }
-    const head = this.queue[0];
-    if (!head || now - head.ts - this.offset < -this.refreshMs / 2) return null;
-    this.queue.shift();
-    return head.frame;
+
+    // On a clean or touch-boosted link, unlatch if the queue stays persistently 1 refresh behind live.
+    if (
+      this.effectiveTarget(now) < 5 &&
+      this.qSize > 1 &&
+      now - this.qTs[(this.qHead + 1) & this.qMask]! - this.offset > this.refreshMs * 0.5
+    ) {
+      this.overdueStreak++;
+      if (this.overdueStreak >= UNLATCH_STREAK) {
+        const skipped = this.qFrames[this.qHead]!;
+        this.qFrames[this.qHead] = undefined;
+        this.qHead = (this.qHead + 1) & this.qMask;
+        this.qSize--;
+        this.overdueStreak = 0;
+        skip(skipped);
+      }
+    } else {
+      this.overdueStreak = 0;
+    }
+
+    if (this.qSize === 0 || now - this.qTs[this.qHead]! - this.offset < -this.refreshMs * 0.5) {
+      return null;
+    }
+    const frame = this.qFrames[this.qHead]!;
+    this.qFrames[this.qHead] = undefined;
+    this.qHead = (this.qHead + 1) & this.qMask;
+    this.qSize--;
+    return frame;
   }
 
   /** Empties the queue except for the newest [keep] frames. */
   drop(keep: number, skip: (frame: T) => void): void {
-    while (this.queue.length > keep) skip(this.queue.shift()!.frame);
+    let dropped = false;
+    while (this.qSize > keep) {
+      const frame = this.qFrames[this.qHead]!;
+      this.qFrames[this.qHead] = undefined;
+      this.qHead = (this.qHead + 1) & this.qMask;
+      this.qSize--;
+      dropped = true;
+      skip(frame);
+    }
+    if (dropped) {
+      // Discarded frames jumped playback forward in media time; re-anchor offset cleanly on next push/draw.
+      this.offset = null;
+      this.overdueStreak = 0;
+    }
   }
 
   reset(): void {
-    this.queue.length = 0;
-    this.arrivals.length = 0;
+    for (let i = 0; i < this.qSize; i++) {
+      this.qFrames[(this.qHead + i) & this.qMask] = undefined;
+    }
+    this.qHead = 0;
+    this.qSize = 0;
+    this.arrHead = 0;
+    this.arrSize = 0;
+    this.minHead = 0;
+    this.minTail = 0;
+    this.hist.fill(0);
+    this.hasLast = false;
+    this.lastLate = 0;
+    this.fastest = 0;
     this.offset = null;
+    this.wanted = 0;
     this.target = 0;
+    this.overdueStreak = 0;
+    this.lastTouchAt = Number.NEGATIVE_INFINITY;
+    this.lastNow = 0;
+  }
+
+  private effectiveTarget(now: number): number {
+    return now - this.lastTouchAt < TOUCH_BOOST_MS ? 0 : this.target;
+  }
+
+  private growQueue(): void {
+    const oldCap = this.qFrames.length;
+    const newCap = oldCap * 2;
+    const nextFrames = new Array<T | undefined>(newCap);
+    const nextTs = new Float64Array(newCap);
+    for (let i = 0; i < this.qSize; i++) {
+      const idx = (this.qHead + i) & this.qMask;
+      nextFrames[i] = this.qFrames[idx];
+      nextTs[i] = this.qTs[idx]!;
+    }
+    this.qFrames = nextFrames;
+    this.qTs = nextTs;
+    this.qHead = 0;
+    this.qMask = newCap - 1;
   }
 
   private slew(now: number): void {
     const elapsed = now - this.lastSlewAt;
     this.lastSlewAt = now;
-    if (this.offset === null) return;
+    if (this.hasLast) {
+      this.wanted = this.fastest + this.effectiveTarget(now);
+    }
+    if (this.offset === null || elapsed <= 0) return;
     const behind = this.offset - this.wanted;
     if (behind > 0) {
-      const speed = Math.max(CATCH_UP_MIN, Math.min(1, behind / CATCH_UP_FULL_AT_MS) * CATCH_UP_MAX);
+      let speed: number;
+      if (behind <= CATCH_UP_GENTLE_END_MS) {
+        speed = CATCH_UP_GENTLE;
+      } else if (behind <= CATCH_UP_CRISP_END_MS) {
+        const frac = (behind - CATCH_UP_GENTLE_END_MS) / (CATCH_UP_CRISP_END_MS - CATCH_UP_GENTLE_END_MS);
+        speed = CATCH_UP_GENTLE + frac * (CATCH_UP_CRISP_MAX - CATCH_UP_GENTLE);
+      } else {
+        const frac = Math.min(1, (behind - CATCH_UP_CRISP_END_MS) / CATCH_UP_STALL_SPAN_MS);
+        speed = CATCH_UP_CRISP_MAX + frac * (CATCH_UP_STALL_MAX - CATCH_UP_CRISP_MAX);
+      }
       this.offset -= Math.min(behind, elapsed * speed);
     } else {
       this.offset += Math.min(-behind, elapsed * SLOW_DOWN);

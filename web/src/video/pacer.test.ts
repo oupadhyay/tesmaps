@@ -69,6 +69,64 @@ describe("FramePacer", () => {
     pacer.push("new", 3, 30);
     expect(pacer.next(37, () => {})).toBe("new");
   });
+
+  it("biases target delay to 0ms during active touch boost and restores it after 500ms", () => {
+    const pacer = new FramePacer<number>();
+    // Establish ~17ms jitter with alternating arrival pairs.
+    for (let i = 0; i < 40; i++) {
+      const ts = i * REFRESH;
+      const at = ts + 5 + (i % 2 === 0 ? REFRESH : 0);
+      pacer.onArrival(ts, at);
+    }
+    const baseTarget = pacer.targetDelayMs;
+    expect(baseTarget).toBeGreaterThanOrEqual(14);
+
+    // Touch notification biases target delay immediately to 0ms.
+    const touchAt = 40 * REFRESH + 5;
+    pacer.notifyTouch(touchAt);
+    expect(pacer.targetDelayMs).toBe(0);
+
+    // Within 500ms of touch, target remains 0ms.
+    pacer.onArrival(41 * REFRESH, touchAt + 200);
+    expect(pacer.targetDelayMs).toBe(0);
+
+    // Past 500ms after touch, target restores smoothly.
+    pacer.onArrival(80 * REFRESH, touchAt + 600);
+    expect(pacer.targetDelayMs).toBeGreaterThan(0);
+  });
+
+  it("recovers quickly back to 0ms target delay after a transient jitter spike", () => {
+    const pacer = new FramePacer<number>();
+    // Brief jitter spike for 0.5s, then 3s of steady arrivals.
+    for (let i = 0; i < 30; i++) {
+      const ts = i * REFRESH;
+      pacer.onArrival(ts, ts + 5 + (i % 3 === 0 ? 30 : 0));
+    }
+    expect(pacer.targetDelayMs).toBeGreaterThan(10);
+
+    for (let i = 30; i < 210; i++) {
+      const ts = i * REFRESH;
+      pacer.onArrival(ts, ts + 5);
+    }
+    expect(pacer.targetDelayMs).toBe(0);
+  });
+
+  it("grows its internal ring queue cleanly past initial capacity while preserving FIFO order", () => {
+    const pacer = new FramePacer<number>();
+    for (let i = 0; i < 80; i++) {
+      pacer.onArrival(i * REFRESH, i * REFRESH + 5);
+      pacer.push(i, i * REFRESH, i * REFRESH + 5);
+    }
+    expect(pacer.depth).toBe(80);
+    const dropped: number[] = [];
+    pacer.drop(2, (f) => dropped.push(f));
+    expect(dropped).toHaveLength(78);
+    expect(dropped[0]).toBe(0);
+    expect(dropped[77]).toBe(77);
+    expect(pacer.depth).toBe(2);
+    expect(pacer.next(80 * REFRESH + 5, () => {})).toBe(78);
+    expect(pacer.next(81 * REFRESH + 5, () => {})).toBe(79);
+  });
 });
 
 describe("replay of a car-like link", () => {

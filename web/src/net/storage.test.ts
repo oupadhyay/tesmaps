@@ -70,4 +70,15 @@ describe("settings persistence and URL fragment overrides", () => {
     expect(withoutCode("#code=TESMAPS1")).toBe("");
     expect(withoutCode("#secret=TESMAPS1&code=X")).toBe("");
   });
+
+  it("persists and parses the 720p30 thermal preset", () => {
+    const storage = makeMemoryStorage();
+    const parsed = parseFragmentOverrides("#video=720p30");
+    expect(parsed.videoPreset).toBe("720p30");
+
+    const loaded = loadSettings(storage, "#video=720p30");
+    expect(loaded.settings.videoPreset).toBe("720p30");
+    saveSettings(storage, loaded.settings);
+    expect(loadSettings(storage, "").settings.videoPreset).toBe("720p30");
+  });
 });

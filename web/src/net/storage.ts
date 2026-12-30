@@ -1,5 +1,5 @@
 import { normalizeSecret, parseIpv4 } from "../crypto/cert.ts";
-import type { AudioMode, ThemeMode, VideoPreset } from "../protocol/wire.ts";
+import { isVideoPreset, type AudioMode, type ThemeMode, type VideoPreset } from "../protocol/wire.ts";
 
 export const DEFAULT_HOST = "169.254.77.1";
 export const DEFAULT_PORT = 4433;
@@ -94,7 +94,7 @@ export function parseFragmentOverrides(hash: string): FragmentOverrides {
   }
 
   const rawVideo = params.get("video");
-  if (rawVideo === "1080p60" || rawVideo === "720p60") {
+  if (isVideoPreset(rawVideo)) {
     out.videoPreset = rawVideo;
   }
 
@@ -146,7 +146,7 @@ export function loadSettings(
         if (parsed.audioMode === "hfp" || parsed.audioMode === "web" || parsed.audioMode === "bt") {
           base.audioMode = parsed.audioMode;
         }
-        if (parsed.videoPreset === "1080p60" || parsed.videoPreset === "720p60") {
+        if (isVideoPreset(parsed.videoPreset)) {
           base.videoPreset = parsed.videoPreset;
         }
         if (parsed.theme === "dark" || parsed.theme === "light") {

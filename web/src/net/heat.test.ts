@@ -6,6 +6,7 @@ it("offers 720p once for each new level of heat", () => {
   const at = (thermal: number) => offer.shouldOffer(thermal, "1080p60");
   expect([0, 1, 1, 0, 1, 2, 2].map(at)).toEqual([false, true, false, false, false, true, false]);
   expect(new HeatOffer().shouldOffer(3, "720p60")).toBe(false);
+  expect(new HeatOffer().shouldOffer(3, "720p30")).toBe(false);
 });
 
 it("offers again on the next trip, although the car kept the page open", () => {

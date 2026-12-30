@@ -14,7 +14,7 @@ export class HeatOffer {
   /** [thermal] is Android's status: 0 is cool, 1 light throttling, 2 moderate. */
   shouldOffer(thermal: number, preset: VideoPreset, nowMs = Date.now()): boolean {
     if (nowMs - this.offeredMs > FORGET_MS) this.offeredAt = 0;
-    if (preset === "720p60" || thermal <= this.offeredAt) return false;
+    if (preset !== "1080p60" || thermal <= this.offeredAt) return false;
     this.offeredAt = thermal;
     this.offeredMs = nowMs;
     return true;

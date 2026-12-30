@@ -1,3 +1,5 @@
+/** WebCodecs H.264 decode pipeline, adaptive burst drain, and cached-state WebGL2 / Canvas2D renderer. */
+
 import type { VideoPacket } from "../protocol/wire.ts";
 import { FramePacer } from "./pacer.ts";
 import { SmoothnessMeter } from "./smoothness.ts";
@@ -28,6 +30,7 @@ export interface VideoStatsSnapshot {
 export interface VideoDecoderCallbacks {
   onRequestIdr: (reason: string) => void;
   onFirstFrame?: (width: number, height: number) => void;
+  onVideoResize?: (width: number, height: number) => void;
   onError?: (message: string) => void;
 }
 
@@ -77,8 +80,17 @@ export const MAX_ENCODED_QUEUE = 90;
 const MAX_DECODED = 6;
 /** Some decoders give out their first picture only after several frames. */
 const MAX_IN_DECODER = 16;
+/**
+ * When a real Wi-Fi burst backs up undecoded frames, drop superseded decoded pictures from the pacer so the
+ * hardware decoder keeps draining at full speed instead of filling MAX_ENCODED_QUEUE and triggering an IDR restart.
+ */
+const BURST_DRAIN_ENTER_ENCODED = 18;
+/** A visible 60/30 Hz page completes rAF well within 100ms; longer means the tab is hidden/throttled. */
+const DRAWING_ACTIVE_MS = 100;
 /** The browser stops drawing hidden pages. Keep decoding, but hold only the newest picture. */
 const NOT_DRAWING_MS = 500;
+/** Initial ring-buffer capacity for encoded chunks (power of two >= MAX_ENCODED_QUEUE). */
+const INITIAL_ENCODED_CAP = 128;
 
 /** Why a received frame was never drawn. */
 export type DropReason = "catch_up" | "hidden" | "backlog" | "waiting_for_keyframe" | "decoder";
@@ -93,13 +105,36 @@ export function isWebCodecsSupported(): boolean {
 /** H.264 baseline 3.1, used when the stream does not say, or when the browser refuses what it says. */
 export const FALLBACK_CODEC = "avc1.42E01F";
 
-/** Builds the codec string from the first SPS in an Annex-B buffer, or returns null if it has none. */
+const HEX2: readonly string[] = Array.from({ length: 256 }, (_, i) =>
+  i.toString(16).padStart(2, "0").toUpperCase()
+);
+
+/**
+ * Builds the codec string from the first SPS in an Annex-B buffer, or returns null if it has none.
+ * Uses 3-byte skip scanning and exits immediately at the first VCL slice NALU (types 1..5).
+ */
 export function codecFromSps(data: Uint8Array): string | null {
-  for (let i = 0; i + 6 < data.length; i++) {
-    if (data[i] !== 0 || data[i + 1] !== 0 || data[i + 2] !== 1 || (data[i + 3]! & 0x1f) !== 7) continue;
-    // Profile, constraint flags and level are the first three bytes of the SPS.
-    const bytes = data.subarray(i + 4, i + 7);
-    return `avc1.${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("").toUpperCase()}`;
+  const end = data.length - 6;
+  for (let i = 0; i < end; ) {
+    const b2 = data[i + 2]!;
+    if (b2 > 1) {
+      i += 3;
+      continue;
+    }
+    if (b2 === 0) {
+      i += data[i + 1] === 0 ? 1 : 2;
+      continue;
+    }
+    if (data[i] === 0 && data[i + 1] === 0) {
+      const naluType = data[i + 3]! & 0x1f;
+      if (naluType === 7) {
+        return `avc1.${HEX2[data[i + 4]!]!}${HEX2[data[i + 5]!]!}${HEX2[data[i + 6]!]!}`;
+      }
+      if (naluType >= 1 && naluType <= 5) {
+        return null;
+      }
+    }
+    i += 3;
   }
   return null;
 }
@@ -118,14 +153,34 @@ export class VideoPipeline {
   private renderer: VideoRendererKind = "none";
   private contextLost = false;
 
-  private readonly encoded: EncodedVideoChunk[] = [];
+  /** Cached WebGL2 viewport/uniform state to avoid redundant GL calls per frame. */
+  private glStateValid = false;
+  private lastGlCw = -1;
+  private lastGlCh = -1;
+  private lastGlShownW = -1;
+  private lastGlShownH = -1;
+  private lastGlFw = -1;
+  private lastGlFh = -1;
+  private lastGlFullCanvas = false;
+
+  /** Cached CSS display rect invalidated on ResizeObserver / window.resize / video dimension change. */
+  private cachedDisplayRect: DisplayRect | null = null;
+
+  /** Ring buffer for undecoded EncodedVideoChunks (O(1) push/shift). */
+  private encodedBuf: (EncodedVideoChunk | undefined)[] = new Array(INITIAL_ENCODED_CAP);
+  private encodedHead = 0;
+  private encodedCount = 0;
+  private encodedMask = INITIAL_ENCODED_CAP - 1;
+
   /** Frames given to the decoder that have not come out yet. */
   private inDecoder = 0;
+  private burstDraining = false;
   private readonly pacer = new FramePacer<VideoFrame>();
   readonly smoothness = new SmoothnessMeter();
   private rafRequestedAt = 0;
   private rafId: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private windowResizeBound = false;
 
   private codec = FALLBACK_CODEC;
   /** The browser failed with this one before it gave out a picture. */
@@ -161,11 +216,16 @@ export class VideoPipeline {
   private readonly onContextLost = (ev: Event) => {
     ev.preventDefault();
     this.contextLost = true;
+    this.glStateValid = false;
   };
 
   private readonly onContextRestored = () => {
     this.contextLost = false;
     this.initWebGL2Resources();
+  };
+
+  private readonly onWindowResize = () => {
+    this.syncBackingStore();
   };
 
   constructor(canvas: HTMLCanvasElement, callbacks: VideoDecoderCallbacks) {
@@ -178,8 +238,22 @@ export class VideoPipeline {
       this.resizeObserver = new ResizeObserver(() => this.syncBackingStore());
       this.resizeObserver.observe(this.canvas);
     }
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", this.onWindowResize);
+      this.windowResizeBound = true;
+    }
     this.canvas.addEventListener("webglcontextlost", this.onContextLost);
     this.canvas.addEventListener("webglcontextrestored", this.onContextRestored);
+  }
+
+  /** Biases frame pacing toward minimum latency during active user touch interaction. */
+  notifyTouch(now = performance.now()): void {
+    this.pacer.notifyTouch(now);
+  }
+
+  /** Clears the cached CSS display rect (called automatically on resize / dimension changes). */
+  invalidateDisplayRect(): void {
+    this.cachedDisplayRect = null;
   }
 
   private initRenderer(): void {
@@ -242,14 +316,18 @@ export class VideoPipeline {
       return false;
     }
 
+    // Bind invariant WebGL2 pipeline state once so per-frame draw only uploads & draws.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.clearColor(0, 0, 0, 1);
+    gl.useProgram(prog);
+    gl.bindVertexArray(vao);
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.bindTexture(gl.TEXTURE_2D, null);
 
-    gl.useProgram(prog);
     const loc = gl.getUniformLocation(prog, "uTex");
     if (loc) gl.uniform1i(loc, 0);
 
@@ -257,11 +335,24 @@ export class VideoPipeline {
     this.glProgram = prog;
     this.glVao = vao;
     this.glTexture = tex;
+    this.invalidateGlGeometry();
     this.clearCanvas();
     return true;
   }
 
+  private invalidateGlGeometry(): void {
+    this.glStateValid = false;
+    this.lastGlCw = -1;
+    this.lastGlCh = -1;
+    this.lastGlShownW = -1;
+    this.lastGlShownH = -1;
+    this.lastGlFw = -1;
+    this.lastGlFh = -1;
+    this.lastGlFullCanvas = false;
+  }
+
   syncBackingStore(): void {
+    this.cachedDisplayRect = null;
     const dpr = Math.max(1, window.devicePixelRatio || 1);
     const cssW = Math.max(1, this.canvas.clientWidth || window.innerWidth);
     const cssH = Math.max(1, this.canvas.clientHeight || window.innerHeight);
@@ -270,6 +361,7 @@ export class VideoPipeline {
     if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
       this.canvas.width = targetW;
       this.canvas.height = targetH;
+      this.invalidateGlGeometry();
       if (!this.hasActiveFrame) {
         this.clearCanvas();
       }
@@ -346,7 +438,10 @@ export class VideoPipeline {
       return;
     }
 
-    this.smoothness.onArrival(pkt.seq, Number(pkt.timestampUs) / 1000, performance.now());
+    const now = performance.now();
+    const tsMs = pkt.timestampMs ?? Number(pkt.timestampUs) * 0.001;
+    const tsUs = pkt.timestampMs !== undefined ? Math.round(pkt.timestampMs * 1000) : Number(pkt.timestampUs);
+    this.smoothness.onArrival(pkt.seq, tsMs, now);
 
     const ownSps = pkt.isKeyframe ? codecFromSps(pkt.data) : null;
     const codec = ownSps ?? (pkt.isKeyframe && this.cachedSpsPps ? codecFromSps(this.cachedSpsPps) : null);
@@ -361,7 +456,7 @@ export class VideoPipeline {
       return;
     }
 
-    if (!pkt.isKeyframe && this.encoded.length >= MAX_ENCODED_QUEUE) {
+    if (!pkt.isKeyframe && this.encodedCount >= MAX_ENCODED_QUEUE) {
       this.drops.backlog++;
       this.waitingForKeyframe = true;
       this.requestIdrThrottled("decode_queue_overflow");
@@ -370,8 +465,8 @@ export class VideoPipeline {
 
     if (this.waitingForKeyframe) {
       // The frames from before the gap would leave no room for the ones after this keyframe.
-      this.drops.backlog += this.encoded.length;
-      this.encoded.length = 0;
+      this.drops.backlog += this.encodedCount;
+      this.clearEncodedQueue();
     }
 
     let payload = pkt.data;
@@ -382,12 +477,12 @@ export class VideoPipeline {
       payload = merged;
     }
 
-    this.pacer.onArrival(Number(pkt.timestampUs) / 1000, performance.now());
+    this.pacer.onArrival(tsMs, now);
     try {
-      this.encoded.push(
+      this.pushEncoded(
         new EncodedVideoChunk({
           type: pkt.isKeyframe ? "key" : "delta",
-          timestamp: Number(pkt.timestampUs),
+          timestamp: tsUs,
           data: payload
         })
       );
@@ -396,15 +491,70 @@ export class VideoPipeline {
       return;
     }
     if (pkt.isKeyframe) this.waitingForKeyframe = false;
-    this.feedDecoder();
+    this.feedDecoder(now);
+  }
+
+  private pushEncoded(chunk: EncodedVideoChunk): void {
+    if (this.encodedCount === this.encodedBuf.length) {
+      const oldCap = this.encodedBuf.length;
+      const newCap = oldCap * 2;
+      const next = new Array<EncodedVideoChunk | undefined>(newCap);
+      for (let i = 0; i < this.encodedCount; i++) {
+        next[i] = this.encodedBuf[(this.encodedHead + i) & this.encodedMask];
+      }
+      this.encodedBuf = next;
+      this.encodedHead = 0;
+      this.encodedMask = newCap - 1;
+    }
+    this.encodedBuf[(this.encodedHead + this.encodedCount) & this.encodedMask] = chunk;
+    this.encodedCount++;
+  }
+
+  private shiftEncoded(): EncodedVideoChunk {
+    const chunk = this.encodedBuf[this.encodedHead]!;
+    this.encodedBuf[this.encodedHead] = undefined;
+    this.encodedHead = (this.encodedHead + 1) & this.encodedMask;
+    this.encodedCount--;
+    return chunk;
+  }
+
+  private clearEncodedQueue(): void {
+    for (let i = 0; i < this.encodedCount; i++) {
+      this.encodedBuf[(this.encodedHead + i) & this.encodedMask] = undefined;
+    }
+    this.encodedHead = 0;
+    this.encodedCount = 0;
+  }
+
+  /**
+   * When a severe Wi-Fi burst backs up undecoded chunks while the page is actively drawing,
+   * drop superseded decoded pictures from the pacer with hysteresis so the hardware decoder drains
+   * the entire burst at full speed instead of filling MAX_ENCODED_QUEUE and triggering an IDR restart.
+   */
+  private drainPacerForBurst(now: number): void {
+    const isDrawing = this.rafId === null || now - this.rafRequestedAt <= DRAWING_ACTIVE_MS;
+    if (!isDrawing) {
+      this.burstDraining = false;
+      return;
+    }
+    if (this.encodedCount >= BURST_DRAIN_ENTER_ENCODED) {
+      this.burstDraining = true;
+    } else if (this.encodedCount === 0 && this.inDecoder <= 1) {
+      this.burstDraining = false;
+    }
+    if (this.burstDraining && this.pacer.depth > 1) {
+      this.pacer.drop(1, (old) => this.skipFrame(old, "catch_up"));
+    }
   }
 
   /** Gives the decoder as many frames as its picture pool can hold. Runs again whenever a picture is done. */
-  private feedDecoder(): void {
-    while (this.encoded.length > 0 && this.decoder?.state === "configured") {
-      const limit = this.pacer.depth === 0 ? MAX_IN_DECODER : MAX_DECODED;
+  private feedDecoder(now = performance.now()): void {
+    this.drainPacerForBurst(now);
+    while (this.encodedCount > 0 && this.decoder?.state === "configured") {
+      // Only allow the larger priming window before the decoder produces its first picture.
+      const limit = !this.decodedAny ? MAX_IN_DECODER : MAX_DECODED;
       if (this.pacer.depth + this.inDecoder >= limit) return;
-      const chunk = this.encoded.shift()!;
+      const chunk = this.shiftEncoded();
       try {
         this.decoder.decode(chunk);
         this.inDecoder++;
@@ -423,20 +573,23 @@ export class VideoPipeline {
   }
 
   private dropEncoded(): void {
-    this.drops.decoder += this.encoded.length;
-    this.encoded.length = 0;
+    this.drops.decoder += this.encodedCount;
+    this.clearEncodedQueue();
   }
 
   private handleDecodedFrame(frame: VideoFrame): void {
     const now = performance.now();
     this.inDecoder = Math.max(0, this.inDecoder - 1);
     this.decodedAny = true;
-    this.pacer.push(frame, frame.timestamp / 1000, now);
+    this.pacer.push(frame, frame.timestamp * 0.001, now);
     if (this.rafId !== null && now - this.rafRequestedAt > NOT_DRAWING_MS) {
+      this.burstDraining = false;
       this.pacer.drop(1, (old) => this.skipFrame(old, "hidden"));
+    } else {
+      this.drainPacerForBurst(now);
     }
     this.scheduleRender();
-    this.feedDecoder();
+    this.feedDecoder(now);
   }
 
   private skipFrame(frame: VideoFrame, reason: DropReason): void {
@@ -449,9 +602,10 @@ export class VideoPipeline {
     this.rafRequestedAt = performance.now();
     this.rafId = window.requestAnimationFrame(() => {
       this.rafId = null;
-      const frame = this.pacer.next(performance.now(), (old) => this.skipFrame(old, "catch_up"));
+      const now = performance.now();
+      const frame = this.pacer.next(now, (old) => this.skipFrame(old, "catch_up"));
       if (frame) this.renderFrame(frame);
-      this.feedDecoder();
+      this.feedDecoder(now);
       this.scheduleRender();
     });
   }
@@ -461,44 +615,82 @@ export class VideoPipeline {
       const fw = frame.displayWidth || frame.codedWidth || this.pictureWidth;
       const fh = frame.displayHeight || frame.codedHeight || this.pictureHeight;
       // Android Auto's picture can be smaller than the video. It is centered, with black margins around it.
-      const hasMargins = this.pictureWidth > 0 && this.pictureWidth <= fw && this.pictureHeight > 0 && this.pictureHeight <= fh;
+      const hasMargins =
+        this.pictureWidth > 0 &&
+        this.pictureWidth <= fw &&
+        this.pictureHeight > 0 &&
+        this.pictureHeight <= fh;
       const shownW = hasMargins ? this.pictureWidth : fw;
       const shownH = hasMargins ? this.pictureHeight : fh;
-      this.videoWidth = shownW;
-      this.videoHeight = shownH;
+      const dimsChanged = shownW !== this.videoWidth || shownH !== this.videoHeight;
+      if (dimsChanged) {
+        this.videoWidth = shownW;
+        this.videoHeight = shownH;
+        this.cachedDisplayRect = null;
+      }
 
-      this.syncBackingStore();
+      // Backing store is maintained by ResizeObserver / window.resize; avoid 60Hz layout reflows here.
+      if (this.canvas.width === 0 || this.canvas.height === 0) {
+        this.syncBackingStore();
+      }
       const cw = this.canvas.width;
       const ch = this.canvas.height;
-      const vp = computeAspectFitViewport(cw, ch, shownW, shownH);
 
       if (this.renderer === "webgl2" && this.gl && this.glProgram && this.glVao && this.glTexture && !this.contextLost) {
         const gl = this.gl;
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        gl.viewport(0, 0, cw, ch);
-        gl.clearColor(0, 0, 0, 1);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-
-        gl.viewport(vp.x, ch - vp.y - vp.height, vp.width, vp.height);
-        gl.useProgram(this.glProgram);
-        gl.uniform2f(this.glShown, shownW / fw, shownH / fh);
-        gl.bindVertexArray(this.glVao);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this.glTexture);
+        if (
+          !this.glStateValid ||
+          cw !== this.lastGlCw ||
+          ch !== this.lastGlCh ||
+          shownW !== this.lastGlShownW ||
+          shownH !== this.lastGlShownH ||
+          fw !== this.lastGlFw ||
+          fh !== this.lastGlFh
+        ) {
+          const vp = computeAspectFitViewport(cw, ch, shownW, shownH);
+          this.lastGlCw = cw;
+          this.lastGlCh = ch;
+          this.lastGlShownW = shownW;
+          this.lastGlShownH = shownH;
+          this.lastGlFw = fw;
+          this.lastGlFh = fh;
+          this.lastGlFullCanvas = vp.x === 0 && vp.y === 0 && vp.width === cw && vp.height === ch;
+          this.glStateValid = true;
+          gl.viewport(vp.x, ch - vp.y - vp.height, vp.width, vp.height);
+          gl.uniform2f(this.glShown, shownW / fw, shownH / fh);
+        }
+        if (!this.lastGlFullCanvas) {
+          gl.clear(gl.COLOR_BUFFER_BIT);
+        }
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       } else if (this.ctx2d) {
-        this.ctx2d.fillStyle = "#000000";
-        this.ctx2d.fillRect(0, 0, cw, ch);
-        this.ctx2d.drawImage(frame, (fw - shownW) / 2, (fh - shownH) / 2, shownW, shownH, vp.x, vp.y, vp.width, vp.height);
+        const vp = computeAspectFitViewport(cw, ch, shownW, shownH);
+        if (!(vp.x === 0 && vp.y === 0 && vp.width === cw && vp.height === ch)) {
+          this.ctx2d.fillStyle = "#000000";
+          this.ctx2d.fillRect(0, 0, cw, ch);
+        }
+        this.ctx2d.drawImage(
+          frame,
+          (fw - shownW) / 2,
+          (fh - shownH) / 2,
+          shownW,
+          shownH,
+          vp.x,
+          vp.y,
+          vp.width,
+          vp.height
+        );
       }
 
       this.totalRenderedFrames++;
       this.renderWindowCount++;
-      this.smoothness.onDraw(frame.timestamp / 1000, performance.now());
+      this.smoothness.onDraw(frame.timestamp * 0.001, performance.now());
       if (!this.hasActiveFrame) {
         this.hasActiveFrame = true;
         this.callbacks.onFirstFrame?.(this.videoWidth, this.videoHeight);
+      } else if (dimsChanged) {
+        this.callbacks.onVideoResize?.(this.videoWidth, this.videoHeight);
       }
     } finally {
       // Synchronous VideoFrame.close() immediately after draw to prevent decoder stalls
@@ -508,17 +700,22 @@ export class VideoPipeline {
 
   /** Return the exact CSS-pixel rectangle occupied by the aspect-fitted video inside the viewport. */
   getVideoDisplayRect(): DisplayRect {
+    if (this.cachedDisplayRect !== null) {
+      return this.cachedDisplayRect;
+    }
     const rect = this.canvas.getBoundingClientRect();
     if (this.videoWidth <= 0 || this.videoHeight <= 0 || rect.width <= 0 || rect.height <= 0) {
       return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
     }
     const vp = computeAspectFitViewport(rect.width, rect.height, this.videoWidth, this.videoHeight);
-    return {
+    const computed: DisplayRect = {
       left: rect.left + vp.x,
       top: rect.top + vp.y,
       width: vp.width,
       height: vp.height
     };
+    this.cachedDisplayRect = computed;
+    return computed;
   }
 
   reset(): void {
@@ -529,11 +726,13 @@ export class VideoPipeline {
     this.pacer.drop(0, (frame) => frame.close());
     this.pacer.reset();
     this.smoothness.reset();
-    this.encoded.length = 0;
+    this.clearEncodedQueue();
+    this.burstDraining = false;
     this.closeDecoderOnly();
     this.waitingForKeyframe = true;
     this.cachedSpsPps = null;
     this.hasActiveFrame = false;
+    this.cachedDisplayRect = null;
     this.rxWindowCount = 0;
     this.renderWindowCount = 0;
     this.rxFps = 0;
@@ -561,9 +760,14 @@ export class VideoPipeline {
       rxFps: this.rxFps,
       renderFps: this.renderFps,
       decodeQueueSize: this.decoder?.state === "configured" ? this.decoder.decodeQueueSize : 0,
-      droppedFrames: Object.values(this.drops).reduce((sum, n) => sum + n, 0),
+      droppedFrames:
+        this.drops.catch_up +
+        this.drops.hidden +
+        this.drops.backlog +
+        this.drops.waiting_for_keyframe +
+        this.drops.decoder,
       drops: { ...this.drops },
-      bufferedFrames: this.encoded.length + this.inDecoder + this.pacer.depth,
+      bufferedFrames: this.encodedCount + this.inDecoder + this.pacer.depth,
       bufferDelayMs: Math.round(this.pacer.delayMs),
       totalRxFrames: this.totalRxFrames,
       totalRenderedFrames: this.totalRenderedFrames,
@@ -576,6 +780,10 @@ export class VideoPipeline {
   destroy(): void {
     this.reset();
     this.resizeObserver?.disconnect();
+    if (this.windowResizeBound) {
+      window.removeEventListener("resize", this.onWindowResize);
+      this.windowResizeBound = false;
+    }
     this.canvas.removeEventListener("webglcontextlost", this.onContextLost);
     this.canvas.removeEventListener("webglcontextrestored", this.onContextRestored);
   }
@@ -599,6 +807,7 @@ export class VideoPipeline {
       this.gl.viewport(0, 0, this.canvas.width, this.canvas.height);
       this.gl.clearColor(0, 0, 0, 1);
       this.gl.clear(this.gl.COLOR_BUFFER_BIT);
+      this.invalidateGlGeometry();
     } else if (this.ctx2d) {
       this.ctx2d.fillStyle = "#000000";
       this.ctx2d.fillRect(0, 0, this.canvas.width, this.canvas.height);

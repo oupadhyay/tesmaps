@@ -21,9 +21,16 @@ declare global {
     readonly writable: WritableStream<Uint8Array>;
   }
 
+  interface WebTransportDatagramDuplexStream {
+    readonly readable: ReadableStream<Uint8Array>;
+    readonly writable: WritableStream<Uint8Array>;
+    readonly maxDatagramSize?: number;
+  }
+
   interface WebTransportInstance {
     readonly ready: Promise<void>;
     readonly closed: Promise<WebTransportCloseInfo>;
+    readonly datagrams?: WebTransportDatagramDuplexStream;
     readonly incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>;
     readonly incomingBidirectionalStreams: ReadableStream<WebTransportBidirectionalStream>;
     createBidirectionalStream(): Promise<WebTransportBidirectionalStream>;

@@ -10,6 +10,7 @@ import {
   encodeControlJson,
   encodeTouchFrame,
   encodeTouchPayload,
+  TOUCH_ACTION_MOVE,
   VIDEO_MAGIC,
   VideoStreamParser,
   type AudioPacket,
@@ -73,6 +74,7 @@ const WS_SILENCE_TIMEOUT_MS = 8000;
 /** "Another page took over", as a WebSocket close code. WebTransport sends a `replaced` message instead. */
 const WS_CLOSE_REPLACED = 4001;
 const JSON_OPEN_BRACE = 0x7b;
+const textEncoder = new TextEncoder();
 
 export function isWebTransportSupported(): boolean {
   return typeof globalThis.WebTransport === "function";
@@ -90,6 +92,7 @@ export class TesmapsTransport {
   private linkWatch: LinkWatch | null = null;
   private watchTimer: number | null = null;
   private controlWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  private datagramWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private writeChain: Promise<void> = Promise.resolve();
   private generation = 0;
   private autoReconnect = false;
@@ -165,7 +168,7 @@ export class TesmapsTransport {
   }
 
   sendJson(msg: ControlJsonMessage): boolean {
-    if (this.socket) return this.sendOnSocket(new TextEncoder().encode(JSON.stringify(msg)));
+    if (this.socket) return this.sendOnSocket(textEncoder.encode(JSON.stringify(msg)));
     if (!this.controlWriter) return false;
     const bytes = encodeControlJson(msg);
     this.enqueueControlWrite(bytes);
@@ -179,6 +182,22 @@ export class TesmapsTransport {
   ): boolean {
     if (pointers.length === 0) return false;
     if (this.socket) return this.sendOnSocket(encodeTouchPayload(action, actionIndex, pointers));
+    // Route high-frequency MOVE updates over unreliable WebTransport datagrams to avoid HoL blocking
+    // behind reliable control JSON/telemetry; keep DOWN/UP/PDOWN/PUP/CANCEL strictly reliable.
+    if (action === TOUCH_ACTION_MOVE && this.datagramWriter) {
+      const payload = encodeTouchPayload(action, actionIndex, pointers);
+      const maxSize = this.transport?.datagrams?.maxDatagramSize;
+      if (maxSize === undefined || payload.byteLength <= maxSize) {
+        const writer = this.datagramWriter;
+        const gen = this.generation;
+        void writer.write(payload).catch(() => {
+          if (gen === this.generation && this.datagramWriter === writer) {
+            this.releaseDatagramWriter();
+          }
+        });
+        return true;
+      }
+    }
     if (!this.controlWriter) return false;
     const bytes = encodeTouchFrame(action, actionIndex, pointers);
     this.enqueueControlWrite(bytes);
@@ -372,6 +391,13 @@ export class TesmapsTransport {
 
       this.clearConnectTimer();
       this.controlWriter = bidi.writable.getWriter();
+      if (wt.datagrams?.writable) {
+        try {
+          this.datagramWriter = wt.datagrams.writable.getWriter();
+        } catch {
+          this.datagramWriter = null;
+        }
+      }
       this.writeChain = Promise.resolve();
       this.reconnectAttempt = 0;
 
@@ -657,6 +683,7 @@ export class TesmapsTransport {
       this.socket.close();
       this.socket = null;
     }
+    this.releaseDatagramWriter();
     if (this.controlWriter) {
       try {
         this.controlWriter.releaseLock();
@@ -668,6 +695,17 @@ export class TesmapsTransport {
     if (this.transport) {
       safeCloseTransport(this.transport);
       this.transport = null;
+    }
+  }
+
+  private releaseDatagramWriter(): void {
+    if (this.datagramWriter) {
+      try {
+        this.datagramWriter.releaseLock();
+      } catch {
+        // Ignore
+      }
+      this.datagramWriter = null;
     }
   }
 

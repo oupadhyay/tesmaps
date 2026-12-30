@@ -17,8 +17,10 @@ import {
   encodeControlJson,
   encodeTouchFrame,
   encodeVideoStreamFrame,
+  isVideoPreset,
   TOUCH_ACTION_PDOWN,
   VIDEO_FLAG_KEYFRAME,
+  videoPresetDimensions,
   VideoStreamParser
 } from "./wire.ts";
 
@@ -137,6 +139,68 @@ describe("Phase 0 wire protocol framing", () => {
     expect(pkt.timestampUs).toBe(1_234_567_890n);
     expect(pkt.width).toBe(1920);
     expect(pkt.height).toBe(1080);
+    expect(pkt.timestampMs).toBeCloseTo(1_234_567.89, 3);
     expect(Array.from(pkt.data)).toEqual(Array.from(nalu));
+  });
+
+  it("handles zero-copy fast path for back-to-back complete frames and 64-bit timestamps > 2^32", () => {
+    const nalu1 = Uint8Array.of(0, 0, 0, 1, 0x65, 0x11, 0x22);
+    const nalu2 = Uint8Array.of(0, 0, 0, 1, 0x41, 0x33, 0x44, 0x55);
+    const bigTs = 0x1_0000_0005_0000n; // > 2^32 to test high 32-bit word assembly
+    const f1 = encodeVideoStreamFrame({
+      flags: VIDEO_FLAG_KEYFRAME,
+      seq: 65535,
+      timestampUs: bigTs,
+      width: 1280,
+      height: 720,
+      data: nalu1
+    });
+    const f2 = encodeVideoStreamFrame({
+      flags: 0,
+      seq: 0,
+      timestampUs: bigTs + 33_333n,
+      width: 1280,
+      height: 720,
+      data: nalu2
+    });
+    const combined = new Uint8Array(f1.length + f2.length);
+    combined.set(f1, 0);
+    combined.set(f2, f1.length);
+
+    const parser = new VideoStreamParser();
+    const seen: { seq: number; tsUs: bigint; tsMs: number; bytes: number[] }[] = [];
+    parser.push(combined, (payload) => {
+      const pkt = decodeVideoPacket(payload);
+      seen.push({
+        seq: pkt.seq,
+        tsUs: pkt.timestampUs,
+        tsMs: pkt.timestampMs ?? -1,
+        bytes: Array.from(pkt.data)
+      });
+    });
+
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toEqual({
+      seq: 65535,
+      tsUs: bigTs,
+      tsMs: Number(bigTs) / 1000,
+      bytes: Array.from(nalu1)
+    });
+    expect(seen[1]).toEqual({
+      seq: 0,
+      tsUs: bigTs + 33_333n,
+      tsMs: Number(bigTs + 33_333n) / 1000,
+      bytes: Array.from(nalu2)
+    });
+  });
+
+  it("supports 1080p60, 720p60, and 720p30 video presets", () => {
+    expect(isVideoPreset("1080p60")).toBe(true);
+    expect(isVideoPreset("720p60")).toBe(true);
+    expect(isVideoPreset("720p30")).toBe(true);
+    expect(isVideoPreset("4k60")).toBe(false);
+    expect(videoPresetDimensions("1080p60")).toEqual({ width: 1920, height: 1080, fps: 60 });
+    expect(videoPresetDimensions("720p60")).toEqual({ width: 1280, height: 720, fps: 60 });
+    expect(videoPresetDimensions("720p30")).toEqual({ width: 1280, height: 720, fps: 30 });
   });
 });
