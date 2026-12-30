@@ -2,11 +2,13 @@
 # CPU per frame of the Rust server on the phone itself, old against new, in turns (ABBA...). Touches no app.
 #
 #   bash tools/perf/native-bench.sh <old bench for arm64> <new bench for arm64> [rounds] [bench options...]
-#   e.g. ... old new 3 --radio clean --seconds 30 --flow
+#   e.g. ... old new 5 --radio clean --seconds 30 --flow
 #
+# All threads stay on the three middle cores (4 to 6 on the Pixel 9), because the same work costs several times as much
+# time on a small core as on a big one. Even so, compare ranges: on a Mac, one binary against itself differed by 62%.
 # Build one with: cd native/tesmaps-wt && ANDROID_NDK_HOME=... cargo ndk -t arm64-v8a build --release -p tesmaps-wt-bench
 set -euo pipefail
-old="$1" new="$2" rounds="${3:-3}"
+old="$1" new="$2" rounds="${3:-5}"
 shift 3 2>/dev/null || shift $#
 [ $# -gt 0 ] || set -- --radio clean --seconds 30
 place=/data/local/tmp/tesmaps-bench
@@ -15,14 +17,15 @@ adb -d shell mkdir -p $place
 adb -d push "$old" $place/old >/dev/null
 adb -d push "$new" $place/new >/dev/null
 adb -d shell chmod 755 $place/old $place/new
+pin="taskset 70"
+adb -d shell "$pin true" </dev/null >/dev/null 2>&1 || { pin=""; echo "! cannot choose the cores on this phone: expect noise"; }
 out="$(cd "$(dirname "$0")/../.." && pwd)/.perf/native"
 mkdir -p "$out"
 file="$out/$(date +%Y%m%d-%H%M%S).jsonl"
 for round in $(seq "$rounds"); do
   [ $((round % 2)) = 1 ] && order="old new" || order="new old"
   for which in $order; do
-    # 'app' cores as a foreground service gets them, not the shell's own set.
-    line="$(adb -d shell "cd $place && ./$which run $* --seed $round" </dev/null | tail -1)"
+    line="$(adb -d shell "cd $place && $pin ./$which run $* --seed $round" </dev/null | tail -1)"
     echo "{\"which\":\"$which\",\"round\":$round,\"r\":$line}" >> "$file"
     printf .
   done

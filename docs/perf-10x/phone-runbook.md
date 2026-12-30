@@ -30,7 +30,7 @@ ended without a goodbye. To free it, stop and start the server in Android Auto.
 | 8 | `python3 tools/perf/aa-window.py steady --seconds 30 --version 6.1` | 1 min | Same. Then once more with `hold --seconds 1 --version 6.1` |
 | 9 | `python3 tools/perf/ab.py run wait` | 3 min | Tap **Start streaming** in tesmaps, source Android Auto |
 | 10 | `python3 tools/perf/ab.py run move still still move` | 12 min | Same. Base of all comparisons |
-| 11 | `bash tools/perf/native-bench.sh <old> <new> 3` | 4 min | No. Needs the arm64 benches of @native |
+| 11 | `bash tools/perf/native-bench.sh <old> <new> 5` | 6 min | No. Needs the arm64 benches of @native |
 | 12 | Install the new build, see [install.md](install.md) | 1 min | Go-ahead of the coordinator. Stop streaming first |
 | 13 | `python3 tools/perf/ab.py run move still still move` | 12 min | Tap **Start streaming**. Compare with step 10 |
 | 14 | `python3 tools/perf/ab.py run flow-off flow-on flow-on flow-off` | 12 min | No |
@@ -94,6 +94,17 @@ numbers to compare, not to foretell a drive.
 | The session ends | The script says after how long. The safety ACK of `AapSession` must come well before that |
 
 `pace` shows if ACKs at 30 per second give a steady 33 ms gap (`gap p50`, `gap p95`), and with `--power` what that saves.
+
+Android Auto on the phone with the new code on this Mac, before anything is installed. The app must be stopped and the
+head unit server started. Type `q` to end the runner, so that it says goodbye:
+
+```bash
+T=.perf/trees/<tree>     # python3 tools/perf/e2e.py build <worktree> makes it; the newest folder in .perf/trees
+adb -d forward tcp:5277 tcp:5277
+JAVA_HOME=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home JAVA_OPTS=-Djava.library.path=$T/out \
+  $T/tools/desktop-runner/build/install/desktop-runner/bin/desktop-runner --android-auto 5277 --web $T/web/dist --port 18530 --udp 18521   # and with --no-flow
+node tools/perf/car.mjs --url "http://localhost:18530/#code=TESMAPS1&host=127.0.0.1&port=18521" --move --seconds 60   # second terminal
+```
 
 ## Known about Android Auto, from others
 
