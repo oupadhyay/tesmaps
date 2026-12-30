@@ -53,12 +53,12 @@ def require_phone():
 
 
 def thermal():
-    """Status 0..6 and the temperatures now, from the part that the hardware reports (the cached part can be old)."""
+    """Status 0..6 and the temperatures now."""
     text = shell("dumpsys thermalservice")
-    status = int(re.search(r"Thermal Status: (\d)", text).group(1))
-    now = text.split("Current temperatures from HAL:")[-1].split("Current cooling")[0]
-    temps = {name: float(value) for value, name in re.findall(r"mValue=([-\d.]+), mType=-?\d+, mName=([\w-]+)", now)}
-    return {"status": status, "skin": temps.get("VIRTUAL-SKIN"), "battery": temps.get("battery"), "big": temps.get("BIG")}
+    # First the cached values, which can be old, then over them what the hardware reports now.
+    temps = {name: float(value) for value, name in re.findall(r"mValue=([-\d.]+), mType=-?\d+, mName=([\w-]+)", text.split("Temperature static")[0])}
+    return {"status": int(re.search(r"Thermal Status: (\d)", text).group(1)), "skin": temps.get("VIRTUAL-SKIN", 0.0),
+            "battery": temps.get("battery"), "big": temps.get("BIG")}
 
 
 def table(rows, head):

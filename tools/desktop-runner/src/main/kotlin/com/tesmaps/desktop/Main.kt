@@ -12,8 +12,8 @@ import com.tesmaps.net.WireFormat
 import java.io.DataInputStream
 import java.io.File
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.system.exitProcess
 
 private const val USAGE = """
@@ -36,6 +36,11 @@ Shows Android Auto (or a recorded clip) in a desktop browser, through the same c
   --no-flow        acknowledge each frame at once, so that Android Auto never waits for the link
   --max-fps <n>    pace Android Auto to this rate
 """
+
+private class Link(val sendVideo: (ByteArray, Boolean) -> Boolean, val sendControl: (ByteArray) -> Unit) {
+    /** Frames that the link accepted and has not reported yet. Android Auto gets each one back exactly once. */
+    val owed = AtomicInteger()
+}
 
 private interface Source {
     fun requestKeyframe()
@@ -72,60 +77,63 @@ fun main(args: Array<String>) {
     val bridge = WebTransportBridge()
     var udpServer = 0L
     lateinit var hub: WebSocketHub
-    fun sendControl(json: ByteArray) = if (udpPort != null) bridge.sendControl(udpServer, json) else hub.sendControl(json)
-
-    val connected = AtomicBoolean()
-    /** Frames that a link accepted and has not reported yet. Android Auto gets each one back exactly once. */
-    val owed = AtomicInteger()
+    val overUdp = Link(
+        sendVideo = { frame, isKeyframe -> bridge.sendVideo(udpServer, frame, isKeyframe) },
+        sendControl = { bridge.sendControl(udpServer, it) },
+    )
+    val overTcp = Link(sendVideo = { frame, isKeyframe -> hub.sendVideo(frame, isKeyframe) }, sendControl = { hub.sendControl(it) })
+    /** The link of the page, which moves to TCP by itself when UDP stays silent. As in the phone's service. */
+    val active = AtomicReference<Link?>()
     val lastSequence = AtomicInteger(-1)
-    val callback = object : WebTransportBridge.NativeCallback {
-            override fun onClientConnected(remoteAddr: String) {
-                println("browser connected: $remoteAddr")
-                source.onVideoDelivered(owed.getAndSet(0))
-                lastSequence.set(-1)
-                connected.set(true)
-                source.requestKeyframe()
-            }
 
-            override fun onClientDisconnected(reason: String) {
-                println("browser disconnected: $reason")
-                connected.set(false)
-                source.onVideoDelivered(owed.getAndSet(0))
-            }
+    fun callback(link: Link) = object : WebTransportBridge.NativeCallback {
+        override fun onClientConnected(remoteAddr: String) {
+            println("browser connected: $remoteAddr")
+            active.getAndSet(link)?.let { source.onVideoDelivered(it.owed.getAndSet(0)) }
+            lastSequence.set(-1)
+            source.requestKeyframe()
+        }
 
-            override fun onVideoDelivered(frames: Int) {
-                val credit = owed.getAndUpdate { (it - frames).coerceAtLeast(0) }.coerceAtMost(frames)
-                if (credit > 0) source.onVideoDelivered(credit)
-            }
+        override fun onClientDisconnected(reason: String) {
+            println("browser disconnected: $reason")
+            source.onVideoDelivered(link.owed.getAndSet(0))
+            // After a switch, the old link times out while the new one is already in use.
+            active.compareAndSet(link, null)
+        }
 
-            override fun onServerError(message: String) = println("server error: $message")
+        override fun onVideoDelivered(frames: Int) {
+            val credit = link.owed.getAndUpdate { (it - frames).coerceAtLeast(0) }.coerceAtMost(frames)
+            if (credit > 0) source.onVideoDelivered(credit)
+        }
 
-            override fun onControlMessage(jsonUtf8: ByteArray) {
-                when (val message = WireFormat.decodeControlMessage(jsonUtf8)) {
-                    is WireFormat.ControlMessage.Ping -> sendControl(
-                        WireFormat.encodeControlMessage(
-                            WireFormat.ControlMessage.Pong(
-                                message.ts,
-                                System.currentTimeMillis(),
-                                message.seq,
-                                videoSeq = lastSequence.get().takeIf { it >= 0 },
-                            ),
+        override fun onServerError(message: String) = println("server error: $message")
+
+        override fun onControlMessage(jsonUtf8: ByteArray) {
+            when (val message = WireFormat.decodeControlMessage(jsonUtf8)) {
+                is WireFormat.ControlMessage.Ping -> link.sendControl(
+                    WireFormat.encodeControlMessage(
+                        WireFormat.ControlMessage.Pong(
+                            message.ts,
+                            System.currentTimeMillis(),
+                            message.seq,
+                            videoSeq = lastSequence.get().takeIf { it >= 0 },
                         ),
-                    )
-                    is WireFormat.ControlMessage.IdrRequest -> source.requestKeyframe()
-                    is WireFormat.ControlMessage.Telemetry -> message.payload["mark"]?.let { println("mark $it") }
-                    is WireFormat.ControlMessage.Config, is WireFormat.ControlMessage.SmokeCmd -> println("page: ${jsonUtf8.decodeToString()}")
-                    else -> Unit
-                }
+                    ),
+                )
+                is WireFormat.ControlMessage.IdrRequest -> source.requestKeyframe()
+                is WireFormat.ControlMessage.Telemetry -> message.payload["mark"]?.let { println("mark $it") }
+                is WireFormat.ControlMessage.Config, is WireFormat.ControlMessage.SmokeCmd -> println("page: ${jsonUtf8.decodeToString()}")
+                else -> Unit
             }
+        }
 
-            override fun onTouchEvent(touchBytes: ByteArray) = source.touch(WireFormat.decodeTouchEvent(touchBytes))
+        override fun onTouchEvent(touchBytes: ByteArray) = source.touch(WireFormat.decodeTouchEvent(touchBytes))
     }
-    hub = WebSocketHub(callback, log = ::println) { WebSocketHub.authToken(secret) }
+    hub = WebSocketHub(callback(overTcp), log = ::println) { WebSocketHub.authToken(secret) }
 
     var lastDropRequest = 0L
     fun send(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean) {
-        if (!connected.get()) return source.onVideoDelivered(1)
+        val link = active.get() ?: return source.onVideoDelivered(1)
         val frame = WireFormat.encodeVideoFrame(
             flags = if (isKeyframe) WireFormat.FLAG_VIDEO_KEYFRAME else 0,
             seq = sequence.getAndIncrement() and 0xFFFF,
@@ -134,15 +142,14 @@ fun main(args: Array<String>) {
             height = config.height,
             payload = annexB,
         )
-        owed.incrementAndGet()
-        val accepted = if (udpPort != null) bridge.sendVideo(udpServer, frame, isKeyframe) else hub.sendVideo(frame, isKeyframe)
-        if (accepted) {
+        link.owed.incrementAndGet()
+        if (link.sendVideo(frame, isKeyframe)) {
             sent.incrementAndGet()
             lastSequence.set(WireFormat.videoSeq(frame))
         } else {
             dropped.incrementAndGet()
-            callback.onVideoDelivered(1)
-            // As the phone app: a refused frame makes the next ones useless until a keyframe.
+            if (link.owed.getAndUpdate { (it - 1).coerceAtLeast(0) } > 0) source.onVideoDelivered(1)
+            // A refused frame makes the next ones useless until a keyframe. The phone app asks for one just as often.
             val now = System.nanoTime() / 1_000_000
             if (now - lastDropRequest >= 500) {
                 lastDropRequest = now
@@ -177,7 +184,7 @@ fun main(args: Array<String>) {
     server.start(tls, "127.0.0.1", port)
     if (udpPort != null) {
         check(WebTransportBridge.isNativeLoaded) { "no Rust server: ${WebTransportBridge.nativeLoadError}" }
-        udpServer = bridge.start("127.0.0.1", udpPort, secret, address, callback)
+        udpServer = bridge.start("127.0.0.1", udpPort, secret, address, callback(overUdp))
         check(udpServer != 0L) { "the Rust server did not start on port $udpPort" }
     }
     val udpPart = if (udpPort != null) "&host=$address&port=$udpPort" else ""
@@ -193,7 +200,7 @@ fun main(args: Array<String>) {
         while (true) {
             val line = (readlnOrNull() ?: break).trim()
             if (line == "q") exitProcess(0)
-            if (line.startsWith("{")) sendControl(line.toByteArray())
+            if (line.startsWith("{")) active.get()?.sendControl(line.toByteArray())
         }
     }.apply { isDaemon = true }.start()
     while (done.count > 0) {

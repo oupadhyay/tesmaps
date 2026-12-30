@@ -61,6 +61,7 @@ With little time: 1, 2, 5, 10, 12, 13, 14, 15. Step 5 decides the design, 10 and
   state. A smaller change than that is noise.
 - Each step waits until the skin is within 1 °C of the first step's start and the thermal status is 0, at most 8 minutes.
 - 45 s to warm up, then 90 s of measuring. At 4 samples a second the ends of the window are off by at most 0.3%.
+- On the cable the phone never sleeps deeply, so `idle` here is more than in a pocket. It is only there to subtract.
 - Screen off, as on most of a drive (5 to 18% of the time on in three of the four drives).
 - Old against new build cannot be ABBA without installing four times. Use steps 10 and 13 on the same evening, and
   repeat 10 with the old APK if the result is close.

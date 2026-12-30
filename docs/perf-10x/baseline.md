@@ -11,8 +11,8 @@ command: `bash tools/perf/phone-logs.sh`, or `python3 tools/perf/drive-report.py
 | minutes with a car | 30.4 | 81.5 | 75.8 | 109 | 13.4 |
 | resolution (lines) | 1080 | 720/1080 | 720 | 720/1080 | 720 |
 | freezes per minute | - | 3.3 | 1.6 | 8.2 | 5.6 |
-| s without a new picture | 0 | 146 | 154 | 74.2 | 122 |
-| while Android Auto was sending | 0 | 120 | 106 | 47.0 | 101 |
+| s without a new picture | - | 146 | 154 | 74.2 | 122 |
+| while Android Auto was sending | - | 120 | 106 | 47.0 | 101 |
 | s disconnected, then back | 94.8 | 76.4 | 30.0 | 107 | 0.8 |
 | not drawn % | 12.6 | 4.7 | 3.0 | 1.6 | 11.8 |
 | RTT ms p50 | 9.7 | 15.6 | 11.5 | 14.9 | 21.9 |
@@ -28,7 +28,7 @@ command: `bash tools/perf/phone-logs.sh`, or `python3 tools/perf/drive-report.py
 | keyframes asked by the page | 45 | 129 | 109 | 62 | 141 |
 | Mbit/s median, picture moving | 4.8 | 6.7 | 6.2 | 1.6 | 3.2 |
 | app memory MB (PSS) | 95.5 | 95.3 | 87.2 | 75.9 | 148 |
-| battery % per hour, not charging | - | -4.1 | -4.4 | 5.3 | 4.4 |
+| battery % per hour (minutes on battery) | - | - | 18.3 (20) | 9.4 (71) | 4.4 (14) |
 | heat 0 (none): minutes | - | 9.4 | 4.6 | 2.9 | 0.0 |
 | heat 0 fps, moving, p50 / p90 | - | 58 / 59 | 58 / 59 | 59 / 59 | - |
 | heat 1 (light): minutes | - | 46.2 | 71.2 | 14.7 | 3.2 |
@@ -51,5 +51,5 @@ How to read it:
   in which Android Auto was sending.
 - **Heat**: the frame rate counts samples of 5 s with at least 15 fps, so that a still map does not lower it. At level 3
   it is 29 fps on every drive. At level 2 the drives differ: 58 fps on 12-26, but 26 and 40 fps on 12-28.
-- **Battery**: minus means that the level rose while Android reported no charging. A charger that is too slow is called
-  'not charging'. Only the two drives of 12-28 say something: 4 to 5% per hour, with part of the way on a charger.
+- **Battery**: only the stretches on battery count. Android calls a slow charger 'not charging', so a stretch in which
+  the level rose is left out. The best number is the 70 minutes of 12-28 without a charger.

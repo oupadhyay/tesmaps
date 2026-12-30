@@ -43,15 +43,19 @@ def read(path):
 
 def battery_per_hour(samples):
     """
-    Percent per hour over the time without a charger, None if that was under 10 minutes. Below zero, the level rose while
-    the app saw no charger: Android then calls a slow charger 'not charging'. Such a number says nothing.
+    Percent per hour over the stretches on battery and their minutes, None if they were under 10 minutes. A slow charger counts as 'not
+    charging' in Android, so a stretch in which the level rose was not on battery and is left out.
     """
-    used = seconds = 0
-    for a, b in zip(samples, samples[1:]):
-        if not a["batteryCharging"] and not b["batteryCharging"] and b["tsMs"] - a["tsMs"] < 60_000:
-            used += a["batteryPct"] - b["batteryPct"]
-            seconds += (b["tsMs"] - a["tsMs"]) / 1000
-    return used / seconds * 3600 if seconds > 600 else None
+    stretches = []
+    for s in samples:
+        if stretches and not s["batteryCharging"] and s["tsMs"] - stretches[-1][-1]["tsMs"] < 60_000:
+            stretches[-1].append(s)
+        elif not s["batteryCharging"]:
+            stretches.append([s])
+    falling = [x for x in stretches if x[-1]["batteryPct"] <= x[0]["batteryPct"]]
+    used = sum(x[0]["batteryPct"] - x[-1]["batteryPct"] for x in falling)
+    seconds = sum(x[-1]["tsMs"] - x[0]["tsMs"] for x in falling) / 1000
+    return (used / seconds * 3600, seconds / 60) if seconds > 600 else None
 
 
 def session(path):
@@ -96,13 +100,14 @@ def session(path):
         if s.get("thermalStatus") is not None:
             levels[s["thermalStatus"]].append(s.get("videoEncodedFps") or 0)
 
+    battery = battery_per_hour(samples)
     rows = {
         "app version": str(start.get("appVersion", "?")).split(" ")[0],
         "minutes with a car": minutes,
         "resolution (lines)": "/".join(str(h) for h in sorted({s["videoHeight"] for s in samples if s.get("videoHeight")})),
         "freezes per minute": steps([p["freezes"] for p in pages if "freezes" in p]) / page_minutes if any("freezes" in p for p in pages) else None,
-        "s without a new picture": still,
-        "  while Android Auto was sending": lost,
+        "s without a new picture": still if any("drawnTotal" in p for p in pages) else None,
+        "  while Android Auto was sending": lost if any("drawnTotal" in p for p in pages) else None,
         "s disconnected, then back": gone,
         "not drawn %": 100 * max(0, received - drawn) / received if received else None,
         "RTT ms p50": percentile(rtt, .5), "RTT ms p95": percentile(rtt, .95), "RTT ms p99": percentile(rtt, .99),
@@ -114,7 +119,7 @@ def session(path):
         "keyframes asked by the page": sum(e.get("event") == "idr_request" for e in events),
         "Mbit/s median, picture moving": (percentile([s["videoBitrateKbps"] for s in samples if (s.get("videoEncodedFps") or 0) >= 15], .5) or 0) / 1000,
         "app memory MB (PSS)": percentile([s["pssMb"] for s in samples if s.get("pssMb")], .5),
-        "battery % per hour, not charging": battery_per_hour(samples),
+        "battery % per hour (minutes on battery)": battery and f"{battery[0]:.1f} ({battery[1]:.0f})",
     }
     for level in range(5):
         fps = levels.get(level, [])

@@ -18,6 +18,7 @@ its processor, its Wi-Fi, and Android Auto itself. --window says how the stand-i
 skip, queue or deaf, see fake-aa.py. Seeds 101-103 are held back for the last check.
 """
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -25,6 +26,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -265,7 +267,7 @@ ROWS = [
     ("pictures drawn per second", "drawnFps", 1), ("age of a drawn picture, p50 ms", "ageP50", 1), ("  p95", "ageP95", 1), ("  p99", "ageP99", 1),
     ("age of what is on screen, p50 ms", "staleP50", 1), ("  p95", "staleP95", 1), ("  p99", "staleP99", 1),
     ("  p99 if only the radio cost time", "idealP99", 1), ("  p99 beyond the radio (M1)", "excessP99", 1),
-    ("freezes over 200 ms, per minute", "freezesPerMin", 1), ("  that the radio alone causes", "unavoidablePerMin", 1), ("seconds frozen", "secondsFrozen", 2),
+    ("freezes over 200 ms, per minute", "freezesPerMin", 1), ("  pauses of the radio over 200 ms", "unavoidablePerMin", 1), ("seconds frozen", "secondsFrozen", 2),
     ("made but not drawn, %", "notDrawnPct", 2), ("not made, window full", "withheld", 0), ("video restarts", "restarts", 1),
     ("fresh picture after a pause, ms", "freshAfterPause", 0),
     ("touch to Android Auto, p50 ms", "touchP50", 1), ("  p95", "touchP95", 1),
@@ -300,6 +302,13 @@ def main():
     parser.add_argument("--headed", action="store_true")
     parser.add_argument("--port-base", type=int, default=18500)
     args = parser.parse_args()
+    # Two runs at once would share the ports, and each would measure the other's load.
+    lock = open(Path(tempfile.gettempdir()) / "tesmaps-e2e.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("another run uses the rig, waiting for it", flush=True)
+        fcntl.flock(lock, fcntl.LOCK_EX)
     load = os.getloadavg()[0]
     if load > 8:
         print(f"! load is {load:.1f}: this Mac is busy, so delays may be the Mac's own")

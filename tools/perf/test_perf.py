@@ -79,6 +79,15 @@ class Drives(unittest.TestCase):
         moving = self.session(pages, [{"tsMs": 5000 * i} for i in range(3)])
         self.assertEqual((still["  while Android Auto was sending"], moving["  while Android Auto was sending"]), (0, 3))
 
+    def test_battery_leaves_out_a_charger_that_android_does_not_count(self):
+        def sample(minute, percent):
+            return {"tsMs": minute * 60_000, "batteryPct": percent, "batteryCharging": False}
+        slow_charger = [sample(m / 2, 40 + m // 30) for m in range(60)]
+        on_battery = [sample(m / 2 + 100, 50 - m // 12) for m in range(61)]
+        percent, minutes = report.battery_per_hour(slow_charger + on_battery)
+        self.assertAlmostEqual(percent, 10)
+        self.assertAlmostEqual(minutes, 30)
+
     def test_reads_a_log_without_the_newer_fields(self):
         row = self.session([{"rxFps": 60, "renderFps": 54}] * 3, [{"tsMs": 0, "thermalStatus": None}])
         self.assertIsNone(row["freezes per minute"])
