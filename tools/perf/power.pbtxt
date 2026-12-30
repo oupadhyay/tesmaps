@@ -1,0 +1,33 @@
+# Power by rail and CPU time by thread. Works on a stock Pixel, no root. power.py adds duration_ms.
+buffers { size_kb: 65536 fill_policy: RING_BUFFER }
+buffers { size_kb: 4096 fill_policy: RING_BUFFER }
+write_into_file: true
+file_write_period_ms: 5000
+flush_period_ms: 5000
+data_sources { config {
+  name: "android.power"
+  target_buffer: 1
+  android_power_config {
+    # The rails are counters of energy, so this only sets how finely a window can be cut.
+    battery_poll_ms: 250
+    battery_counters: BATTERY_COUNTER_CURRENT
+    battery_counters: BATTERY_COUNTER_VOLTAGE
+    collect_power_rails: true
+  }
+} }
+data_sources { config {
+  name: "linux.ftrace"
+  target_buffer: 0
+  ftrace_config {
+    ftrace_events: "sched/sched_switch"
+    ftrace_events: "power/cpu_frequency"
+    ftrace_events: "power/suspend_resume"
+    ftrace_events: "thermal/thermal_temperature"
+    compact_sched { enabled: true }
+  }
+} }
+data_sources { config {
+  name: "linux.process_stats"
+  target_buffer: 1
+  process_stats_config { scan_all_processes_on_start: true proc_stats_poll_ms: 10000 }
+} }
