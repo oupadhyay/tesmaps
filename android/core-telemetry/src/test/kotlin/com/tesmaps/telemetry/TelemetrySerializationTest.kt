@@ -1,10 +1,16 @@
 package com.tesmaps.telemetry
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class TelemetrySerializationTest {
+
+    @get:Rule
+    val folder = TemporaryFolder()
 
     @Test
     fun sampleSerializesToValidSingleLineJson() {
@@ -58,5 +64,35 @@ class TelemetrySerializationTest {
 
         assertEquals(-41.75, counters.getMicRmsDbfs(), 0.01)
         assertEquals(5.25, counters.getBrowserRttMs()!!, 0.01)
+    }
+
+    @Test
+    fun readsPssAndRssFromSmapsRollupAndHandlesMissingOrMalformedFiles() {
+        val valid = folder.newFile("smaps_rollup").apply {
+            writeText(
+                """
+                12c00000-7ffffffffff0 ---p 00000000 00:00 0 [rollup]
+                Rss:               74240 kB
+                Pss:               56320 kB
+                Pss_Anon:          32100 kB
+                """.trimIndent(),
+            )
+        }
+        val rollup = TelemetryRecorder.readSmapsRollupMb(valid)!!
+        assertEquals(55.0, rollup.pssMb, 0.001)
+        assertEquals(72.5, rollup.rssMb!!, 0.001)
+
+        val pssOnly = folder.newFile("smaps_pss_only").apply {
+            writeText("Pss:\t10240 kB\n")
+        }
+        val rollupPssOnly = TelemetryRecorder.readSmapsRollupMb(pssOnly)!!
+        assertEquals(10.0, rollupPssOnly.pssMb, 0.001)
+        assertNull(rollupPssOnly.rssMb)
+
+        val malformed = folder.newFile("smaps_bad").apply {
+            writeText("Rss: 1234 kB\nPss: notanumber\n")
+        }
+        assertNull(TelemetryRecorder.readSmapsRollupMb(malformed))
+        assertNull(TelemetryRecorder.readSmapsRollupMb(folder.root.resolve("does_not_exist")))
     }
 }

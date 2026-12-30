@@ -145,4 +145,120 @@ class SessionLogTest {
         stats.mark(1_000_000); stats.mark(18_000_000)
         assertEquals(17.0, stats.drain()!!.max, 0.01)
     }
+
+    @Test
+    fun durationStatsWrapsRingBufferCleanlyAcrossDrains() {
+        val stats = DurationStats(capacity = 4)
+        for (i in 1..6) stats.add(i.toDouble() * 10.0) // Keeps 30, 40, 50, 60 (count = 6)
+        val first = stats.drain()!!
+        assertEquals(6, first.count)
+        assertEquals(40.0, first.p50, 0.01)
+        assertEquals(60.0, first.p95, 0.01)
+        assertEquals(60.0, first.max, 0.01)
+        stats.add(5.0)
+        stats.add(15.0)
+        val second = stats.drain()!!
+        assertEquals(2, second.count)
+        assertEquals(5.0, second.p50, 0.01)
+        assertEquals(15.0, second.max, 0.01)
+
+        // Verify in-place introsort matches Arrays.sort on random, reversed, and duplicate-heavy inputs.
+        val rng = java.util.Random(42)
+        for (size in listOf(0, 1, 2, 17, 64, 300, 1024)) {
+            val random = DoubleArray(size) { rng.nextDouble() * 100.0 }
+            val expected = random.copyOf().apply { sort() }
+            DurationStats.sortInPlace(random, size)
+            assertTrue("random size=$size mismatch", expected.contentEquals(random))
+
+            val reversed = DoubleArray(size) { (size - it).toDouble() }
+            val expectedRev = reversed.copyOf().apply { sort() }
+            DurationStats.sortInPlace(reversed, size)
+            assertTrue("reversed size=$size mismatch", expectedRev.contentEquals(reversed))
+
+            val dups = DoubleArray(size) { (rng.nextInt(5)).toDouble() }
+            val expectedDups = dups.copyOf().apply { sort() }
+            DurationStats.sortInPlace(dups, size)
+            assertTrue("dups size=$size mismatch", expectedDups.contentEquals(dups))
+        }
+    }
+
+    @Test
+    fun privacyFilterPreservesCleanObjectsAndRedactsAllEdgeCases() {
+        val filter = PrivacyFilter { listOf("TESMAPS1", "   ", "SecRet99") }
+
+        // Clean event must return identical JsonObject instance (zero rebuild allocation).
+        val clean = TelemetryJson.event(
+            "browser_telemetry",
+            data = buildJsonObject {
+                put("codec", "avc1.420020")
+                put("link", "udp")
+                put("version", "0.4.1")
+                put("clock", "21:15:23")
+                put("ellipsis", "waiting... still waiting")
+                put("userAgent", "Chrome/155.0.0.0 Safari/537.36")
+            },
+        )
+        assertTrue(filter.clean(clean) === clean)
+
+        // Dirty edge cases: IPv4, IPv4-mapped IPv6, compressed IPv6 (::, ::1, fe80::...), full IPv6, MAC, secrets (mixed case), array elements, private keys.
+        val dirty = buildJsonObject {
+            put("ipv4", "peer 10.0.0.1 and 192.168.1.254:4433")
+            put("mapped", "addr ::ffff:10.0.0.7 ok")
+            put("v6short", "loop ::1 and bare :: end")
+            put("v6full", "full 2001:0db8:85a3:0000:0000:8a2e:0370:7334 ok")
+            put("mac", "hw aa:bb:cc:dd:ee:ff done")
+            put("secretCase", "token tesmaps1 and secret99")
+            put("userAgent", "Chrome/155.0.0.0 with tesmaps1")
+            put("keepTime", "at 21:15:23 in 0.3.0")
+            put("host", "192.168.0.1")
+            put("ssid", "MyHomeWifi")
+            put("arr", kotlinx.serialization.json.buildJsonArray {
+                add(kotlinx.serialization.json.JsonPrimitive("clean"))
+                add(kotlinx.serialization.json.JsonPrimitive("leak 10.20.30.40"))
+            })
+        }
+        val out = filter.clean(dirty).toString()
+        for (bad in listOf("10.0.0.1", "192.168", "10.0.0.7", "::1", "::", "2001:0db8", "aa:bb", "tesmaps1", "secret99", "MyHomeWifi", "10.20.30.40")) {
+            assertFalse("$bad leaked in $out", out.contains(bad, ignoreCase = true))
+        }
+        assertTrue(out.contains("Chrome/155.0.0.0"))
+        assertTrue(out.contains("at 21:15:23 in 0.3.0"))
+        assertTrue(out.contains("[code]"))
+        assertTrue(out.contains("[address]"))
+        assertFalse(out.contains("\"host\""))
+        assertFalse(out.contains("\"ssid\""))
+    }
+
+    @Test
+    fun sessionLogBatchesDiskFlushesAt10SecondCadence() {
+        val log = log()
+        log.start()
+        for (i in 0 until 3600) {
+            clock += 1_000L
+            log.append(page(rx = i * 60, drawn = i * 60))
+        }
+        log.stop()
+        log.flush()
+        // 3600 1-Hz events over 1 hour should flush ~361 times (every 10s + final close), >=9.5x fewer than 3600.
+        assertTrue("Expected <= 370 flushes, got ${log.diskFlushCount.get()}", log.diskFlushCount.get() <= 370L)
+        assertTrue("Expected >= 350 flushes, got ${log.diskFlushCount.get()}", log.diskFlushCount.get() >= 350L)
+        assertEquals(3601, lines(files().single()).size)
+        assertTrue(errors.isEmpty())
+
+        // Verify custom zero-alloc UTF-8 JSON serializer matches kotlinx.serialization.json byte-for-byte.
+        val tricky = buildJsonObject {
+            put("quote", "a\"b\\c\nd\te\r\u0008\u000C\u0001")
+            put("unicode", "café 🚗 Zürich")
+            put("num", 42.5)
+            put("bool", true)
+            put("nested", buildJsonObject { put("k", "v") })
+            put("arr", kotlinx.serialization.json.buildJsonArray {
+                add(kotlinx.serialization.json.JsonPrimitive(1))
+                add(kotlinx.serialization.json.JsonPrimitive("x\"y"))
+            })
+        }
+        val sb = StringBuilder()
+        SessionLog.appendJsonElement(sb, tricky)
+        assertEquals(tricky.toString(), sb.toString())
+    }
 }

@@ -55,6 +55,7 @@ class SignStateTest {
         assertEquals("1080p, 60 fps", pictureLabel(VideoSourceKind.ANDROID_AUTO, hd, StageHealth.OK, 60))
         assertEquals("1080p, 0 fps", pictureLabel(VideoSourceKind.TEST_PATTERN, hd, StageHealth.OK, 0))
         assertEquals("None", pictureLabel(VideoSourceKind.ANDROID_AUTO, hd, StageHealth.PENDING, 0))
+        assertEquals("720p, 30 fps", pictureLabel(VideoSourceKind.ANDROID_AUTO, VideoPreset.P720_30, StageHealth.OK, 30))
     }
 
     @Test

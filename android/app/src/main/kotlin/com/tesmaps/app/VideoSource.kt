@@ -36,10 +36,13 @@ class AndroidAutoSource(
     private val identityDir: File,
     private val config: AapVideoConfig,
     private val microphone: AapMicrophone,
-    private val onEncodedWireFrame: (wireFrame: ByteArray, isKeyframe: Boolean) -> Unit,
+    private val onEncodedWireFrame: (wireFrame: ByteArray, isKeyframe: Boolean) -> Unit = { _, _ -> },
     private val onStatus: (message: String, health: StageHealth) -> Unit,
     private val onTouchSent: (delayMs: Double) -> Unit,
     @Volatile private var night: Boolean,
+    private val onEncodedWireFrameSlice: (buffer: ByteArray, offset: Int, length: Int, isKeyframe: Boolean) -> Unit = { buf, off, len, kf ->
+        onEncodedWireFrame(buf.copyOfRange(off, off + len), kf)
+    },
 ) : VideoSource {
     private val stopped = CountDownLatch(1)
     private val sequence = AtomicInteger()
@@ -71,6 +74,47 @@ class AndroidAutoSource(
         }
     }
 
+    /**
+     * Zero-copy video delivery: writes the 16-byte [WireFormat] header in-place into the reserved
+     * headroom before [payloadOffset] and forwards the slice without allocating a new [ByteArray].
+     */
+    internal fun deliverVideoBuffer(
+        buffer: ByteArray,
+        payloadOffset: Int,
+        payloadLength: Int,
+        timestampUs: Long,
+        isKeyframe: Boolean,
+    ) {
+        val flags = if (isKeyframe) WireFormat.FLAG_VIDEO_KEYFRAME else 0
+        val seq = sequence.getAndIncrement() and 0xFFFF
+        if (payloadOffset >= WireFormat.VIDEO_HEADER_SIZE) {
+            val headerOffset = payloadOffset - WireFormat.VIDEO_HEADER_SIZE
+            WireFormat.writeVideoHeader(
+                out = buffer,
+                offset = headerOffset,
+                flags = flags,
+                seq = seq,
+                timestampUs = timestampUs,
+                // Smaller than the video itself: the page shows only this part.
+                width = config.width,
+                height = config.height,
+            )
+            onEncodedWireFrameSlice(buffer, headerOffset, payloadLength + WireFormat.VIDEO_HEADER_SIZE, isKeyframe)
+        } else {
+            val frame = WireFormat.encodeVideoFrame(
+                flags = flags,
+                seq = seq,
+                timestampUs = timestampUs,
+                width = config.width,
+                height = config.height,
+                payload = buffer,
+                payloadOffset = payloadOffset,
+                payloadLength = payloadLength,
+            )
+            onEncodedWireFrameSlice(frame, 0, frame.size, isKeyframe)
+        }
+    }
+
     /** Returns false if the session must not be retried. */
     private fun runSession(identity: HeadUnitIdentity): Boolean {
         val ended = CountDownLatch(1)
@@ -82,6 +126,20 @@ class AndroidAutoSource(
             object : AapSession.Listener {
                 override fun onStatus(message: String) {
                     if (!videoSeen) onStatus(message, StageHealth.PENDING)
+                }
+
+                override fun onVideoBuffer(
+                    buffer: ByteArray,
+                    payloadOffset: Int,
+                    payloadLength: Int,
+                    timestampUs: Long,
+                    isKeyframe: Boolean,
+                ) {
+                    if (!videoSeen) {
+                        videoSeen = true
+                        onStatus("Android Auto is streaming", StageHealth.OK)
+                    }
+                    deliverVideoBuffer(buffer, payloadOffset, payloadLength, timestampUs, isKeyframe)
                 }
 
                 override fun onVideo(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean) {
@@ -98,7 +156,7 @@ class AndroidAutoSource(
                         height = config.height,
                         payload = annexB,
                     )
-                    onEncodedWireFrame(frame, isKeyframe)
+                    onEncodedWireFrameSlice(frame, 0, frame.size, isKeyframe)
                 }
 
                 override fun onTouchSent(delayMs: Double) = this@AndroidAutoSource.onTouchSent(delayMs)

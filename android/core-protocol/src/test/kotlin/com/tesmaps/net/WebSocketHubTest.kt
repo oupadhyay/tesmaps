@@ -138,4 +138,32 @@ class WebSocketHubTest {
         assertEquals(5, backlog.poll()!![0].toInt())
         assertEquals(6, backlog.poll()!![0].toInt())
     }
+
+    @Test
+    fun sendVideoSliceCopiesSliceCleanlyAcrossOffsetsAndRecyclesBuffers() {
+        val client = Client()
+        val ws = connect(client, "TESMAPS1")
+        assertEquals("connected", nextEvent())
+
+        val backing = ByteArray(100_000)
+        // Verify non-zero offsets and multiple frame sizes (2-byte, 4-byte, and 10-byte WS headers)
+        for ((idx, len) in listOf(40, 2_048, 70_000, 1_500).withIndex()) {
+            val offset = 16 + idx * 7
+            backing[offset] = WireFormat.TYPE_VIDEO.toByte()
+            for (i in 1 until len) backing[offset + i] = ((i + idx * 13) and 0xFF).toByte()
+            val expected = backing.copyOfRange(offset, offset + len)
+            assertTrue(hub.sendVideoSlice(backing, offset, len, isKeyframe = idx == 0))
+            // Immediately mutate caller's backing array to prove the hub owns its pooled copy.
+            backing.fill(0x5A, offset, offset + len)
+            assertArrayEquals(expected, client.received.poll(5, SECONDS))
+        }
+
+        // Verify RFC 6455 Ping -> Pong control handling works without blocking.
+        ws.sendPing(ByteBuffer.wrap("hi".toByteArray())).get(5, SECONDS)
+        assertTrue(hub.sendControl("""{"ok":1}""".toByteArray()))
+        assertArrayEquals("""{"ok":1}""".toByteArray(), client.received.poll(5, SECONDS))
+
+        ws.sendClose(WebSocket.NORMAL_CLOSURE, "").get(5, SECONDS)
+        assertEquals("disconnected: closed by client", nextEvent())
+    }
 }

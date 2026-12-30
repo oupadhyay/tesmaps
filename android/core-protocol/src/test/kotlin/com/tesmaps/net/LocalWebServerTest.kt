@@ -12,10 +12,21 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.security.KeyPairGenerator
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicInteger
 
 class LocalWebServerTest {
 
-    private val server = LocalWebServer(webSockets = null) { path -> if (path == "index.html") "<p>hi</p>".toByteArray() else null }
+    private val loadCount = AtomicInteger(0)
+    private val server = LocalWebServer(webSockets = null) { path ->
+        loadCount.incrementAndGet()
+        when (path) {
+            "index.html" -> "<p>hi</p>".toByteArray()
+            "assets/app-1234.js" -> "console.log(1);".toByteArray()
+            "sw.js" -> "self.skipWaiting();".toByteArray()
+            "transport.json" -> """{"transport":"wt"}""".toByteArray()
+            else -> null
+        }
+    }
 
     @Before
     fun start() = server.serve(ServerSocket(0, 50, InetAddress.getLoopbackAddress()))
@@ -72,5 +83,38 @@ class LocalWebServerTest {
         val parsed = TlsIdentity.parsePkcs8("-----BEGIN $label-----\n$body\n-----END $label-----\n", "EC")
         assertArrayEquals(key.encoded, parsed.encoded)
         assertTrue(runCatching { TlsIdentity.parsePkcs8("-----BEGIN EC $label-----\n$body", "EC") }.isFailure)
+    }
+
+    @Test
+    fun cachesImmutableAssetsInMemoryAndKeepsDynamicPathsNoCache() {
+        loadCount.set(0)
+        val firstAsset = request("GET /assets/app-1234.js HTTP/1.1\r\nHost: x\r\n\r\n")
+        assertTrue(firstAsset.contains("Cache-Control: public, max-age=31536000, immutable\r\n"))
+        assertTrue(firstAsset.endsWith("\r\n\r\nconsole.log(1);"))
+        assertEquals(1, loadCount.get())
+
+        // Second request for hashed asset must hit in-memory cache without re-invoking loadAsset.
+        val secondAsset = request("GET /assets/app-1234.js HTTP/1.1\r\nHost: x\r\n\r\n")
+        assertTrue(secondAsset.endsWith("\r\n\r\nconsole.log(1);"))
+        assertEquals(1, loadCount.get())
+
+        // Non-hashed files must stay no-cache and reload on each request.
+        for (path in listOf("/", "/sw.js", "/transport.json")) {
+            val before = loadCount.get()
+            val resp = request("GET $path HTTP/1.1\r\nHost: x\r\n\r\n")
+            assertTrue("$path missing no-cache: $resp", resp.contains("Cache-Control: no-cache\r\n"))
+            assertEquals(before + 1, loadCount.get())
+        }
+    }
+
+    @Test
+    fun readRequestHeadPreservesBytesAfterHeaderTerminator() {
+        val raw = "GET /ws?auth=abc HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n\r\nPAYLOAD".toByteArray()
+        val stream = raw.inputStream()
+        val head = LocalWebServer.readRequestHead(stream)!!
+        assertEquals("GET", head.method)
+        assertEquals("/ws?auth=abc", head.target)
+        assertEquals("websocket", head.headers["upgrade"])
+        assertEquals("PAYLOAD", stream.readBytes().decodeToString())
     }
 }

@@ -341,8 +341,8 @@ private fun DetailsPanel(state: SmokeTestUiState, version: String, actions: Sign
             SettingRow("Connection", state.transportMode.short, open == Setting.CONNECTION, { toggle(Setting.CONNECTION) }) {
                 TransportMode.entries.forEach { Option(it.label, it == state.transportMode) { open = null; actions.selectTransport(it) } }
             }
-            SettingRow("Resolution", "${state.videoPreset.height}p", open == Setting.RESOLUTION, { toggle(Setting.RESOLUTION) }) {
-                VideoPreset.entries.forEach { Option("${it.height}p", it == state.videoPreset) { open = null; actions.selectResolution(it) } }
+            SettingRow("Resolution", state.videoPreset.label, open == Setting.RESOLUTION, { toggle(Setting.RESOLUTION) }) {
+                VideoPreset.entries.forEach { Option(it.label, it == state.videoPreset) { open = null; actions.selectResolution(it) } }
             }
             if (state.isServerRunning) {
                 ValueRow("Phone address", state.resolvedHostIp)

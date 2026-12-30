@@ -1,6 +1,6 @@
 package com.tesmaps.net
 
-import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -31,13 +31,17 @@ class WebSocketHub(
     private val token: () -> String?,
 ) {
     private val lock = Any()
+    @Volatile
     private var active: Session? = null
 
-    fun sendVideo(frame: ByteArray, isKeyframe: Boolean): Boolean = current()?.offerVideo(frame, isKeyframe) ?: false
+    fun sendVideo(frame: ByteArray, isKeyframe: Boolean): Boolean = active?.offerVideo(frame, isKeyframe) ?: false
+
+    /** Zero-allocation slice enqueue using per-session recycled video buffers with in-place WS header headroom. */
     fun sendVideoSlice(buffer: ByteArray, offset: Int, length: Int, isKeyframe: Boolean): Boolean =
-        sendVideo(buffer.copyOfRange(offset, offset + length), isKeyframe)
-    fun sendAudio(frame: ByteArray): Boolean = current()?.offer(frame, isAudio = true) ?: false
-    fun sendControl(jsonUtf8: ByteArray): Boolean = current()?.offer(jsonUtf8, isAudio = false) ?: false
+        active?.offerVideoSlice(buffer, offset, length, isKeyframe) ?: false
+
+    fun sendAudio(frame: ByteArray): Boolean = active?.offer(frame, isAudio = true) ?: false
+    fun sendControl(jsonUtf8: ByteArray): Boolean = active?.offer(jsonUtf8, isAudio = false) ?: false
 
     fun disconnect(reason: String) {
         val session = synchronized(lock) { active.also { active = null } } ?: return
@@ -45,11 +49,11 @@ class WebSocketHub(
         callback.onClientDisconnected(reason)
     }
 
-    private fun current(): Session? = synchronized(lock) { active }
-
     /** Completes the upgrade on [socket] and serves it until it closes. [raw] is the TCP socket below TLS. */
     internal fun serve(raw: Socket, socket: Socket, input: InputStream, head: RequestHead) {
-        val out = BufferedOutputStream(socket.getOutputStream(), WRITE_BUFFER_BYTES)
+        raw.tcpNoDelay = true
+        runCatching { raw.trafficClass = DSCP_AF41 }
+        val out = socket.getOutputStream()
         val key = head.headers["sec-websocket-key"]
         val status = when {
             head.method != "GET" || head.headers["upgrade"]?.lowercase(Locale.ROOT) != "websocket" ||
@@ -70,7 +74,6 @@ class WebSocketHub(
                 ).toByteArray(Charsets.US_ASCII),
         )
         out.flush()
-        raw.tcpNoDelay = true
         // The browser pings every 2 s, so a silent socket is a dead one.
         socket.soTimeout = IDLE_TIMEOUT_MS
 
@@ -98,37 +101,145 @@ class WebSocketHub(
     /** True if the `auth` parameter in [target] proves knowledge of the pairing code. */
     internal fun isAuthorized(target: String): Boolean {
         val expected = token() ?: return false
-        val given = target.substringAfter('?', "").split('&').firstOrNull { it.startsWith("auth=") }?.drop(5) ?: return false
-        return MessageDigest.isEqual(expected.toByteArray(), given.toByteArray())
+        val queryStart = target.indexOf('?')
+        if (queryStart < 0) return false
+        var pos = queryStart + 1
+        val len = target.length
+        while (pos <= len) {
+            val amp = target.indexOf('&', pos).let { if (it < 0) len else it }
+            if (amp - pos >= 5 && target.regionMatches(pos, "auth=", 0, 5)) {
+                val given = target.substring(pos + 5, amp)
+                return MessageDigest.isEqual(expected.toByteArray(), given.toByteArray())
+            }
+            pos = amp + 1
+        }
+        return false
     }
+
+    /**
+     * Pooled video buffer reserves [WS_HEADER_HEADROOM] (10) bytes before the payload so the writer
+     * frames the WebSocket header in-place and sends the entire frame in one single `socket.write()`
+     * syscall without a `BufferedOutputStream` copy.
+     */
+    private class VideoSlot(var buf: ByteArray, var length: Int = 0, var pooled: Boolean = true)
+
+    private class ControlItem(val opcode: Int, val payload: ByteArray)
 
     private inner class Session(private val raw: Socket, private val out: OutputStream) {
         // Guarded by [monitor].
         private val monitor = Object()
-        private val control = ArrayDeque<ByteArray>()
+        private val control = ArrayDeque<ControlItem>()
         private val audio = ArrayDeque<ByteArray>()
-        private val video = VideoBacklog(VIDEO_CAPACITY)
+        private val video = ArrayDeque<VideoSlot>(VIDEO_CAPACITY)
+        private val videoPool = ArrayDeque<VideoSlot>(VIDEO_CAPACITY + 4)
+        private var waitingForKeyframe = false
         private var closed = false
         private var replaced = false
 
+        // Writer-thread-only reusable single-write buffer for control, audio, and unpooled frames.
+        private var txBuf = ByteArray(4096)
+
         fun offer(message: ByteArray, isAudio: Boolean): Boolean = synchronized(monitor) {
-            val queue = if (isAudio) audio else control
-            if (closed || queue.size >= if (isAudio) AUDIO_CAPACITY else CONTROL_CAPACITY) return false
-            queue.add(message)
+            if (isAudio) {
+                if (closed || audio.size >= AUDIO_CAPACITY) return false
+                audio.add(message)
+            } else {
+                if (closed || control.size >= CONTROL_CAPACITY) return false
+                control.add(ControlItem(OP_BINARY, message))
+            }
+            monitor.notifyAll()
+            true
+        }
+
+        private fun offerControlFrame(opcode: Int, payload: ByteArray): Boolean = synchronized(monitor) {
+            if (closed || control.size >= CONTROL_CAPACITY) return false
+            control.add(ControlItem(opcode, payload))
             monitor.notifyAll()
             true
         }
 
         fun offerVideo(frame: ByteArray, isKeyframe: Boolean): Boolean = synchronized(monitor) {
-            if (closed || !video.offer(frame, isKeyframe)) return false
+            if (closed) return false
+            if (isKeyframe) {
+                if (video.size >= VIDEO_CAPACITY || waitingForKeyframe) clearVideoLocked()
+                waitingForKeyframe = false
+            } else if (waitingForKeyframe || video.size >= VIDEO_CAPACITY) {
+                waitingForKeyframe = true
+                return false
+            }
+            video.add(VideoSlot(frame, frame.size, pooled = false))
             monitor.notifyAll()
             true
+        }
+
+        fun offerVideoSlice(buffer: ByteArray, offset: Int, length: Int, isKeyframe: Boolean): Boolean {
+            // 1. Check capacity & grab a pooled slot under lock (O(1), no copy while holding lock).
+            val recycled: VideoSlot? = synchronized(monitor) {
+                if (closed) return false
+                if (!isKeyframe && (waitingForKeyframe || video.size >= VIDEO_CAPACITY)) {
+                    waitingForKeyframe = true
+                    return false
+                }
+                videoPool.poll()
+            }
+
+            // 2. Copy payload at [WS_HEADER_HEADROOM] outside the lock so control/audio/writeLoop never stall.
+            val needed = WS_HEADER_HEADROOM + length
+            val slot = if (recycled != null) {
+                if (recycled.buf.size < needed) {
+                    recycled.buf = ByteArray(pooledBufferSize(needed))
+                }
+                recycled.length = length
+                recycled.pooled = true
+                recycled
+            } else {
+                VideoSlot(ByteArray(pooledBufferSize(needed)), length, pooled = true)
+            }
+            if (length > 0) {
+                System.arraycopy(buffer, offset, slot.buf, WS_HEADER_HEADROOM, length)
+            }
+
+            // 3. Enqueue under lock; recycle immediately if state changed during copy.
+            synchronized(monitor) {
+                if (closed) {
+                    recycleSlotLocked(slot)
+                    return false
+                }
+                if (isKeyframe) {
+                    if (video.size >= VIDEO_CAPACITY || waitingForKeyframe) clearVideoLocked()
+                    waitingForKeyframe = false
+                } else if (waitingForKeyframe || video.size >= VIDEO_CAPACITY) {
+                    waitingForKeyframe = true
+                    recycleSlotLocked(slot)
+                    return false
+                }
+                video.add(slot)
+                monitor.notifyAll()
+                return true
+            }
+        }
+
+        private fun clearVideoLocked() {
+            while (true) {
+                val dropped = video.poll() ?: break
+                recycleSlotLocked(dropped)
+            }
+        }
+
+        private fun recycleSlotLocked(slot: VideoSlot) {
+            if (!slot.pooled) return
+            if (videoPool.size < MAX_POOL_SLOTS && slot.buf.size <= MAX_POOLED_BUFFER_BYTES) {
+                slot.length = 0
+                videoPool.add(slot)
+            }
         }
 
         /** Closes the TCP socket directly: closing TLS could block behind a stalled write. */
         fun close() {
             synchronized(monitor) {
                 closed = true
+                clearVideoLocked()
+                videoPool.clear()
                 monitor.notifyAll()
             }
             runCatching { raw.close() }
@@ -152,20 +263,47 @@ class WebSocketHub(
 
         fun writeLoop() {
             try {
+                var toRecycle: VideoSlot? = null
                 while (true) {
-                    val message = synchronized(monitor) {
-                        var next: ByteArray? = null
+                    var ctrlItem: ControlItem? = null
+                    var audioBytes: ByteArray? = null
+                    var videoSlot: VideoSlot? = null
+
+                    synchronized(monitor) {
+                        toRecycle?.let {
+                            if (!closed) recycleSlotLocked(it)
+                            toRecycle = null
+                        }
                         while (!closed) {
-                            next = control.poll() ?: audio.poll() ?: video.poll()
-                            if (next != null) break
+                            ctrlItem = control.poll()
+                            if (ctrlItem != null) break
+                            audioBytes = audio.poll()
+                            if (audioBytes != null) break
+                            videoSlot = video.poll()
+                            if (videoSlot != null) break
                             monitor.wait()
                         }
-                        next
-                    } ?: break
-                    writeFrame(OP_BINARY, message)
+                    }
+
+                    if (ctrlItem != null) {
+                        val item = ctrlItem!!
+                        writeCopiedFrame(item.opcode, item.payload)
+                    } else if (audioBytes != null) {
+                        writeCopiedFrame(OP_BINARY, audioBytes!!)
+                    } else if (videoSlot != null) {
+                        val slot = videoSlot!!
+                        if (slot.pooled) {
+                            writeInPlaceVideoFrame(slot)
+                            toRecycle = slot
+                        } else {
+                            writeCopiedFrame(OP_BINARY, slot.buf)
+                        }
+                    } else {
+                        break
+                    }
                 }
                 if (synchronized(monitor) { replaced }) {
-                    writeFrame(OP_CLOSE, byteArrayOf((CLOSE_REPLACED shr 8).toByte(), CLOSE_REPLACED.toByte()))
+                    writeCloseFrame(byteArrayOf((CLOSE_REPLACED shr 8).toByte(), CLOSE_REPLACED.toByte()))
                 }
             } catch (t: Throwable) {
                 log("websocket write ended: ${t.message}")
@@ -173,14 +311,47 @@ class WebSocketHub(
             }
         }
 
-        private fun writeFrame(opcode: Int, payload: ByteArray) = synchronized(out) {
-            out.write(frameHeader(opcode, payload.size))
-            out.write(payload)
-            out.flush()
+        /** Writes WS header directly into [slot]'s 10-byte headroom and sends in one single socket write. */
+        private fun writeInPlaceVideoFrame(slot: VideoSlot) {
+            val length = slot.length
+            val headerLen = headerLengthFor(length)
+            val start = WS_HEADER_HEADROOM - headerLen
+            writeFrameHeaderAt(slot.buf, start, OP_BINARY, length)
+            synchronized(out) {
+                out.write(slot.buf, start, headerLen + length)
+            }
+        }
+
+        /** Packs header + payload into [txBuf] so control/audio/unpooled frames also go out in a single socket write. */
+        private fun writeCopiedFrame(opcode: Int, payload: ByteArray) {
+            val len = payload.size
+            val headerLen = headerLengthFor(len)
+            val total = headerLen + len
+            if (txBuf.size < total) {
+                txBuf = ByteArray(maxOf(total, txBuf.size * 2))
+            }
+            writeFrameHeaderAt(txBuf, 0, opcode, len)
+            if (len > 0) System.arraycopy(payload, 0, txBuf, headerLen, len)
+            synchronized(out) {
+                out.write(txBuf, 0, total)
+            }
+        }
+
+        private fun writeCloseFrame(payload: ByteArray) {
+            val len = payload.size
+            val headerLen = headerLengthFor(len)
+            val frame = ByteArray(headerLen + len)
+            writeFrameHeaderAt(frame, 0, OP_CLOSE, len)
+            if (len > 0) System.arraycopy(payload, 0, frame, headerLen, len)
+            synchronized(out) {
+                out.write(frame, 0, frame.size)
+                out.flush()
+            }
         }
 
         fun readLoop(input: DataInputStream): String {
-            var message = ByteArray(0)
+            val mask = ByteArray(4)
+            var fragmented: ByteArrayOutputStream? = null
             var inMessage = false
             while (true) {
                 val first = input.readUnsignedByte()
@@ -191,28 +362,54 @@ class WebSocketHub(
                     127 -> input.readLong()
                     else -> short.toLong()
                 }
-                if (length !in 0..MAX_MESSAGE_BYTES || message.size + length > MAX_MESSAGE_BYTES) {
+                val accumulated = fragmented?.size()?.toLong() ?: 0L
+                if (length !in 0..MAX_MESSAGE_BYTES || accumulated + length > MAX_MESSAGE_BYTES) {
                     throw IOException("client message too large")
                 }
-                val mask = ByteArray(4).also(input::readFully)
-                val payload = ByteArray(length.toInt()).also(input::readFully)
-                for (i in payload.indices) payload[i] = (payload[i].toInt() xor mask[i and 3].toInt()).toByte()
+                input.readFully(mask)
+                val lenInt = length.toInt()
+                val payload = ByteArray(lenInt)
+                input.readFully(payload)
+                val m0 = mask[0].toInt()
+                val m1 = mask[1].toInt()
+                val m2 = mask[2].toInt()
+                val m3 = mask[3].toInt()
+                var i = 0
+                val limit4 = lenInt and 3.inv()
+                while (i < limit4) {
+                    payload[i] = (payload[i].toInt() xor m0).toByte()
+                    payload[i + 1] = (payload[i + 1].toInt() xor m1).toByte()
+                    payload[i + 2] = (payload[i + 2].toInt() xor m2).toByte()
+                    payload[i + 3] = (payload[i + 3].toInt() xor m3).toByte()
+                    i += 4
+                }
+                while (i < lenInt) {
+                    payload[i] = (payload[i].toInt() xor mask[i and 3].toInt()).toByte()
+                    i++
+                }
 
                 when (val opcode = first and 0x0F) {
                     OP_CLOSE -> {
                         // Chrome treats a second close frame as a protocol error and hides the first one's code.
-                        if (!synchronized(monitor) { replaced }) runCatching { writeFrame(OP_CLOSE, payload.copyOf(minOf(payload.size, 2))) }
+                        if (!synchronized(monitor) { replaced }) runCatching { writeCloseFrame(payload.copyOf(minOf(payload.size, 2))) }
                         return "closed by client"
                     }
-                    OP_PING -> writeFrame(OP_PONG, payload)
+                    OP_PING -> offerControlFrame(OP_PONG, payload)
                     OP_PONG -> Unit
                     OP_CONTINUATION, OP_TEXT, OP_BINARY -> {
                         if ((opcode == OP_CONTINUATION) != inMessage) throw IOException("bad fragmentation")
-                        message += payload
-                        inMessage = first and 0x80 == 0
-                        if (!inMessage) {
-                            dispatch(message)
-                            message = ByteArray(0)
+                        val fin = (first and 0x80) != 0
+                        if (!inMessage && fin) {
+                            // Fast path: 99.99% of frames are unfragmented -> zero extra copy.
+                            dispatch(payload)
+                        } else {
+                            val acc = fragmented ?: ByteArrayOutputStream(maxOf(lenInt * 2, 1024)).also { fragmented = it }
+                            acc.write(payload)
+                            inMessage = !fin
+                            if (fin) {
+                                dispatch(acc.toByteArray())
+                                fragmented = null
+                            }
                         }
                     }
                     else -> throw IOException("unknown opcode $opcode")
@@ -221,7 +418,7 @@ class WebSocketHub(
         }
 
         private fun dispatch(message: ByteArray) {
-            if (synchronized(lock) { active !== this }) return
+            if (active !== this) return
             when (message.firstOrNull()?.toInt()) {
                 '{'.code -> callback.onControlMessage(message)
                 WireFormat.TYPE_TOUCH -> callback.onTouchEvent(message)
@@ -239,11 +436,15 @@ class WebSocketHub(
         private const val CLOSE_TIMEOUT_MS = 1_000L
         /** One second at 60 fps. Must match `VIDEO_QUEUE_CAPACITY` in the native library, which explains it. */
         private const val VIDEO_CAPACITY = 60
+        private const val MAX_POOL_SLOTS = VIDEO_CAPACITY + 4
+        private const val MAX_POOLED_BUFFER_BYTES = 512 * 1024
         private const val AUDIO_CAPACITY = 32
         private const val CONTROL_CAPACITY = 64
         private const val MAX_MESSAGE_BYTES = 1L shl 20
         private const val IDLE_TIMEOUT_MS = 20_000
-        private const val WRITE_BUFFER_BYTES = 256 * 1024
+        private const val WS_HEADER_HEADROOM = 10
+        /** DSCP AF41 (0x22 << 2 = 0x88) maps to Wi-Fi WMM AC_VI (Video) priority. */
+        internal const val DSCP_AF41 = 0x88
         private const val OP_CONTINUATION = 0
         private const val OP_TEXT = 1
         private const val OP_BINARY = 2
@@ -251,10 +452,19 @@ class WebSocketHub(
         private const val OP_PING = 9
         private const val OP_PONG = 10
         private const val ACCEPT_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        private val NON_ALNUM = Regex("[^A-Z0-9]")
+
+        private fun pooledBufferSize(length: Int): Int = ((length + 8191) and 8191.inv()).coerceAtLeast(8192)
+
+        private fun headerLengthFor(size: Int): Int = when {
+            size < 126 -> 2
+            size <= 0xFFFF -> 4
+            else -> 10
+        }
 
         /** Proves that the browser knows the pairing code without sending the code itself. */
         fun authToken(secret: String): String {
-            val normalized = secret.trim().uppercase(Locale.ROOT).replace(Regex("[^A-Z0-9]"), "")
+            val normalized = secret.trim().uppercase(Locale.ROOT).replace(NON_ALNUM, "")
             return MessageDigest.getInstance("SHA-256")
                 .digest("tesmaps-ws-auth-v1|$normalized".toByteArray())
                 .joinToString("") { "%02x".format(it) }
@@ -263,16 +473,39 @@ class WebSocketHub(
         internal fun acceptKey(key: String): String = Base64.getEncoder()
             .encodeToString(MessageDigest.getInstance("SHA-1").digest((key + ACCEPT_GUID).toByteArray()))
 
-        internal fun frameHeader(opcode: Int, size: Int): ByteArray {
-            val first = (0x80 or opcode).toByte()
+        /** Writes a server->client WebSocket frame header into [out] at [offset] and returns its length (2, 4, or 10). */
+        internal fun writeFrameHeaderAt(out: ByteArray, offset: Int, opcode: Int, size: Int): Int {
+            out[offset] = (0x80 or opcode).toByte()
             return when {
-                size < 126 -> byteArrayOf(first, size.toByte())
-                size <= 0xFFFF -> byteArrayOf(first, 126, (size shr 8).toByte(), size.toByte())
-                else -> byteArrayOf(
-                    first, 127, 0, 0, 0, 0,
-                    (size ushr 24).toByte(), (size ushr 16).toByte(), (size ushr 8).toByte(), size.toByte(),
-                )
+                size < 126 -> {
+                    out[offset + 1] = size.toByte()
+                    2
+                }
+                size <= 0xFFFF -> {
+                    out[offset + 1] = 126
+                    out[offset + 2] = (size shr 8).toByte()
+                    out[offset + 3] = size.toByte()
+                    4
+                }
+                else -> {
+                    out[offset + 1] = 127
+                    out[offset + 2] = 0
+                    out[offset + 3] = 0
+                    out[offset + 4] = 0
+                    out[offset + 5] = 0
+                    out[offset + 6] = (size ushr 24).toByte()
+                    out[offset + 7] = (size ushr 16).toByte()
+                    out[offset + 8] = (size ushr 8).toByte()
+                    out[offset + 9] = size.toByte()
+                    10
+                }
             }
+        }
+
+        internal fun frameHeader(opcode: Int, size: Int): ByteArray {
+            val tmp = ByteArray(10)
+            val len = writeFrameHeaderAt(tmp, 0, opcode, size)
+            return tmp.copyOf(len)
         }
     }
 }

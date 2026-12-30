@@ -131,6 +131,10 @@ class SmokeTestForegroundService : Service() {
     private var nightMode = true
 
     private lateinit var videoBoost: VideoBoost
+    private val thermalGovernor = ThermalGovernor(
+        initialPreset = VideoPreset.DEFAULT,
+        clockMs = SystemClock::elapsedRealtime,
+    )
 
     /** Android's thermal status: 0 is cool, 1 light and 2 moderate throttling. */
     @Volatile
@@ -140,9 +144,11 @@ class SmokeTestForegroundService : Service() {
         telemetry.counters.thermalStatus.set(status.toLong())
         telemetry.recordEvent("thermal_status", status.toString())
         sendControlMessage(WireFormat.ControlMessage.PhoneStatus(status))
+        evaluateThermalGovernor()
     }
 
     private val carWaitJob = AtomicReference<Job?>(null)
+    private var thermalTickJob: Job? = null
     private var webAudioJob: Job? = null
     private var hfpJob: Job? = null
     private var micJob: Job? = null
@@ -280,7 +286,7 @@ class SmokeTestForegroundService : Service() {
                         // A page from before this setting sends no shape and shows only 16:9.
                         switchPictureAsync(chosen ?: pagePreset, msg.viewport)
                     } else if (msg.width != null || msg.height != null) {
-                        val nextPreset = VideoPreset.fromDimensions(msg.width, msg.height)
+                        val nextPreset = VideoPreset.fromDimensions(msg.width, msg.height, msg.fps)
                         switchVideoPresetAsync(nextPreset)
                     }
                     msg.hfpPaddingMs?.let { updateHfpPadding(it) }
@@ -416,6 +422,14 @@ class SmokeTestForegroundService : Service() {
         telemetry.counters.videoTargetFps.set(activeVideoPreset.fps.toLong())
         telemetry.counters.thermalStatus.set(thermalStatus.toLong())
         telemetry.start()
+        thermalGovernor.reset(activeVideoPreset)
+        thermalTickJob?.cancel()
+        thermalTickJob = serviceScope.launch {
+            while (isActive && serverRunning.get()) {
+                delay(THERMAL_TICK_INTERVAL_MS)
+                evaluateThermalGovernor()
+            }
+        }
 
         // Without it the locked phone may not answer the car.
         acquireWakeLock()
@@ -529,6 +543,8 @@ class SmokeTestForegroundService : Service() {
         serverRunning.set(false)
         clientConnected.set(false)
         carWaitJob.getAndSet(null)?.cancel()
+        thermalTickJob?.cancel()
+        thermalTickJob = null
         webServer.stop()
         activeLink.set(null)
 
@@ -657,6 +673,7 @@ class SmokeTestForegroundService : Service() {
                 },
                 onTouchSent = telemetry.counters.touchDelays::add,
                 night = nightMode,
+                onEncodedWireFrameSlice = ::onEncodedFrameSlice,
             )
         }
         encoder = source
@@ -667,16 +684,19 @@ class SmokeTestForegroundService : Service() {
         }
     }
 
-    private fun onEncodedFrame(wireFrame: ByteArray, isKeyframe: Boolean) {
+    private fun onEncodedFrame(wireFrame: ByteArray, isKeyframe: Boolean) =
+        onEncodedFrameSlice(wireFrame, 0, wireFrame.size, isKeyframe)
+
+    private fun onEncodedFrameSlice(buffer: ByteArray, offset: Int, length: Int, isKeyframe: Boolean) {
         telemetry.counters.videoFramesEncoded.incrementAndGet()
         if (!clientConnected.get()) return
         telemetry.counters.frameGaps.mark()
-        videoBoost.onFrame(allowed = thermalStatus < PowerManager.THERMAL_STATUS_MODERATE)
-        if (sendVideo(wireFrame, isKeyframe)) {
-            lastSentVideoSeq.set(WireFormat.videoSeq(wireFrame))
+        videoBoost.onFrame(allowed = VideoBoost.isAllowed(thermalStatus))
+        if (sendVideoSlice(buffer, offset, length, isKeyframe)) {
+            lastSentVideoSeq.set(WireFormat.videoSeq(buffer, offset))
             sendQueueBroken = false
             telemetry.counters.videoFramesSent.incrementAndGet()
-            telemetry.counters.videoBytesSent.addAndGet(wireFrame.size.toLong())
+            telemetry.counters.videoBytesSent.addAndGet(length.toLong())
             if (isKeyframe) telemetry.counters.videoKeyframesSent.incrementAndGet()
         } else {
             telemetry.counters.videoFramesDropped.incrementAndGet()
@@ -697,9 +717,9 @@ class SmokeTestForegroundService : Service() {
         }
     }
 
-    private fun sendVideo(frame: ByteArray, isKeyframe: Boolean): Boolean = when (activeLink.get()) {
-        TransportMode.WEBSOCKET -> webSockets.sendVideo(frame, isKeyframe)
-        TransportMode.WEBTRANSPORT -> wtBridge.sendVideo(wtHandle.get(), frame, isKeyframe)
+    private fun sendVideoSlice(buffer: ByteArray, offset: Int, length: Int, isKeyframe: Boolean): Boolean = when (activeLink.get()) {
+        TransportMode.WEBSOCKET -> webSockets.sendVideoSlice(buffer, offset, length, isKeyframe)
+        TransportMode.WEBTRANSPORT -> wtBridge.sendVideoSlice(wtHandle.get(), buffer, offset, length, isKeyframe)
         null -> false
     }
 
@@ -741,18 +761,45 @@ class SmokeTestForegroundService : Service() {
         videoBoost.stop()
     }
 
+    private fun evaluateThermalGovernor() {
+        if (!streamWanted()) return
+        val decision = thermalGovernor.evaluate(thermalStatus) ?: return
+        telemetry.recordEvent(
+            "thermal_governor",
+            "${decision.kind.name.lowercase(Locale.ROOT)} ${decision.from.id}->${decision.to.id} (${decision.reason})",
+        )
+        switchPictureAsync(preset = decision.to, persist = false, isUserAction = false) { activeViewport }
+    }
+
     /**
      * Dispatches video preset changes onto [serviceScope] (never blocking the Rust JNI/Tokio
      * thread or the Android main thread) and avoids redundant MediaCodec teardown/restart
      * when the requested preset already matches the active running encoder.
      */
-    private fun switchVideoPresetAsync(preset: VideoPreset) = switchPictureAsync(preset) { activeViewport }
+    private fun switchVideoPresetAsync(
+        preset: VideoPreset,
+        persist: Boolean = true,
+        isUserAction: Boolean = true,
+    ) = switchPictureAsync(preset, persist = persist, isUserAction = isUserAction) { activeViewport }
 
-    private fun switchPictureAsync(preset: VideoPreset, viewport: WireFormat.Viewport?) = switchPictureAsync(preset) { viewport }
+    private fun switchPictureAsync(
+        preset: VideoPreset,
+        viewport: WireFormat.Viewport?,
+        persist: Boolean = true,
+        isUserAction: Boolean = true,
+    ) = switchPictureAsync(preset, persist = persist, isUserAction = isUserAction) { viewport }
 
-    private fun switchPictureAsync(preset: VideoPreset, viewport: () -> WireFormat.Viewport?) {
+    private fun switchPictureAsync(
+        preset: VideoPreset,
+        persist: Boolean = true,
+        isUserAction: Boolean = true,
+        viewport: () -> WireFormat.Viewport?,
+    ) {
         serviceScope.launch {
             synchronized(encoderLock) {
+                if (isUserAction) {
+                    thermalGovernor.onUserPresetSelected(preset)
+                }
                 val new = viewport()
                 val sameShape = (new ?: WireFormat.Viewport.WIDE).isClose(activeViewport ?: WireFormat.Viewport.WIDE)
                 if (!sameShape) {
@@ -762,7 +809,9 @@ class SmokeTestForegroundService : Service() {
                 val shapeCounts = TesmapsRuntime.store(this@SmokeTestForegroundService).getVideoSource() == VideoSourceKind.ANDROID_AUTO
                 val alreadyRunningSamePreset = preset == activeVideoPreset && (sameShape || !shapeCounts) && encoder != null
                 activeVideoPreset = preset
-                TesmapsRuntime.store(this@SmokeTestForegroundService).setVideoPreset(preset)
+                if (persist) {
+                    TesmapsRuntime.store(this@SmokeTestForegroundService).setVideoPreset(preset)
+                }
                 TesmapsRuntime.updateState { it.copy(videoPreset = preset) }
                 if (!streamWanted()) return@synchronized
                 if (alreadyRunningSamePreset) {
@@ -807,7 +856,7 @@ class SmokeTestForegroundService : Service() {
             )
             "set_video" -> {
                 TesmapsRuntime.store(this).takeChosenVideoPreset() // The page's choice is newer.
-                val preset = VideoPreset.fromDimensions(cmd.width, cmd.height)
+                val preset = VideoPreset.fromDimensions(cmd.width, cmd.height, cmd.fps)
                 switchVideoPresetAsync(preset)
             }
             "idr" -> encoder?.requestIdr()
@@ -1293,6 +1342,7 @@ class SmokeTestForegroundService : Service() {
         private const val CHANNEL_ID = "tesmaps_smoke_channel"
         private const val NOTIFICATION_ID = 4433
         private const val DROP_IDR_INTERVAL_MS = 500L
+        private const val THERMAL_TICK_INTERVAL_MS = 5_000L
         private const val WT_BIND_IP = "0.0.0.0"
         const val WT_PORT = 4433
 
