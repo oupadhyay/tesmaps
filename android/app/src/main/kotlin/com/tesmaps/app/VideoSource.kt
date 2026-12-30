@@ -46,6 +46,7 @@ class AndroidAutoSource(
     private val onStatus: (message: String, health: StageHealth) -> Unit,
     private val onTouchSent: (delayMs: Double) -> Unit,
     @Volatile private var night: Boolean,
+    private val flowControl: Boolean,
 ) : VideoSource {
     private val stopped = CountDownLatch(1)
     private val sequence = AtomicInteger()
@@ -94,22 +95,14 @@ class AndroidAutoSource(
                     if (!videoSeen) onStatus(message, StageHealth.PENDING)
                 }
 
-                override fun onVideo(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean) {
+                override fun onWireFrame(frame: ByteArray, timestampUs: Long, isKeyframe: Boolean) {
                     // The goodbye takes a moment. The page may already get frames from the next source.
                     if (stopped.count == 0L) return producer.onVideoDelivered(1)
                     if (!videoSeen) {
                         videoSeen = true
                         onStatus("Android Auto is streaming", StageHealth.OK)
                     }
-                    val frame = WireFormat.encodeVideoFrame(
-                        flags = if (isKeyframe) WireFormat.FLAG_VIDEO_KEYFRAME else 0,
-                        seq = sequence.getAndIncrement() and 0xFFFF,
-                        timestampUs = timestampUs,
-                        // Smaller than the video itself: the page shows only this part.
-                        width = config.width,
-                        height = config.height,
-                        payload = annexB,
-                    )
+                    WireFormat.setVideoSeq(frame, sequence.getAndIncrement() and 0xFFFF)
                     onEncodedWireFrame(frame, isKeyframe, producer)
                 }
 
@@ -126,6 +119,7 @@ class AndroidAutoSource(
             },
             microphone = microphone,
             nightMode = night,
+            flowControl = flowControl,
         )
         // For each session, so that a restarted one gets no credit for frames of the last.
         producer = VideoProducer(current::onVideoDelivered)

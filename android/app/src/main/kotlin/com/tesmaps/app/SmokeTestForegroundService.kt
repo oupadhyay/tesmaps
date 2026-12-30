@@ -684,6 +684,7 @@ class SmokeTestForegroundService : Service() {
                 },
                 onTouchSent = telemetry.counters.touchDelays::add,
                 night = nightMode,
+                flowControl = TesmapsRuntime.tuning.value.flowControl,
             )
         }
         encoder = source
@@ -1145,9 +1146,13 @@ class SmokeTestForegroundService : Service() {
         }
 
         serviceScope.launch {
+            var flowControl = TesmapsRuntime.tuning.value.flowControl
             TesmapsRuntime.tuning.collect { tuning ->
                 telemetry.counters.flowControl.set(if (tuning.flowControl) 1L else 0L)
                 applyMaxFps(tuning)
+                // Android Auto learns its window when a session starts, so the old behaviour needs a new one.
+                if (tuning.flowControl != flowControl) switchVideoSource()
+                flowControl = tuning.flowControl
             }
         }
 
