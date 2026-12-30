@@ -229,6 +229,9 @@ struct RadioStats {
     up_packets: AtomicU64,
 }
 
+const BYTES_PER_MS: f64 = 5000.0; // 40 Mbit/s
+const DELAY_MS: f64 = 2.0;
+
 /// One direction: a queue in front of a radio with a fixed rate, 2 ms of delay and pauses.
 async fn relay_direction(
     mut input: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
@@ -239,7 +242,6 @@ async fn relay_direction(
     stats: Arc<RadioStats>,
 ) {
     const QUEUE_PACKETS: usize = 600;
-    const BYTES_PER_MS: f64 = 5000.0; // 40 Mbit/s
     let mut queue: VecDeque<(f64, Vec<u8>)> = VecDeque::new();
     let mut next_pause = 0;
     let mut free_at = 0.0f64;
@@ -249,7 +251,7 @@ async fn relay_direction(
             next_pause += 1;
         }
         let away = pauses.get(next_pause).filter(|p| p.0 <= now).map(|p| p.1);
-        let ready = queue.front().map(|(at, _)| away.unwrap_or(0.0).max(at + 2.0).max(free_at));
+        let ready = queue.front().map(|(at, _)| away.unwrap_or(0.0).max(at + DELAY_MS).max(free_at));
         if ready.is_some_and(|at| at <= now) {
             let (_, packet) = queue.pop_front().unwrap();
             free_at = free_at.max(now - 1.0) + packet.len() as f64 / BYTES_PER_MS;
@@ -358,6 +360,41 @@ fn ideal_staleness(pauses: &[(f64, f64)], fps: u64, seconds: u64) -> Vec<f64> {
     stale
 }
 
+/// `ideal_staleness` lets a whole backlog arrive at once. A radio of 40 Mbit/s needs time for it, so this is the bound
+/// for a sender that must deliver every frame (H.264 needs them all): the same frames, first in first out, each byte
+/// sent once. `frames` are (made, bytes), in ms since the radio started.
+fn bound_staleness(frames: &[(f64, usize)], pauses: &[(f64, f64)]) -> Vec<f64> {
+    // What QUIC puts into and around it in a packet of 1452 bytes.
+    const PAYLOAD: usize = 1415;
+    const OVERHEAD: usize = 37;
+    let mut free_at = 0.0f64;
+    let mut arrivals = Vec::new();
+    for (made, bytes) in frames {
+        let packets = bytes.div_ceil(PAYLOAD);
+        let packet_ms = (bytes + OVERHEAD * packets) as f64 / packets as f64 / BYTES_PER_MS;
+        let mut at = 0.0;
+        for _ in 0..packets {
+            at = free_at.max(made + DELAY_MS);
+            at = pauses.iter().find(|p| p.0 <= at && at < p.1).map_or(at, |p| p.1);
+            free_at = at + packet_ms;
+        }
+        arrivals.push((at, *made));
+    }
+    let (Some(first), Some(last)) = (arrivals.first().copied(), arrivals.last().copied()) else { return Vec::new() };
+    let mut stale = Vec::new();
+    let mut next = 0;
+    let mut at = first.0;
+    while at < last.0 {
+        while next + 1 < arrivals.len() && arrivals[next + 1].0 <= at {
+            next += 1;
+        }
+        stale.push(at - arrivals[next].1);
+        at += 1.0;
+    }
+    stale.sort_by(f64::total_cmp);
+    stale
+}
+
 fn round(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
 }
@@ -377,6 +414,7 @@ async fn run() {
         .unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let port: u16 = lines.next_line().await.unwrap().unwrap().parse().unwrap();
+    let radio_start = now_us();
     let (relay, stats) = start_relay(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port), &radio, seed, seconds).await;
 
     let hashes = generate_epoch_window(SECRET, current_epoch(), Ipv4Addr::LOCALHOST).unwrap();
@@ -409,7 +447,7 @@ async fn run() {
         }
     });
 
-    let frames: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default(); // (made, arrived)
+    let frames: Arc<Mutex<Vec<(u64, u64, usize)>>> = Arc::default(); // (made, arrived, bytes)
     let arrived = frames.clone();
     tokio::spawn(async move {
         // The server may use one stream for all frames or one for each.
@@ -423,7 +461,7 @@ async fn run() {
                         return;
                     }
                     let made = u64::from_le_bytes(body[4..12].try_into().unwrap());
-                    arrived.lock().unwrap().push((made, now_us()));
+                    arrived.lock().unwrap().push((made, now_us(), body.len()));
                 }
             });
         }
@@ -437,11 +475,11 @@ async fn run() {
 
     let mut frames = frames.lock().unwrap().clone();
     frames.sort_unstable();
-    let mut ages: Vec<f64> = frames.iter().map(|(made, at)| (at - made) as f64 / 1000.0).collect();
+    let mut ages: Vec<f64> = frames.iter().map(|(made, at, _)| (at - made) as f64 / 1000.0).collect();
     ages.sort_by(f64::total_cmp);
 
     // What the driver sees: at each ms, how old is the newest picture in the car?
-    let mut by_arrival: Vec<(u64, u64)> = frames.iter().map(|(made, at)| (*at, *made)).collect();
+    let mut by_arrival: Vec<(u64, u64)> = frames.iter().map(|(made, at, _)| (*at, *made)).collect();
     by_arrival.sort_unstable();
     let mut stale = Vec::new();
     let mut newest = 0;
@@ -458,7 +496,11 @@ async fn run() {
         freezes = by_arrival.windows(2).filter(|w| w[1].0 - w[0].0 > 200_000).count();
     }
     stale.sort_by(f64::total_cmp);
-    let ideal = ideal_staleness(&pauses(&radio, seed, seconds), number("--fps", 60), seconds);
+    let plan = pauses(&radio, seed, seconds);
+    let ideal = ideal_staleness(&plan, number("--fps", 60), seconds);
+    let made: Vec<(f64, usize)> =
+        frames.iter().map(|(made, _, bytes)| ((made - radio_start) as f64 / 1000.0, *bytes)).collect();
+    let bound = bound_staleness(&made, &plan);
     let mut rtts = rtts.lock().unwrap().clone();
     rtts.sort_by(f64::total_cmp);
     let mut result = serde_json::json!({
@@ -470,6 +512,8 @@ async fn run() {
         "staleP99": round(percentile(&stale, 0.99)),
         "idealP50": round(percentile(&ideal, 0.5)), "idealP95": round(percentile(&ideal, 0.95)),
         "idealP99": round(percentile(&ideal, 0.99)),
+        "boundP50": round(percentile(&bound, 0.5)), "boundP95": round(percentile(&bound, 0.95)),
+        "boundP99": round(percentile(&bound, 0.99)),
         "freezesPerMin": round(freezes as f64 * 60.0 / seconds as f64),
         "rttP50": round(percentile(&rtts, 0.5)), "rttP95": round(percentile(&rtts, 0.95)),
         "lostPackets": stats.lost.load(Ordering::Relaxed),
