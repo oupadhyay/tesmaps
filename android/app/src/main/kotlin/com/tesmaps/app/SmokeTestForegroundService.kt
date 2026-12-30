@@ -132,6 +132,11 @@ class SmokeTestForegroundService : Service() {
 
     private lateinit var videoBoost: VideoBoost
 
+    private val credits by lazy {
+        VideoCredits({ TesmapsRuntime.tuning.value.flowControl }, telemetry.counters.videoDelivery)
+    }
+    private val heatRule = HeatRule()
+
     /** Android's thermal status: 0 is cool, 1 light and 2 moderate throttling. */
     @Volatile
     private var thermalStatus = PowerManager.THERMAL_STATUS_NONE
@@ -143,6 +148,7 @@ class SmokeTestForegroundService : Service() {
     }
 
     private val carWaitJob = AtomicReference<Job?>(null)
+    private var heatJob: Job? = null
     private var webAudioJob: Job? = null
     private var hfpJob: Job? = null
     private var micJob: Job? = null
@@ -152,6 +158,7 @@ class SmokeTestForegroundService : Service() {
         override fun onClientConnected(remoteAddr: String) {
             Log.i(TAG, "Tesla client connected over ${link.id}: $remoteAddr")
             activeLink.set(link)
+            credits.onLinkChanged()
             lastSentVideoSeq.set(-1)
             sendQueueBroken = false
             clientConnected.set(true)
@@ -205,6 +212,7 @@ class SmokeTestForegroundService : Service() {
             // After a transport switch, the old link times out while the new one is already streaming.
             if (!activeLink.compareAndSet(link, null)) return
             clientConnected.set(false)
+            credits.onLinkChanged()
             telemetry.counters.clientConnected.set(0L)
             telemetry.counters.link.set(null)
             telemetry.recordEvent("client_disconnected", "${link.linkName} $reason")
@@ -223,6 +231,11 @@ class SmokeTestForegroundService : Service() {
             }
         }
 
+        override fun onVideoDelivered(frames: Int) {
+            // The old link can still report while the new one carries the video.
+            if (activeLink.get() == link) credits.onDelivered(frames)
+        }
+
         override fun onControlMessage(jsonUtf8: ByteArray) {
             telemetry.counters.controlMessagesReceived.incrementAndGet()
             val msg = try {
@@ -235,6 +248,10 @@ class SmokeTestForegroundService : Service() {
 
             when (msg) {
                 is WireFormat.ControlMessage.Ping -> {
+                    if (activeLink.get() == link && credits.onCarAlive()) {
+                        telemetry.counters.flowStalls.incrementAndGet()
+                        telemetry.recordEvent("flow_control", "stalled: no delivery report for ${VideoCredits.STALL_MS} ms")
+                    }
                     sendControlMessage(
                         WireFormat.ControlMessage.Pong(
                             ts = msg.ts,
@@ -416,6 +433,8 @@ class SmokeTestForegroundService : Service() {
         telemetry.counters.videoTargetFps.set(activeVideoPreset.fps.toLong())
         telemetry.counters.thermalStatus.set(thermalStatus.toLong())
         telemetry.start()
+        telemetry.recordEvent("tuning", TesmapsRuntime.tuning.value.toString())
+        heatJob = serviceScope.launch { watchHeat() }
 
         // Without it the locked phone may not answer the car.
         acquireWakeLock()
@@ -529,6 +548,7 @@ class SmokeTestForegroundService : Service() {
         serverRunning.set(false)
         clientConnected.set(false)
         carWaitJob.getAndSet(null)?.cancel()
+        heatJob?.cancel()
         webServer.stop()
         activeLink.set(null)
 
@@ -539,6 +559,7 @@ class SmokeTestForegroundService : Service() {
         hfpScoManager.stopAndRelease()
 
         stopVideoEncoder()
+        credits.onLinkChanged()
 
         val handle = wtHandle.getAndSet(0L)
         if (handle != 0L) {
@@ -660,6 +681,7 @@ class SmokeTestForegroundService : Service() {
             )
         }
         encoder = source
+        source.setMaxFps(TesmapsRuntime.tuning.value.maxFps(heatRule.fps))
         if (!source.start()) {
             encoder = null
         } else if (kind == VideoSourceKind.TEST_PATTERN) {
@@ -667,18 +689,48 @@ class SmokeTestForegroundService : Service() {
         }
     }
 
-    private fun onEncodedFrame(wireFrame: ByteArray, isKeyframe: Boolean) {
+    /** Reads the heat while a car is connected, logs what [HeatRule] asks for and follows it if the user wants that. */
+    private suspend fun watchHeat() {
+        val power = getSystemService(PowerManager::class.java)
+        while (true) {
+            if (clientConnected.get()) {
+                val headroom = power.getThermalHeadroom(0)
+                telemetry.counters.thermalHeadroom.set(headroom)
+                val before = heatRule.fps
+                val asked = heatRule.update(SystemClock.elapsedRealtime(), thermalStatus, headroom)
+                telemetry.counters.heatRuleFps.set(asked.toLong())
+                if (asked != before) {
+                    val used = if (TesmapsRuntime.tuning.value.heatCap) "used" else "only watched"
+                    telemetry.recordEvent("heat_rule", "$asked fps at level $thermalStatus, headroom $headroom, $used")
+                    applyMaxFps(TesmapsRuntime.tuning.value)
+                }
+            }
+            delay(HeatRule.INTERVAL_MS)
+        }
+    }
+
+    private fun applyMaxFps(tuning: Tuning) {
+        val fps = tuning.maxFps(heatRule.fps)
+        telemetry.counters.maxFps.set(fps.toLong())
+        encoder?.setMaxFps(fps)
+    }
+
+    private fun onEncodedFrame(wireFrame: ByteArray, isKeyframe: Boolean, producer: VideoProducer) {
         telemetry.counters.videoFramesEncoded.incrementAndGet()
-        if (!clientConnected.get()) return
+        if (!clientConnected.get()) return producer.onVideoDelivered(1)
         telemetry.counters.frameGaps.mark()
-        videoBoost.onFrame(allowed = thermalStatus < PowerManager.THERMAL_STATUS_MODERATE)
+        val hot = thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
+        videoBoost.onFrame(if (hot) PerformanceHint.OFF else TesmapsRuntime.tuning.value.performanceHint)
+        credits.onSending(producer)
         if (sendVideo(wireFrame, isKeyframe)) {
             lastSentVideoSeq.set(WireFormat.videoSeq(wireFrame))
             sendQueueBroken = false
+            telemetry.counters.videoInFlight.set(credits.inFlight.toLong())
             telemetry.counters.videoFramesSent.incrementAndGet()
             telemetry.counters.videoBytesSent.addAndGet(wireFrame.size.toLong())
             if (isKeyframe) telemetry.counters.videoKeyframesSent.incrementAndGet()
         } else {
+            credits.onRefused(producer)
             telemetry.counters.videoFramesDropped.incrementAndGet()
             // One refused frame makes the ones after it useless until the next keyframe.
             val reason = if (sendQueueBroken) telemetry.counters.videoDropsUntilKeyframe else telemetry.counters.videoDropsQueueFull
@@ -709,11 +761,17 @@ class SmokeTestForegroundService : Service() {
         null -> false
     }
 
-    /** A full send queue refuses frames until the next keyframe, so ask for one, at most twice a second. */
+    /**
+     * A full send queue refuses frames until the next keyframe, so ask for one, at most twice a second. With flow
+     * control this is only the fallback: Android Auto then stops before the queue is full.
+     */
     private fun requestIdrAfterDrop() {
         val now = SystemClock.elapsedRealtime()
         val last = lastDropIdrMs.get()
-        if (now - last >= DROP_IDR_INTERVAL_MS && lastDropIdrMs.compareAndSet(last, now)) encoder?.requestIdr()
+        if (now - last >= DROP_IDR_INTERVAL_MS && lastDropIdrMs.compareAndSet(last, now)) {
+            telemetry.counters.videoRestarts.incrementAndGet()
+            encoder?.requestIdr()
+        }
     }
 
     /** Tells a connected client to reconnect. A client that lost its link reads the new mode on its next retry. */
@@ -1079,6 +1137,13 @@ class SmokeTestForegroundService : Service() {
         }
 
         serviceScope.launch {
+            TesmapsRuntime.tuning.collect { tuning ->
+                telemetry.counters.flowControl.set(if (tuning.flowControl) 1L else 0L)
+                applyMaxFps(tuning)
+            }
+        }
+
+        serviceScope.launch {
             TesmapsRuntime.screenVisible.flatMapLatest { visible ->
                 if (visible) telemetry.latestSample.filterNotNull() else emptyFlow()
             }.collect { sample ->
@@ -1149,7 +1214,12 @@ class SmokeTestForegroundService : Service() {
         }
     }
 
-    /** Guarded by [encoderLock], like the video source it serves. */
+    /**
+     * Guarded by [encoderLock], like the video source it serves.
+     *
+     * Android honours this lock only while the phone itself is a client of a Wi-Fi network, its screen is on and this
+     * app is in front. So it helps a test at home and does nothing, good or bad, for the hotspot in the car.
+     */
     private fun acquireWifiLock() {
         try {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager

@@ -19,6 +19,9 @@ enum class VideoSourceKind(val id: String, val label: String) {
     }
 }
 
+/** Takes each new wire frame, on the producer's thread. The producer gets every frame back through [VideoCredits]. */
+typealias WireFrameSink = (wireFrame: ByteArray, isKeyframe: Boolean, producer: VideoProducer) -> Unit
+
 /** Produces encoded wire frames for the browser and takes its touches. */
 interface VideoSource {
     fun start(): Boolean
@@ -26,9 +29,6 @@ interface VideoSource {
     fun requestIdr()
     fun onTouch(event: WireFormat.TouchEvent)
     fun setNightMode(night: Boolean) {}
-
-    /** [frames] frames from this source left the phone, or never will. The source may hold back new ones until then. */
-    fun onVideoDelivered(frames: Int) {}
 
     /** The most frames per second worth making now. Takes effect without a restart of the stream. */
     fun setMaxFps(fps: Int) {}
@@ -42,7 +42,7 @@ class AndroidAutoSource(
     private val identityDir: File,
     private val config: AapVideoConfig,
     private val microphone: AapMicrophone,
-    private val onEncodedWireFrame: (wireFrame: ByteArray, isKeyframe: Boolean) -> Unit,
+    private val onEncodedWireFrame: WireFrameSink,
     private val onStatus: (message: String, health: StageHealth) -> Unit,
     private val onTouchSent: (delayMs: Double) -> Unit,
     @Volatile private var night: Boolean,
@@ -83,6 +83,7 @@ class AndroidAutoSource(
         val ended = CountDownLatch(1)
         var retry = true
         var videoSeen = false
+        lateinit var producer: VideoProducer
         val current = AapSession(
             identity,
             config,
@@ -92,6 +93,8 @@ class AndroidAutoSource(
                 }
 
                 override fun onVideo(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean) {
+                    // The goodbye takes a moment. The page may already get frames from the next source.
+                    if (stopped.count == 0L) return producer.onVideoDelivered(1)
                     if (!videoSeen) {
                         videoSeen = true
                         onStatus("Android Auto is streaming", StageHealth.OK)
@@ -105,7 +108,7 @@ class AndroidAutoSource(
                         height = config.height,
                         payload = annexB,
                     )
-                    onEncodedWireFrame(frame, isKeyframe)
+                    onEncodedWireFrame(frame, isKeyframe, producer)
                 }
 
                 override fun onTouchSent(delayMs: Double) = this@AndroidAutoSource.onTouchSent(delayMs)
@@ -122,6 +125,8 @@ class AndroidAutoSource(
             microphone = microphone,
             nightMode = night,
         )
+        // For each session, so that a restarted one gets no credit for frames of the last.
+        producer = VideoProducer(current::onVideoDelivered)
         session = current
         current.setMaxFps(maxFps)
         current.setNightMode(night) // It may have changed before the session was published.
@@ -143,10 +148,6 @@ class AndroidAutoSource(
 
     override fun onTouch(event: WireFormat.TouchEvent) {
         session?.sendTouch(event)
-    }
-
-    override fun onVideoDelivered(frames: Int) {
-        session?.onVideoDelivered(frames)
     }
 
     override fun setMaxFps(fps: Int) {

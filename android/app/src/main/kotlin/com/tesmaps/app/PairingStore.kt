@@ -13,6 +13,7 @@ object PairingCodeGenerator {
     // Unambiguous Crockford-like uppercase alphabet (excludes 0/O and 1/I for car typing)
     private const val ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     private val random = SecureRandom()
+    private val NOT_CODE = Regex("[^A-Z0-9]")
 
     fun generate(): String {
         val chars = CharArray(CODE_LENGTH)
@@ -27,7 +28,7 @@ object PairingCodeGenerator {
      * `secret.trim().uppercase().replace(/[^A-Z0-9]/g, "")`.
      */
     fun normalize(raw: String): String =
-        raw.trim().uppercase().replace(Regex("[^A-Z0-9]"), "")
+        raw.trim().uppercase().replace(NOT_CODE, "")
 
     fun formatForDisplay(code: String): String {
         val clean = normalize(code)
@@ -105,6 +106,24 @@ class PairingStore(context: Context) {
         prefs.edit().putString(KEY_VIDEO_SOURCE, source.id).apply()
     }
 
+    fun getTuning(): Tuning = Tuning().with(
+        flow = prefs.getString(KEY_FLOW_CONTROL, null),
+        cap = prefs.getString(KEY_HEAT_CAP, null),
+        hint = prefs.getString(KEY_PERFORMANCE_HINT, null),
+        fps = prefs.getInt(KEY_FPS_LIMIT, 0),
+    )
+
+    /** Stores only what differs from the default, so that a better default in a later version takes effect. */
+    fun setTuning(tuning: Tuning) {
+        val default = Tuning()
+        prefs.edit()
+            .putString(KEY_FLOW_CONTROL, (if (tuning.flowControl) "on" else "off").takeIf { tuning.flowControl != default.flowControl })
+            .putString(KEY_HEAT_CAP, (if (tuning.heatCap) "on" else "off").takeIf { tuning.heatCap != default.heatCap })
+            .putString(KEY_PERFORMANCE_HINT, tuning.performanceHint.id.takeIf { tuning.performanceHint != default.performanceHint })
+            .putInt(KEY_FPS_LIMIT, tuning.fpsLimit)
+            .apply()
+    }
+
     fun getHfpPaddingMs(): Int =
         prefs.getInt(KEY_HFP_PADDING_MS, HfpScoAudioManager.DEFAULT_PADDING_MS)
             .coerceIn(HfpScoAudioManager.MIN_PADDING_MS, HfpScoAudioManager.MAX_PADDING_MS)
@@ -126,6 +145,10 @@ class PairingStore(context: Context) {
         private const val KEY_VIDEO_PRESET_CHOSEN = "video_preset_chosen_here"
         private const val KEY_TRANSPORT = "transport"
         private const val KEY_VIDEO_SOURCE = "video_source"
+        private const val KEY_FLOW_CONTROL = "flow_control"
+        private const val KEY_HEAT_CAP = "heat_cap"
+        private const val KEY_PERFORMANCE_HINT = "performance_hint"
+        private const val KEY_FPS_LIMIT = "fps_limit"
         private const val KEY_HFP_PADDING_MS = "hfp_padding_ms"
     }
 }

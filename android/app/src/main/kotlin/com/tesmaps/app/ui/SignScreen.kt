@@ -81,6 +81,7 @@ class SignActions(
     val selectResolution: (VideoPreset) -> Unit = {},
     val selectTransport: (TransportMode) -> Unit = {},
     val selectSource: (VideoSourceKind) -> Unit = {},
+    val setFlowControl: (Boolean) -> Unit = {},
     val changeVoicePause: (Int) -> Unit = {},
     val testWebAudio: () -> Unit = {},
     val testBluetoothAudio: () -> Unit = {},
@@ -354,6 +355,7 @@ private fun DetailsPanel(state: SmokeTestUiState, version: String, actions: Sign
                     }
                 }
             }
+            ButtonRow("Match the car’s connection", if (state.flowControl) "On" else "Off") { actions.setFlowControl(!state.flowControl) }
             DetailRow("Pause before voice prompts") {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     RowButton("−") { actions.changeVoicePause((state.hfpPaddingMs - PAUSE_STEP_MS).coerceAtLeast(HfpScoAudioManager.MIN_PADDING_MS)) }

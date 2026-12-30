@@ -9,7 +9,8 @@ import java.io.File
 
 /**
  * Tells Android how long the video threads work on each frame, so that it raises the CPU speed before frames queue up
- * and not after. Unproven: only a phone can show whether it helps.
+ * and not after. Unproven: only a phone can show whether it helps or only heats, so [Tuning.performanceHint] can turn it
+ * off or make it prefer the small cores.
  */
 class VideoBoost(context: Context, private val onEvent: (String) -> Unit) {
     private val manager =
@@ -19,16 +20,22 @@ class VideoBoost(context: Context, private val onEvent: (String) -> Unit) {
     private var session: PerformanceHintManager.Session? = null
     private var frameThread: Thread? = null
     private var lastCpuNs = 0L
+    private var mode = PerformanceHint.OFF
 
     /** The threads that send the video depend on the link, so start over for each new client. */
     fun onNewLink() {
         restart = true
     }
 
-    /** Call on the thread that carries the frame. [allowed] is false while the phone is too hot for more CPU speed. */
+    /** Call on the thread that carries the frame, with [PerformanceHint.OFF] while the phone is too hot for more CPU speed. */
     @Synchronized
-    fun onFrame(allowed: Boolean) {
+    fun onFrame(wanted: PerformanceHint) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || manager == null) return
+        if (wanted != mode) {
+            mode = wanted
+            restart = true
+        }
+        if (wanted == PerformanceHint.OFF) return stop()
         val cpuNs = Debug.threadCpuTimeNanos()
         val workNs = cpuNs - lastCpuNs
         lastCpuNs = cpuNs
@@ -37,7 +44,6 @@ class VideoBoost(context: Context, private val onEvent: (String) -> Unit) {
             frameThread = Thread.currentThread()
             restart = true
         }
-        if (!allowed) return stop()
         if (restart) {
             restart = false
             start(manager)
@@ -48,6 +54,7 @@ class VideoBoost(context: Context, private val onEvent: (String) -> Unit) {
 
     @Synchronized
     fun stop() {
+        if (session == null) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) runCatching { session?.close() }
         session = null
         restart = true
@@ -58,7 +65,10 @@ class VideoBoost(context: Context, private val onEvent: (String) -> Unit) {
         runCatching { session?.close() }
         val threads = videoThreads(File("/proc/self/task"))
         session = runCatching { manager.createHintSession(threads, TARGET_NS) }.getOrNull()
-        onEvent(if (session != null) "on for ${threads.size} threads" else "not supported by this phone")
+        if (mode == PerformanceHint.EFFICIENT && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            runCatching { session?.setPreferPowerEfficiency(true) }
+        }
+        onEvent(if (session != null) "${mode.id} for ${threads.size} threads" else "not supported by this phone")
     }
 
     companion object {

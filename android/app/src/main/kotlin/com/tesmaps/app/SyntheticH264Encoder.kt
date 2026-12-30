@@ -28,7 +28,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class SyntheticH264Encoder(
     private val preset: VideoPreset,
-    private val onEncodedWireFrame: (wireFrame: ByteArray, isKeyframe: Boolean) -> Unit,
+    private val onEncodedWireFrame: WireFrameSink,
     private val onError: (String) -> Unit,
 ) : VideoSource {
     data class TouchOverlayPoint(
@@ -449,7 +449,7 @@ class SyntheticH264Encoder(
                                     height = preset.height,
                                     payload = payload,
                                 )
-                                onEncodedWireFrame(wireFrame, isKeyframe)
+                                onEncodedWireFrame(wireFrame, isKeyframe, NEVER_WAITS)
                             }
                         }
                     } finally {
@@ -506,6 +506,8 @@ class SyntheticH264Encoder(
     }
 
     companion object {
+        /** The pattern keeps its own pace, also while the car does not take it. */
+        private val NEVER_WAITS = VideoProducer {}
         private const val TAG = "SyntheticH264Encoder"
         private const val I_FRAME_INTERVAL_SEC = 2
     }
