@@ -42,6 +42,11 @@ internal class VideoAcks(
     private var quietSince = 0L
     private var reportsWork = true
 
+    // Whether Android Auto had to wait for a permit.
+    private var fullSince = NEVER
+    private var wasHeld = false
+    private var releasedAt = 0L
+
     /** Frames that Android Auto counts as not acknowledged. */
     private val unacked: Int get() = owed + ready
 
@@ -50,9 +55,31 @@ internal class VideoAcks(
         intervalNs = if (fps <= 0) 0 else 1_000_000_000L / fps
     }
 
-    /** [madeAt] is the frame's own time, on any clock: it is free of the delay on the way here. */
+    /**
+     * [madeAt] is the frame's own time, on any clock: it is free of the delay on the way here.
+     *
+     * Returns true if Android Auto could not make this frame earlier, because the window was full for longer than two
+     * frame times. A frame that comes long after its permit is late for another reason: the picture stood still.
+     */
     @Synchronized
-    fun onFrame(now: Long, madeAt: Long = now) {
+    fun onFrame(now: Long, madeAt: Long = now): Boolean {
+        val afterHold = isHeld(now) || (wasHeld && now - releasedAt < ANSWER_NS)
+        wasHeld = false
+        track(now, madeAt)
+        fullSince = if (unacked >= window) now else NEVER
+        return afterHold
+    }
+
+    private fun isHeld(now: Long) = fullSince != NEVER && now - fullSince > 2 * maxOf(intervalNs, tickNs)
+
+    /** Android Auto has a permit again. */
+    private fun endHold(now: Long) {
+        if (isHeld(now)) wasHeld = true
+        if (fullSince != NEVER) releasedAt = now
+        fullSince = NEVER
+    }
+
+    private fun track(now: Long, madeAt: Long) {
         heldSince = now
         keepOffTheTick(now, madeAt)
         // Android Auto stops waiting for its window after a while and sends a frame without a permit. Such a frame
@@ -117,7 +144,9 @@ internal class VideoAcks(
 
     /** Forgets all frames, for a new stream, and returns how many acknowledgements the old one still gets. */
     @Synchronized
-    fun reset(): Int {
+    fun reset(now: Long): Int {
+        endHold(now)
+        if (wasHeld) releasedAt = now // The first frame of the new stream still ends the freeze.
         releaseAll()
         return ready.also { ready = 0 }
     }
@@ -137,8 +166,12 @@ internal class VideoAcks(
             releaseAll()
         }
         if (ready == 0) return 0
-        if (intervalNs == 0L) return ready.also { ready = 0 }
+        if (intervalNs == 0L) {
+            endHold(now)
+            return ready.also { ready = 0 }
+        }
         if (now < turnAt()) return 0
+        endHold(now)
         if (isSpare()) heldSince = now
         ready--
         // Keep to the grid for an even rhythm, but do not make up for a pause.
@@ -185,6 +218,9 @@ internal class VideoAcks(
         const val PACED_WINDOW = 2
         /** Longer than nearly all stalls of the car's link. Android Auto reports an error only after many such waits. */
         const val OVERDUE_NS = 2_000_000_000L
+        /** From a permit to the frame that it allows: a tick of the display, the encoder and the way here. */
+        const val ANSWER_NS = 150_000_000L
+        const val NEVER = Long.MIN_VALUE
         const val BURST_NS = 250_000_000L
         const val REPORT_GAP_NS = 500_000_000L
         /** Both servers drop a silent client after 20 s. If the client is still there, its reports are broken. */
