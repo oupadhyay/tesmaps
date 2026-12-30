@@ -19,8 +19,11 @@ data class Tuning(
     val flowControl: Boolean = true,
     /** Follow [HeatRule]. Off: only log it. */
     val heatCap: Boolean = false,
-    /** Acknowledge Android Auto's data at once, see [QuickAck]. Costs about 25 us per frame on the emulator. */
-    val quickAck: Boolean = false,
+    /**
+     * Acknowledge Android Auto's data at once, see [QuickAck]. It costs 10 to 45 us per frame on the emulator and
+     * takes away a wait of up to 45 ms for frames above 16 KB.
+     */
+    val quickAck: Boolean = true,
     val performanceHint: PerformanceHint = PerformanceHint.ON,
     /** For measurements: a fixed limit. 0 for none. */
     val fpsLimit: Int = 0,
