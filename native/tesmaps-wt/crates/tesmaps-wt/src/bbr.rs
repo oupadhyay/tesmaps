@@ -235,7 +235,6 @@ pub struct TesmapsBbr {
     sample_start_time: Instant,
     prev_window_max_sent: Option<Instant>,
     window_max_sent: Option<Instant>,
-    last_sent_time: Option<Instant>,
     idle_since_last_ack: bool,
     max_bw: WindowedMax, // bytes per second
     ack_agg: AckAggregation,
@@ -266,6 +265,7 @@ pub struct TesmapsBbr {
     batch_lost_bytes: u64,
     batch_ecn_ce: bool,
     last_ecn_round: Option<u64>,
+    ecn_cwnd_cap: Option<u64>,
 }
 
 impl TesmapsBbr {
@@ -287,7 +287,6 @@ impl TesmapsBbr {
             sample_start_time: now,
             prev_window_max_sent: None,
             window_max_sent: None,
-            last_sent_time: None,
             idle_since_last_ack: true,
             max_bw: WindowedMax::new(BW_FILTER_ROUNDS),
             ack_agg: AckAggregation::new(),
@@ -310,6 +309,7 @@ impl TesmapsBbr {
             batch_lost_bytes: 0,
             batch_ecn_ce: false,
             last_ecn_round: None,
+            ecn_cwnd_cap: None,
         }
     }
 
@@ -598,19 +598,24 @@ impl TesmapsBbr {
             self.cwnd = (self.cwnd + acked).min(target.max(self.init_cwnd));
         }
 
-        // Mild bounded reaction to ECN CE marks (at most once per round) without collapsing video.
-        if self.batch_ecn_ce && self.last_ecn_round != Some(self.round_count) {
-            self.last_ecn_round = Some(self.round_count);
-            self.cwnd = (self.cwnd * ECN_CWND_NUMERATOR / ECN_CWND_DENOMINATOR).max(self.min_cwnd);
-            if self.recovery_state == RecoveryState::NotInRecovery {
-                self.recovery_state = RecoveryState::Conservation;
-                self.recovery_end_pn = self.max_sent_pn;
-                self.recovery_window = self.cwnd;
-            }
+        // Release the 1-round ECN cap once a full round has elapsed.
+        if self.last_ecn_round.is_some_and(|r| self.round_count > r) {
+            self.ecn_cwnd_cap = None;
         }
 
         self.cwnd = self.cwnd.max(self.min_cwnd);
         self.update_recovery(acked, in_flight, is_round_start);
+
+        // Mild bounded reaction to ECN CE marks (at most once per round), applied after
+        // `update_recovery` and held as a 1-round ceiling so it is not undone on the next ACK batch.
+        if self.batch_ecn_ce && self.last_ecn_round != Some(self.round_count) {
+            self.last_ecn_round = Some(self.round_count);
+            let reduced = (self.cwnd * ECN_CWND_NUMERATOR / ECN_CWND_DENOMINATOR).max(self.min_cwnd);
+            self.ecn_cwnd_cap = Some(reduced);
+        }
+        if let Some(cap) = self.ecn_cwnd_cap {
+            self.cwnd = self.cwnd.min(cap).max(self.min_cwnd);
+        }
     }
 
     fn record_ack_packet(&mut self, now: Instant, sent: Instant, bytes: u64, fallback_rtt: Duration) {
@@ -638,23 +643,12 @@ impl Controller for TesmapsBbr {
     fn on_sent(&mut self, now: Instant, _bytes: u64, last_packet_number: u64) {
         self.max_sent_pn = last_packet_number;
 
-        // Reset delivery-rate sampling anchor when resuming after an idle pause (e.g., static
-        // Android Auto screen where in-flight drained to zero or no packets were sent for >2 RTTs)
-        // so the pause duration is not folded into the first burst's bandwidth denominator.
-        let idle_gap = self
-            .min_rtt
-            .map(|r| r.saturating_mul(2).max(Duration::from_millis(20)))
-            .unwrap_or(Duration::from_millis(30));
-        let sent_gap_exceeded = self
-            .last_sent_time
-            .is_some_and(|prev| now.saturating_duration_since(prev) > idle_gap);
-        if self.idle_since_last_ack
-            || (sent_gap_exceeded && self.delivered_bytes == self.sample_start_delivered)
-        {
+        // Reset delivery-rate sampling anchor ONLY when resuming after true idle (in_flight == 0),
+        // never while packets are still in flight (which would shrink send_elapsed across Wi-Fi stalls).
+        if self.idle_since_last_ack {
             self.reset_bw_sample_anchor(now);
             self.idle_since_last_ack = false;
         }
-        self.last_sent_time = Some(now);
     }
 
     fn on_ack(

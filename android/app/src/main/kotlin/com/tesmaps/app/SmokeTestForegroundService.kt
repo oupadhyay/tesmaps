@@ -284,11 +284,9 @@ class SmokeTestForegroundService : Service() {
                             )
                         }
                         // A page from before this setting sends no shape and shows only 16:9.
-                        if (chosen != null) {
-                            switchPictureAsync(chosen, msg.viewport, persist = true, isUserAction = true)
-                        } else {
-                            reconcileClientConfigAsync(pagePreset, msg.viewport)
-                        }
+                        // Route through reconcileClientConfigAsync so a stale KEY_VIDEO_PRESET_CHOSEN
+                        // never bumps an actively thermal-throttled phone back up or triggers a 180s lockout.
+                        reconcileClientConfigAsync(chosen ?: pagePreset, msg.viewport)
                     } else if (msg.width != null || msg.height != null) {
                         val nextPreset = VideoPreset.fromDimensions(msg.width, msg.height, msg.fps)
                         reconcileClientConfigAsync(nextPreset, null, keepViewport = true)
@@ -374,6 +372,11 @@ class SmokeTestForegroundService : Service() {
             }
             ACTION_UPDATE_VIDEO_PRESET -> {
                 val preset = VideoPreset.fromId(intent.getStringExtra(EXTRA_VIDEO_PRESET))
+                // If already connected, switchVideoPresetAsync pushes the new preset straight to the car,
+                // so clear KEY_VIDEO_PRESET_CHOSEN to avoid stale reconnect overrides after later thermal steps.
+                if (clientConnected.get()) {
+                    TesmapsRuntime.store(this).takeChosenVideoPreset()
+                }
                 switchVideoPresetAsync(preset)
             }
             ACTION_UPDATE_HFP_PADDING -> {
