@@ -99,6 +99,14 @@ def build(target):
     return name, tree
 
 
+CLOCK_DRIFT_MS = 50
+
+
+def slept():
+    """Seconds this Mac has slept since it started: the monotonic clock stops during sleep, the other one doesn't."""
+    return time.time() - time.monotonic()
+
+
 class Rig:
     """Starts the parts in order and stops them in the other order, also after an error."""
 
@@ -163,6 +171,7 @@ def run(name, tree, args, radio, seed, outages=(), seconds=None):
         if "playing" not in first:
             raise SystemExit(f"The page shows no picture, see {folder}")
         time.sleep(2)  # The page's pacer settles.
+        awake = slept()
         cpu = cpu_seconds(server.pid)
         for part in (relay, car):
             part.stdin.write("go\n")
@@ -174,6 +183,8 @@ def run(name, tree, args, radio, seed, outages=(), seconds=None):
         server.stdin.write("q\n")  # Says goodbye to Android Auto.
         server.stdin.flush()
         server.wait(10)
+        if abs(slept() - awake) > 0.5:
+            raise SystemExit("This Mac slept during the run, so its numbers mean nothing. Open the lid and use caffeinate -s.")
     result = measure(folder, link, cpu)
     (folder / "result.json").write_text(json.dumps(result | {"name": name, "radio": radio, "seed": seed}, indent=1))
     return result
@@ -231,7 +242,8 @@ def measure(folder, link, cpu):
     downs = [(t["at"] / 1000) for t in source if t["event"] == "touch" and t["action"] == 0]
     there, back = [], []
     for down in car["downs"]:
-        arrived = next((t for t in downs if t >= down), None)
+        # The page's clock can drift a few ms from this Mac's, so an arrival can seem to come before its tap. Taps are 700 ms apart.
+        arrived = next((t for t in downs if t >= down - CLOCK_DRIFT_MS), None)
         if arrived is None or arrived - down > 5000:
             continue
         there.append(arrived - down)
