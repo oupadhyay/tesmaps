@@ -34,6 +34,8 @@ object WireFormat {
     // Video flags (byte 1 of videoFrame)
     const val FLAG_VIDEO_KEYFRAME: Int = 0x01
     const val FLAG_VIDEO_SPS_PPS_ONLY: Int = 0x02
+    /** Android Auto had to wait for the link before this frame, so the time before it was a freeze, not a still picture. */
+    const val FLAG_VIDEO_AFTER_HOLD: Int = 0x04
 
     // Audio stream IDs (byte 1 of audioFrame)
     const val AUDIO_STREAM_MEDIA: Int = 1
@@ -70,6 +72,7 @@ object WireFormat {
         val payload: ByteArray,
     ) {
         val isKeyframe: Boolean get() = (flags and FLAG_VIDEO_KEYFRAME) != 0
+        val isAfterHold: Boolean get() = (flags and FLAG_VIDEO_AFTER_HOLD) != 0
         val isSpsPpsOnly: Boolean get() = (flags and FLAG_VIDEO_SPS_PPS_ONLY) != 0
 
         override fun equals(other: Any?): Boolean {
@@ -254,7 +257,7 @@ object WireFormat {
      * Encodes a 16-byte video frame header + Annex-B H.264 NALU payload.
      * Layout:
      *   [0]     = 0x01
-     *   [1]     = flags (0x01=KEYFRAME, 0x02=SPS_PPS_ONLY)
+     *   [1]     = flags (0x01=KEYFRAME, 0x02=SPS_PPS_ONLY, 0x04=AFTER_HOLD)
      *   [2..3]  = u16 LE seq
      *   [4..11] = u64 LE timestampUs
      *   [12..13]= u16 LE width

@@ -56,6 +56,14 @@ class WireFormatTest {
     }
 
     @Test
+    fun aFrameAfterAHoldIsStillAnOrdinaryFrame() {
+        val flags = WireFormat.FLAG_VIDEO_KEYFRAME or WireFormat.FLAG_VIDEO_AFTER_HOLD
+        val decoded = WireFormat.decodeVideoFrame(WireFormat.encodeVideoFrame(flags, 7, 8, 1280, 720, byteArrayOf(1, 2)))
+        assertEquals(listOf(true, true, false), listOf(decoded.isKeyframe, decoded.isAfterHold, decoded.isSpsPpsOnly))
+        assertArrayEquals(byteArrayOf(1, 2), decoded.payload)
+    }
+
+    @Test
     fun audioFrameEncodeDecodeMatchesExactByteLayout() {
         val samples = shortArrayOf(0, 1000, -1000, Short.MAX_VALUE, Short.MIN_VALUE)
         val tsUs = 9_876_543_210L

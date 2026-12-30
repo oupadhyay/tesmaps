@@ -378,7 +378,7 @@ class AapSession(
         var timestampUs = 0L
         if (hasPicture) for (i in AapMessage.PAYLOAD until WireFormat.VIDEO_HEADER_SIZE) timestampUs = (timestampUs shl 8) or (message[i].toLong() and 0xFF)
         // The listener may report the frame from inside its call, so it has to count before that.
-        videoAcks.onFrame(System.nanoTime(), timestampUs * 1_000)
+        val afterHold = videoAcks.onFrame(System.nanoTime(), timestampUs * 1_000)
         if (hasPicture) {
             val types = AnnexBHelper.leadingNaluTypes(message, WireFormat.VIDEO_HEADER_SIZE)
             val isKeyframe = AnnexBHelper.hasNaluType(types, AnnexBHelper.NALU_TYPE_IDR)
@@ -390,7 +390,7 @@ class AapSession(
             // The phone sends SPS and PPS once per stream; a browser that joins later needs them again.
             val needsConfig = isKeyframe && !AnnexBHelper.hasNaluType(types, AnnexBHelper.NALU_TYPE_SPS)
             val frame = if (needsConfig) withCodecConfig(message) else message
-            val flags = if (isKeyframe) WireFormat.FLAG_VIDEO_KEYFRAME else 0
+            val flags = (if (isKeyframe) WireFormat.FLAG_VIDEO_KEYFRAME else 0) or (if (afterHold) WireFormat.FLAG_VIDEO_AFTER_HOLD else 0)
             WireFormat.writeVideoHeader(frame, flags, 0, timestampUs, video.width, video.height)
             listener.onWireFrame(frame, timestampUs, isKeyframe)
         } else {
@@ -412,7 +412,7 @@ class AapSession(
      * their own session id, and count no more.
      */
     private fun endVideoStream(live: AapConnection, nextAck: ByteArray? = null) = synchronized(ackLock) {
-        repeat(videoAcks.reset()) { live.send(AapChannel.VIDEO, videoAck) }
+        repeat(videoAcks.reset(System.nanoTime())) { live.send(AapChannel.VIDEO, videoAck) }
         if (nextAck != null) videoAck = nextAck
     }
 

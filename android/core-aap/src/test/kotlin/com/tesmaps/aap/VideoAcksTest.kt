@@ -87,10 +87,51 @@ class VideoAcksTest {
     }
 
     @Test
+    fun marksOnlyTheFrameThatHadToWaitForItsPermit() {
+        val acks = VideoAcks(window = 8, flowControl = true)
+        fun report(frames: Int) {
+            acks.onDelivered(frames, now)
+            acks.take(now)
+        }
+
+        // The window is full for 1 s: the next frame ends a freeze, and the one after it does not.
+        assertTrue((1..8).none { acks.onFrame(now) })
+        now += 1 * s
+        report(8)
+        now += 30 * ms
+        assertEquals(listOf(true, false), List(2) { acks.onFrame(now) })
+
+        // Full for two frame times: that is no freeze.
+        repeat(6) { acks.onFrame(now) }
+        now += 33 * ms
+        report(8)
+        now += 17 * ms
+        assertEquals(false, acks.onFrame(now))
+
+        // Full for 1 s, and then the picture stood still.
+        repeat(7) { acks.onFrame(now) }
+        now += 1 * s
+        report(8)
+        now += 1 * s
+        assertEquals(false, acks.onFrame(now))
+
+        // Android Auto stopped waiting, so each of its frames came late.
+        repeat(7) { acks.onFrame(now) }
+        assertEquals(listOf(true, true), List(2) { now += 125 * ms; acks.onFrame(now) })
+
+        // The video restarts while the window is full.
+        now += 1 * s
+        acks.reset(now)
+        now += 400 * ms
+        acks.reset(now)
+        assertEquals(true, acks.onFrame(now))
+    }
+
+    @Test
     fun aNewStreamStartsWithNothingOwed() {
         val acks = VideoAcks(window = 8, flowControl = true)
         repeat(8) { acks.onFrame(now) }
-        assertEquals(8, acks.reset())
+        assertEquals(8, acks.reset(now))
         assertEquals(0, acks.take(now))
         assertEquals(Long.MAX_VALUE, acks.nextTakeAt())
     }

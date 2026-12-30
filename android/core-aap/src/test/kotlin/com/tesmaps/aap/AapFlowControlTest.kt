@@ -17,7 +17,7 @@ class AapFlowControlTest {
 
     /** Does what the app and its server do with a frame: a queue, a slow link, a report, a restart after a refusal. */
     private class Link(private val capacity: Int, @Volatile var latencyMs: Long, private val reports: Boolean = true) : AapSession.Listener {
-        class Arrived(val index: Int, val isKeyframe: Boolean, val atNs: Long, val ageMs: Double)
+        class Arrived(val index: Int, val isKeyframe: Boolean, val afterHold: Boolean, val atNs: Long, val ageMs: Double)
         private class Queued(val frame: ByteArray, val timestampUs: Long, val isKeyframe: Boolean, val atNs: Long)
 
         lateinit var session: AapSession
@@ -59,8 +59,9 @@ class AapFlowControlTest {
                 }
                 queue.poll()
                 val now = System.nanoTime()
+                val isAfterHold = next.frame[1].toInt() and WireFormat.FLAG_VIDEO_AFTER_HOLD != 0
                 val picture = next.frame.copyOfRange(WireFormat.VIDEO_HEADER_SIZE, next.frame.size)
-                arrived.add(Arrived(FakeAndroidAuto.indexOf(picture, next.isKeyframe), next.isKeyframe, now, (now / 1_000 - next.timestampUs) / 1e3))
+                arrived.add(Arrived(FakeAndroidAuto.indexOf(picture, next.isKeyframe), next.isKeyframe, isAfterHold, now, (now / 1_000 - next.timestampUs) / 1e3))
                 if (reports) session.onVideoDelivered(1)
             }
         }.apply { isDaemon = true; start() }
@@ -194,6 +195,35 @@ class AapFlowControlTest {
             assertEquals(60.0, rateAfter, 6.0)
             assertEquals(1, phone.streams.get())
             assertEquals(0, link.refused)
+        }
+    }
+
+    @Test
+    fun marksTheFirstFrameAfterAStall() {
+        val phone = FakeAndroidAuto(certificates.phoneTls)
+        val link = Link(QUEUE, latencyMs = 40)
+        start(phone, link, flowControl = true)
+        link.up = false
+        Thread.sleep(1_000)
+        val lastBefore = phone.made.size - 1
+        link.up = true
+        Thread.sleep(1_000)
+        assertEquals(listOf(lastBefore + 1), link.arrived.filter { it.afterHold }.map { it.index })
+    }
+
+    @Test
+    fun doesNotMarkAStillPictureOrASteadyLimit() {
+        for (maxFps in listOf(60, 30)) {
+            val phone = FakeAndroidAuto(certificates.phoneTls)
+            val link = Link(QUEUE, latencyMs = 40)
+            start(phone, link, flowControl = true, maxFps = maxFps)
+            Thread.sleep(2_000)
+            phone.moving = false
+            Thread.sleep(1_000)
+            val before = link.arrived.size
+            phone.moving = true
+            waitUntil { link.arrived.size > before + 30 }
+            assertEquals("limit $maxFps", emptyList<Int>(), link.arrived.filter { it.afterHold }.map { it.index })
         }
     }
 

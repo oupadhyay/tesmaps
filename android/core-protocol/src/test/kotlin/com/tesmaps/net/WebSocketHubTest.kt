@@ -83,7 +83,7 @@ class WebSocketHubTest {
 
         // One payload for each WebSocket length format.
         for (size in listOf(60, 5_000, 200_000)) {
-            val frame = ByteArray(size) { it.toByte() }.also { it[0] = 1 }
+            val frame = ByteArray(size) { it.toByte() }.also { it[0] = 1; it[1] = (WireFormat.FLAG_VIDEO_KEYFRAME or WireFormat.FLAG_VIDEO_AFTER_HOLD).toByte() }
             assertTrue(hub.sendVideo(frame, true))
             assertArrayEquals(frame, client.received.poll(5, SECONDS))
         }
