@@ -4,6 +4,7 @@ members = [
     "crates/tesmaps-cert",
     "crates/tesmaps-wt",
     "crates/tesmaps-wt-demo",
+    "crates/tesmaps-wt-bench",
 ]
 
 [workspace.package]

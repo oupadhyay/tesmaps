@@ -1310,6 +1310,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tesmaps-wt-bench"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "tesmaps-cert",
+ "tesmaps-wt",
+ "tokio",
+ "wtransport",
+]
+
+[[package]]
 name = "tesmaps-wt-demo"
 version = "0.1.0"
 dependencies = [

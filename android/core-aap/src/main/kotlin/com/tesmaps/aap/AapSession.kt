@@ -123,6 +123,15 @@ class AapSession(
     }
 
     /**
+     * [frames] frames given to [Listener.onVideo] left the phone, or never will. With flow control, Android Auto gets
+     * its acknowledgement only now, so it makes no frames that the link cannot carry.
+     */
+    fun onVideoDelivered(frames: Int) {}
+
+    /** Paces the acknowledgements, so that Android Auto makes at most [fps] frames per second. Needs no restart. */
+    fun setMaxFps(fps: Int) {}
+
+    /**
      * AAP has no keyframe request, and Android Auto sends keyframes only every 35-55 s. Giving the screen back and
      * taking it again restarts the video stream, which begins with a keyframe after about half a second.
      */

@@ -17,6 +17,13 @@ interface ClientCallback {
     fun onClientDisconnected(reason: String)
     fun onControlMessage(jsonUtf8: ByteArray)
     fun onTouchEvent(touchBytes: ByteArray)
+
+    /**
+     * [frames] more video frames have left the phone, or were given up after the queue had accepted them. Every frame
+     * that `sendVideo` accepted is reported exactly once while its client is connected, so that the video source can
+     * wait for it. Called on a network thread: return quickly.
+     */
+    fun onVideoDelivered(frames: Int) {}
 }
 
 /**

@@ -1,0 +1,15 @@
+[package]
+name = "tesmaps-wt-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Video latency over a simulated car Wi-Fi link"
+publish = false
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+tesmaps-cert = { path = "../tesmaps-cert" }
+tesmaps-wt = { path = "../tesmaps-wt" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util", "io-std", "process"] }
+wtransport = { version = "0.7", default-features = false, features = ["ring"] }

@@ -43,6 +43,12 @@ pub trait ServerCallbacks: Send + Sync + 'static {
     fn on_control_message(&self, json_utf8: &[u8]);
     fn on_touch_event(&self, touch_bytes: &[u8]);
     fn on_server_error(&self, message: &str);
+    /// [frames] more video frames have left the phone, or were given up after the queue had accepted them. Every
+    /// frame for which `send_video` returned true is reported exactly once while its client is connected, so that
+    /// the video source can wait for it. Called on a network thread: return quickly.
+    fn on_video_delivered(&self, frames: u32) {
+        let _ = frames;
+    }
 }
 
 pub struct ServerParams {

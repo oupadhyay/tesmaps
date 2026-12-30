@@ -26,6 +26,12 @@ interface VideoSource {
     fun requestIdr()
     fun onTouch(event: WireFormat.TouchEvent)
     fun setNightMode(night: Boolean) {}
+
+    /** [frames] frames from this source left the phone, or never will. The source may hold back new ones until then. */
+    fun onVideoDelivered(frames: Int) {}
+
+    /** The most frames per second worth making now. Takes effect without a restart of the stream. */
+    fun setMaxFps(fps: Int) {}
 }
 
 /**
@@ -45,6 +51,7 @@ class AndroidAutoSource(
     private val sequence = AtomicInteger()
 
     @Volatile private var session: AapSession? = null
+    @Volatile private var maxFps = config.fps
 
     override fun start(): Boolean {
         val identity = try {
@@ -116,6 +123,7 @@ class AndroidAutoSource(
             nightMode = night,
         )
         session = current
+        current.setMaxFps(maxFps)
         current.setNightMode(night) // It may have changed before the session was published.
         current.start()
         if (stopped.count == 0L) current.stop() // stop() came before the session was published.
@@ -135,6 +143,15 @@ class AndroidAutoSource(
 
     override fun onTouch(event: WireFormat.TouchEvent) {
         session?.sendTouch(event)
+    }
+
+    override fun onVideoDelivered(frames: Int) {
+        session?.onVideoDelivered(frames)
+    }
+
+    override fun setMaxFps(fps: Int) {
+        maxFps = fps
+        session?.setMaxFps(fps)
     }
 
     override fun setNightMode(night: Boolean) {
