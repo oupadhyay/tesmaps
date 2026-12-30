@@ -3,15 +3,16 @@ package com.tesmaps.desktop
 import com.tesmaps.aap.AapSession
 import com.tesmaps.aap.AapVideoConfig
 import com.tesmaps.aap.HeadUnitIdentity
-import com.tesmaps.net.ClientCallback
 import com.tesmaps.net.LocalWebServer
 import com.tesmaps.net.TlsIdentity
 import com.tesmaps.net.TransportMode
 import com.tesmaps.net.WebSocketHub
+import com.tesmaps.net.WebTransportBridge
 import com.tesmaps.net.WireFormat
 import java.io.DataInputStream
 import java.io.File
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.system.exitProcess
 
@@ -29,10 +30,15 @@ Shows Android Auto (or a recorded clip) in a desktop browser, through the same c
   --720            ask Android Auto for 720p instead of 1080p
   --dpi <n>        Android Auto interface density (default: fits the shape)
   --view <w>x<h>   shape of the picture, as the phone gets it from the page (default 16:9)
+  --udp <port>     send over WebTransport on this port, through the Rust server, as the phone does by default. Needs
+                   JAVA_OPTS=-Djava.library.path=<folder of libtesmaps_wt.dylib>, see tools/perf/e2e.py
+  --no-flow        acknowledge each frame at once, so that Android Auto never waits for the link
+  --max-fps <n>    pace Android Auto to this rate
 """
 
 private interface Source {
     fun requestKeyframe()
+    fun onVideoDelivered(frames: Int) = Unit
     fun touch(event: WireFormat.TouchEvent) = Unit
     fun stop() = Unit
 }
@@ -60,21 +66,48 @@ fun main(args: Array<String>) {
     val done = CountDownLatch(1)
     lateinit var source: Source
 
+    val udpPort = option("--udp")?.toInt()
+    val bridge = WebTransportBridge()
+    var udpServer = 0L
     lateinit var hub: WebSocketHub
-    hub = WebSocketHub(
-        object : ClientCallback {
+    fun sendControl(json: ByteArray) = if (udpPort != null) bridge.sendControl(udpServer, json) else hub.sendControl(json)
+
+    val connected = AtomicBoolean()
+    /** Frames that a link accepted and has not reported yet. Android Auto gets each one back exactly once. */
+    val owed = AtomicInteger()
+    val lastSequence = AtomicInteger(-1)
+    val callback = object : WebTransportBridge.NativeCallback {
             override fun onClientConnected(remoteAddr: String) {
                 println("browser connected: $remoteAddr")
+                source.onVideoDelivered(owed.getAndSet(0))
+                lastSequence.set(-1)
+                connected.set(true)
                 source.requestKeyframe()
             }
 
-            override fun onClientDisconnected(reason: String) = println("browser disconnected: $reason")
+            override fun onClientDisconnected(reason: String) {
+                println("browser disconnected: $reason")
+                connected.set(false)
+                source.onVideoDelivered(owed.getAndSet(0))
+            }
+
+            override fun onVideoDelivered(frames: Int) {
+                val credit = owed.getAndUpdate { (it - frames).coerceAtLeast(0) }.coerceAtMost(frames)
+                if (credit > 0) source.onVideoDelivered(credit)
+            }
+
+            override fun onServerError(message: String) = println("server error: $message")
 
             override fun onControlMessage(jsonUtf8: ByteArray) {
                 when (val message = WireFormat.decodeControlMessage(jsonUtf8)) {
-                    is WireFormat.ControlMessage.Ping -> hub.sendControl(
+                    is WireFormat.ControlMessage.Ping -> sendControl(
                         WireFormat.encodeControlMessage(
-                            WireFormat.ControlMessage.Pong(message.ts, System.currentTimeMillis(), message.seq),
+                            WireFormat.ControlMessage.Pong(
+                                message.ts,
+                                System.currentTimeMillis(),
+                                message.seq,
+                                videoSeq = lastSequence.get().takeIf { it >= 0 },
+                            ),
                         ),
                     )
                     is WireFormat.ControlMessage.IdrRequest -> source.requestKeyframe()
@@ -85,11 +118,12 @@ fun main(args: Array<String>) {
             }
 
             override fun onTouchEvent(touchBytes: ByteArray) = source.touch(WireFormat.decodeTouchEvent(touchBytes))
-        },
-        log = ::println,
-    ) { WebSocketHub.authToken(secret) }
+    }
+    hub = WebSocketHub(callback, log = ::println) { WebSocketHub.authToken(secret) }
 
+    var lastDropRequest = 0L
     fun send(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean) {
+        if (!connected.get()) return source.onVideoDelivered(1)
         val frame = WireFormat.encodeVideoFrame(
             flags = if (isKeyframe) WireFormat.FLAG_VIDEO_KEYFRAME else 0,
             seq = sequence.getAndIncrement() and 0xFFFF,
@@ -98,7 +132,21 @@ fun main(args: Array<String>) {
             height = config.height,
             payload = annexB,
         )
-        if (hub.sendVideo(frame, isKeyframe)) sent.incrementAndGet() else dropped.incrementAndGet()
+        owed.incrementAndGet()
+        val accepted = if (udpPort != null) bridge.sendVideo(udpServer, frame, isKeyframe) else hub.sendVideo(frame, isKeyframe)
+        if (accepted) {
+            sent.incrementAndGet()
+            lastSequence.set(WireFormat.videoSeq(frame))
+        } else {
+            dropped.incrementAndGet()
+            callback.onVideoDelivered(1)
+            // As the phone app: a refused frame makes the next ones useless until a keyframe.
+            val now = System.nanoTime() / 1_000_000
+            if (now - lastDropRequest >= 500) {
+                lastDropRequest = now
+                source.requestKeyframe()
+            }
+        }
     }
 
     source = if (clip != null) {
@@ -110,6 +158,8 @@ fun main(args: Array<String>) {
             identity,
             config,
             androidAuto!!.toInt(),
+            flow = "--no-flow" !in args,
+            maxFps = option("--max-fps")?.toInt(),
             ::send,
             done::countDown,
         )
@@ -117,13 +167,19 @@ fun main(args: Array<String>) {
 
     val server = LocalWebServer(log = {}, webSockets = hub) { path ->
         if (path == TransportMode.CONFIG_PATH) {
-            TransportMode.WEBSOCKET.configJson(TransportMode.pageBuild(File(web, "index.html").readText()))
+            (if (udpPort != null) TransportMode.WEBTRANSPORT else TransportMode.WEBSOCKET).configJson(TransportMode.pageBuild(File(web, "index.html").readText()))
         } else {
             File(web, path).takeIf { it.isFile }?.readBytes()
         }
     }
     server.start(tls, "127.0.0.1", port)
-    println("open ${if (tls == null) "http://localhost" else "https://${tls.hostName}"}:$port/#code=$secret")
+    if (udpPort != null) {
+        check(WebTransportBridge.isNativeLoaded) { "no Rust server: ${WebTransportBridge.nativeLoadError}" }
+        udpServer = bridge.start("127.0.0.1", udpPort, secret, "127.0.0.1", callback)
+        check(udpServer != 0L) { "the Rust server did not start on port $udpPort" }
+    }
+    val udpPart = if (udpPort != null) "&host=127.0.0.1&port=$udpPort" else ""
+    println("open ${if (tls == null) "http://localhost" else "https://${tls.hostName}"}:$port/#code=$secret$udpPart")
 
     // Say goodbye on Ctrl+C, or Android Auto's server stops accepting connections.
     Runtime.getRuntime().addShutdownHook(Thread {
@@ -135,7 +191,7 @@ fun main(args: Array<String>) {
         while (true) {
             val line = (readlnOrNull() ?: break).trim()
             if (line == "q") exitProcess(0)
-            if (line.startsWith("{")) hub.sendControl(line.toByteArray())
+            if (line.startsWith("{")) sendControl(line.toByteArray())
         }
     }.apply { isDaemon = true }.start()
     while (done.count > 0) {
@@ -143,6 +199,7 @@ fun main(args: Array<String>) {
         println("video: ${sent.getAndSet(0) / 5.0} fps sent, ${dropped.getAndSet(0)} not sent")
     }
     server.stop()
+    bridge.stop(udpServer)
     exitProcess(0)
 }
 
@@ -150,10 +207,12 @@ private class AndroidAutoSource(
     identity: HeadUnitIdentity,
     config: AapVideoConfig,
     port: Int,
+    flow: Boolean,
+    maxFps: Int?,
     send: (ByteArray, Long, Boolean) -> Unit,
     onEnded: () -> Unit,
 ) : Source {
-    private val session = AapSession(
+    private val session = newSession(
         identity,
         config,
         object : AapSession.Listener {
@@ -164,8 +223,14 @@ private class AndroidAutoSource(
                 onEnded()
             }
         },
-        port = port,
-    ).also { it.start() }
+        port,
+        flow,
+    ).also { session ->
+        maxFps?.let(session::setMaxFps)
+        session.start()
+    }
+
+    override fun onVideoDelivered(frames: Int) = session.onVideoDelivered(frames)
 
     override fun requestKeyframe() = session.requestKeyframe()
     override fun touch(event: WireFormat.TouchEvent) = session.sendTouch(event)
