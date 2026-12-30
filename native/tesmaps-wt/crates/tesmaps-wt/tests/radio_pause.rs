@@ -38,8 +38,8 @@ impl ServerCallbacks for Phone {
     }
 }
 
-/// Passes packets both ways, and loses all of them while the radio is away.
-async fn relay(server: SocketAddr, away: Arc<AtomicBool>) -> SocketAddr {
+/// Passes packets both ways, and loses all of them while the radio is away, and the first `lost` from the phone.
+async fn relay(server: SocketAddr, away: Arc<AtomicBool>, mut lost: u32) -> SocketAddr {
     let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     back.connect(server).await.unwrap();
@@ -54,7 +54,9 @@ async fn relay(server: SocketAddr, away: Arc<AtomicBool>) -> SocketAddr {
                     if !away.load(Ordering::SeqCst) { let _ = back.send(&up[..n]).await; }
                 }
                 Ok(n) = back.recv(&mut down) => {
-                    if let (Some(car), false) = (car, away.load(Ordering::SeqCst)) {
+                    if lost > 0 {
+                        lost -= 1;
+                    } else if let (Some(car), false) = (car, away.load(Ordering::SeqCst)) {
                         let _ = front.send_to(&down[..n], car).await;
                     }
                 }
@@ -74,12 +76,16 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    rig_that_loses(0).await
+}
+
+async fn rig_that_loses(first_packets: u32) -> Rig {
     let phone = Arc::new(Phone::default());
     let params = ServerParams::from_strings("127.0.0.1", 0, SECRET.into(), "127.0.0.1").unwrap();
     let handle = tokio::runtime::Handle::current();
     let server = TesmapsServer::start_on_handle(handle, params, phone.clone()).unwrap();
     let away = Arc::new(AtomicBool::new(false));
-    let address = relay(server.local_addr(), away.clone()).await;
+    let address = relay(server.local_addr(), away.clone(), first_packets).await;
 
     let epoch = tesmaps_cert::current_epoch();
     let hashes = tesmaps_cert::generate_epoch_window(SECRET, epoch, Ipv4Addr::LOCALHOST).unwrap();
@@ -199,5 +205,16 @@ async fn a_pause_without_flow_control_loses_and_repeats_no_report() {
 
     assert_eq!(refused, 0);
     rig.assert_all_arrived_in_order(next);
+    rig.server.stop_async().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_that_starts_in_a_radio_pause_is_not_delayed_for_a_second() {
+    let start = Instant::now();
+
+    // The phone's first answer: one or two packets with its certificate.
+    let rig = rig_that_loses(2).await;
+
+    assert!(start.elapsed() < Duration::from_millis(600), "connected after {:?}", start.elapsed());
     rig.server.stop_async().await;
 }

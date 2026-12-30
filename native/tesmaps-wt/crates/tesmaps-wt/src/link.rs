@@ -25,11 +25,16 @@ const MIN_WINDOW: u64 = 64 * 1024;
 /// Acknowledgements that stay away this long mean a radio pause and not a full queue.
 const PAUSE: Duration = Duration::from_millis(20);
 
+/// Until the first answer. A lost first packet is repeated after three times this, so the 333 ms that QUIC assumes for
+/// the whole internet would cost a second when the car connects.
+const INITIAL_RTT: Duration = Duration::from_millis(100);
+
 pub(crate) fn transport_config() -> TransportConfig {
     let mut config = TransportConfig::default();
     config
         .keep_alive_interval(Some(Duration::from_secs(5)))
         .max_idle_timeout(Some(IdleTimeout::try_from(Duration::from_secs(20)).expect("20 s is a valid timeout")))
+        .initial_rtt(INITIAL_RTT)
         .send_window(SEND_WINDOW)
         .congestion_controller_factory(Arc::new(HotspotConfig));
     config
