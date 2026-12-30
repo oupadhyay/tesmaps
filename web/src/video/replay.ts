@@ -88,8 +88,8 @@ export function replay(
     devicePixelRatio: 1,
     innerWidth: 1920,
     innerHeight: 1080,
-    requestAnimationFrame: (run: () => void) => {
-      runAt((Math.floor(now / REFRESH_MS + 1e-6) + 1) * REFRESH_MS, run);
+    requestAnimationFrame: (run: (refreshAt: number) => void) => {
+      runAt((Math.floor(now / REFRESH_MS + 1e-6) + 1) * REFRESH_MS, () => run(now));
       return 1;
     },
     cancelAnimationFrame: () => {}

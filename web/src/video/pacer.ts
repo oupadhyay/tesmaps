@@ -13,16 +13,46 @@ const CATCH_UP_FULL_AT_MS = 100;
 /** Growing the buffer slows playback by this much. */
 const SLOW_DOWN = 0.05;
 const DEFAULT_REFRESH_MS = 1000 / 60;
+/** A frame may be drawn this part of a refresh before its time, because the next chance is a whole refresh later. */
+const EARLY_SHARE = 0.25;
+/**
+ * The frame behind the oldest may be this many refreshes late before the oldest loses its turn. Each one more hides
+ * more pauses and costs up to 16 ms of delay after a pause: see `node perf/pacing.mjs`.
+ */
+const LATE_REFRESHES = 1.5;
+/**
+ * After a pause, a frame or two can stay in the queue for good, because a 60 Hz screen draws 60 frames per second
+ * no faster than they come. They hide the next pause. When none came for this long, one of them is skipped.
+ */
+const SPARE_WINDOW_MS = 10_000;
+/** A frame counts as spare only if it was decoded this long before the refresh that could have drawn it. */
+const SPARE_MARGIN_MS = 3;
 
 interface Queued<T> {
   readonly frame: T;
   readonly ts: number;
+  /** When it was decoded. */
+  readonly readyAt: number;
+}
+
+/** Index of the first value that is not below [value]. */
+function lowerBound(sorted: readonly number[], value: number): number {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (sorted[middle]! < value) low = middle + 1;
+    else high = middle;
+  }
+  return low;
 }
 
 export class FramePacer<T> {
   private readonly queue: Queued<T>[] = [];
   /** [arrival, arrival - timestamp] of recent frames, oldest first. */
   private readonly arrivals: (readonly [number, number])[] = [];
+  /** The second numbers of [arrivals] in order. Kept, because sorting 300 numbers for each frame costs more. */
+  private readonly lates: number[] = [];
   /** Local draw time minus timestamp. */
   private offset: number | null = null;
   /** The offset that this link needs: its fastest delivery plus the usual jitter. */
@@ -31,6 +61,9 @@ export class FramePacer<T> {
   private lastSlewAt = 0;
   private lastRefreshAt = 0;
   private refreshMs = DEFAULT_REFRESH_MS;
+  /** Least time that a frame waited although it could have been drawn, since [spareSince]. */
+  private spareMs = Number.POSITIVE_INFINITY;
+  private spareSince = 0;
 
   get depth(): number {
     return this.queue.length;
@@ -52,14 +85,17 @@ export class FramePacer<T> {
     const previous = this.arrivals.at(-1);
     if (previous && Math.abs(late - previous[1]) > RESYNC_MS) {
       this.arrivals.length = 0;
+      this.lates.length = 0;
       this.offset = null;
     }
     this.arrivals.push([now, late]);
-    while (this.arrivals[0]![0] < now - JITTER_WINDOW_MS) this.arrivals.shift();
+    this.lates.splice(lowerBound(this.lates, late), 0, late);
+    while (this.arrivals[0]![0] < now - JITTER_WINDOW_MS) {
+      this.lates.splice(lowerBound(this.lates, this.arrivals.shift()![1]), 1);
+    }
 
-    const sorted = this.arrivals.map((a) => a[1]).sort((a, b) => a - b);
-    const fastest = sorted[0]!;
-    this.target = Math.min(MAX_TARGET_DELAY_MS, sorted[Math.floor((sorted.length - 1) * JITTER_PERCENTILE)]! - fastest);
+    const fastest = this.lates[0]!;
+    this.target = Math.min(MAX_TARGET_DELAY_MS, this.lates[Math.floor((this.lates.length - 1) * JITTER_PERCENTILE)]! - fastest);
     this.wanted = fastest + this.target;
   }
 
@@ -71,10 +107,10 @@ export class FramePacer<T> {
       // Playback ran dry. Continue from this frame and catch up from there, so that the picture does not jump.
       this.offset = now - ts;
     }
-    this.queue.push({ frame, ts });
+    this.queue.push({ frame, ts, readyAt: now });
   }
 
-  /** The frame to draw at this display refresh, or null. Frames that lost their turn go to [skip]. */
+  /** The frame to draw at the display refresh of [now], or null. Frames that lost their turn go to [skip]. */
   next(now: number, skip: (frame: T) => void): T | null {
     const sinceRefresh = now - this.lastRefreshAt;
     this.lastRefreshAt = now;
@@ -86,14 +122,24 @@ export class FramePacer<T> {
     // pictures leave this queue, so waiting for a new one to set the clock could wait forever.
     if (this.offset === null || oldest.ts + this.offset - now > RESYNC_MS) this.offset = now - oldest.ts;
 
-    // Two frames due at once are drawn on two refreshes. Only when a third one is due does the first lose its turn.
-    while (this.queue.length > 1 && now - this.queue[1]!.ts - this.offset > this.refreshMs) {
+    // Frames due at once are drawn on one refresh each. The oldest loses its turn only when the queue is too late.
+    while (this.queue.length > 1 && now - this.queue[1]!.ts - this.offset > this.refreshMs * LATE_REFRESHES) {
       skip(this.queue.shift()!.frame);
     }
-    const head = this.queue[0];
-    if (!head || now - head.ts - this.offset < -this.refreshMs / 2) return null;
+    const head = this.queue[0]!;
+    const dueAt = head.ts + this.offset - this.refreshMs * EARLY_SHARE;
+    if (now < dueAt) return null;
     this.queue.shift();
-    return head.frame;
+    this.spareMs = Math.min(this.spareMs, now - Math.max(dueAt, head.readyAt));
+    if (now - this.spareSince < SPARE_WINDOW_MS) return head.frame;
+
+    const isSpare = this.spareMs > this.refreshMs + SPARE_MARGIN_MS;
+    this.spareMs = Number.POSITIVE_INFINITY;
+    this.spareSince = now;
+    const following = isSpare ? this.queue.shift() : undefined;
+    if (!following) return head.frame;
+    skip(head.frame);
+    return following.frame;
   }
 
   /** Empties the queue except for the newest [keep] frames. */
@@ -104,13 +150,15 @@ export class FramePacer<T> {
   reset(): void {
     this.queue.length = 0;
     this.arrivals.length = 0;
+    this.lates.length = 0;
     this.offset = null;
     this.target = 0;
   }
 
   private slew(now: number): void {
-    const elapsed = now - this.lastSlewAt;
-    this.lastSlewAt = now;
+    // The time of a refresh can be a little before that of a frame that was decoded just now.
+    const elapsed = Math.max(0, now - this.lastSlewAt);
+    this.lastSlewAt = Math.max(now, this.lastSlewAt);
     if (this.offset === null) return;
     const behind = this.offset - this.wanted;
     if (behind > 0) {
