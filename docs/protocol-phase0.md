@@ -144,7 +144,7 @@ Repeated length-prefixed frames:
 | Byte Offset | Type | Field |
 | :--- | :--- | :--- |
 | `0` | `u8` | Magic `0x01` |
-| `1` | `u8` | `flags`: `0x01 = KEYFRAME`, `0x02 = SPS_PPS_ONLY` |
+| `1` | `u8` | `flags`: `0x01 = KEYFRAME`, `0x02 = SPS_PPS_ONLY`, `0x04 = AFTER_HOLD` (the phone held Android Auto back before this frame, so a gap in the timestamps is a freeze and not a still picture) |
 | `2..3` | `u16 LE` | `seq` (wrapping frame sequence number) |
 | `4..11` | `u64 LE` | `timestampUs` |
 | `12..13` | `u16 LE` | `width` (pixels) |
