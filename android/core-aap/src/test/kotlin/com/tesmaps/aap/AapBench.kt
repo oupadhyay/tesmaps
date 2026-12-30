@@ -14,6 +14,7 @@ import java.security.KeyStore
 import java.util.Base64
 import java.util.Random
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
@@ -50,7 +51,8 @@ object AapBench {
             println("java ${System.getProperty("java.version")}, ${certificates.pair().first.session.cipherSuite}, $RUNS runs of $FRAMES frames")
             report("TLS decryption only, in memory", tlsOnly(certificates))
             report("floor: socket, TLS, one ACK, no copies", floor(certificates))
-            report("AapSession to wire frame", session(certificates))
+            report("AapSession to wire frame", session(certificates, flowControl = false))
+            if (hasFlowControl) report("the same with flow control", session(certificates, flowControl = true))
         } finally {
             folder.deleteRecursively()
         }
@@ -212,11 +214,16 @@ object AapBench {
         }
     }
 
-    private fun session(certificates: Certificates): List<Sample> {
+    private val constructor = AapSession::class.java.constructors.filter { !it.isSynthetic }.maxBy { it.parameterCount }
+    private val hasFlowControl = constructor.parameterCount > 7
+
+    private fun session(certificates: Certificates, flowControl: Boolean): List<Sample> {
         ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { listener ->
             var seq = 0
             var wireBytes = 0L
             val ended = CountDownLatch(1)
+            val network = Executors.newSingleThreadExecutor { Thread(it, "network").apply { isDaemon = true } }
+            var session: AapSession? = null
             // A session that has a listener for ready wire frames is used that way. An older one gets the step that
             // the app does itself today, so that both end with the same bytes.
             val handler = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(AapSession.Listener::class.java)) { _, method, arguments ->
@@ -232,9 +239,16 @@ object AapBench {
                     ).size
                     "onEnded" -> ended.countDown()
                 }
+                if (flowControl && method.name == "onWireFrame") network.execute { session!!.onVideoDelivered(1) }
                 null
             } as AapSession.Listener
-            val session = AapSession(certificates.identity, AapVideoConfig(), handler, port = listener.localPort)
+            session = if (flowControl) {
+                constructor.newInstance(
+                    certificates.identity, AapVideoConfig(), handler, "127.0.0.1", listener.localPort, null, true, true, 8, 1 to 6,
+                ) as AapSession
+            } else {
+                AapSession(certificates.identity, AapVideoConfig(), handler, port = listener.localPort)
+            }
             session.start()
             val socket = listener.accept().apply { tcpNoDelay = true }
             val engine = certificates.phoneTls.createSSLEngine().apply { useClientMode = false }

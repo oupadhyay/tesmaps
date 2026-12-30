@@ -265,8 +265,8 @@ class WebSocketHub(
         /** Must match `WS_CLOSE_REPLACED` in the web client. */
         const val CLOSE_REPLACED = 4001
         private const val CLOSE_TIMEOUT_MS = 1_000L
-        /** One second at 60 fps. Must match `VIDEO_QUEUE_CAPACITY` in the native library, which explains it. */
-        private const val VIDEO_CAPACITY = 60
+        /** Three seconds at 60 fps. Must match `VIDEO_QUEUE_CAPACITY` in the native library, which explains it. */
+        private const val VIDEO_CAPACITY = 180
         private const val AUDIO_CAPACITY = 32
         private const val CONTROL_CAPACITY = 64
         private const val MAX_MESSAGE_BYTES = 1L shl 20
