@@ -134,9 +134,46 @@ describe("Phase 0 wire protocol framing", () => {
     expect(pkt.isKeyframe).toBe(true);
     expect(pkt.isSpsPpsOnly).toBe(false);
     expect(pkt.seq).toBe(42);
-    expect(pkt.timestampUs).toBe(1_234_567_890n);
+    expect(pkt.timestampUs).toBe(1_234_567_890);
     expect(pkt.width).toBe(1920);
     expect(pkt.height).toBe(1080);
     expect(Array.from(pkt.data)).toEqual(Array.from(nalu));
+  });
+
+  it("finds the same frames however the stream is cut", () => {
+    // Frames from empty to larger than the parser's first buffer, with timestamps above 32 bits.
+    const sizes = [0, 1, 200, 70_000, 3, 1500, 300_000, 16, 90_000];
+    const sent = sizes.map((size, i) => ({
+      flags: i === 0 ? VIDEO_FLAG_KEYFRAME : 0,
+      seq: 65_530 + i,
+      timestampUs: 1_798_000_000_000_000n + BigInt(i),
+      width: 1280,
+      height: 720,
+      data: Uint8Array.from({ length: size }, (_, k) => (k * 31 + i) & 0xff)
+    }));
+    const stream = Buffer.concat(sent.map(encodeVideoStreamFrame));
+
+    for (const cut of [1, 3, 4, 5, 1200, 16_384, 65_536, 200_000, stream.length]) {
+      const parser = new VideoStreamParser();
+      const got: { ts: number; seq: number; data: Buffer }[] = [];
+      for (let at = 0; at < stream.length; at += cut) {
+        // The browser reuses its memory after the call, so nothing may still point into the chunk.
+        const chunk = Uint8Array.from(stream.subarray(at, at + cut));
+        parser.push(chunk, (payload) => {
+          const packet = decodeVideoPacket(payload);
+          got.push({ ts: packet.timestampUs, seq: packet.seq, data: Buffer.from(packet.data) });
+        });
+        chunk.fill(0xee);
+      }
+      expect(got.map((f) => f.ts)).toEqual(sent.map((f) => Number(f.timestampUs)));
+      expect(got.map((f) => f.seq)).toEqual(sent.map((f) => f.seq & 0xffff));
+      expect(got.every((f, i) => f.data.equals(sent[i]!.data))).toBe(true);
+    }
+  });
+
+  it("refuses a frame length that cannot be right", () => {
+    const parser = new VideoStreamParser();
+    parser.push(Uint8Array.of(0xff, 0xff), () => {});
+    expect(() => parser.push(Uint8Array.of(0xff, 0x7f), () => {})).toThrow("exceeds max");
   });
 });

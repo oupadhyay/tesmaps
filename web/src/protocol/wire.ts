@@ -56,9 +56,11 @@ export interface VideoPacket {
   readonly isKeyframe: boolean;
   readonly isSpsPpsOnly: boolean;
   readonly seq: number;
-  readonly timestampUs: bigint;
+  /** A number holds microseconds exactly for 285 years, and costs less than a bigint for each frame. */
+  readonly timestampUs: number;
   readonly width: number;
   readonly height: number;
+  /** Valid only until the callback that got this packet returns. */
   readonly data: Uint8Array;
 }
 
@@ -77,6 +79,7 @@ export interface AudioPacket {
 
 export interface ControlFrame {
   readonly msgType: number;
+  /** Valid only until the callback that got this frame returns. */
   readonly payload: Uint8Array;
 }
 
@@ -388,7 +391,7 @@ export function decodeVideoPacket(payload: Uint8Array): VideoPacket {
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   const flags = payload[1]!;
   const seq = view.getUint16(2, true);
-  const timestampUs = view.getBigUint64(4, true);
+  const timestampUs = view.getUint32(8, true) * 2 ** 32 + view.getUint32(4, true);
   const width = view.getUint16(12, true);
   const height = view.getUint16(14, true);
   const data = payload.subarray(16);
@@ -428,63 +431,57 @@ export function encodeVideoStreamFrame(params: {
   return out;
 }
 
-class ByteAccumulator {
-  private buf: Uint8Array;
-  private readPos = 0;
-  private writePos = 0;
+/**
+ * Cuts a stream into messages of `[header][payload]`. A message that arrives in one chunk is passed on without a copy.
+ * Only the parts of a message that is split over several chunks are copied together, once.
+ */
+class MessageSplitter {
+  private partial = new Uint8Array(65_536);
+  private partialLength = 0;
 
-  constructor(initialCapacity = 65_536) {
-    this.buf = new Uint8Array(initialCapacity);
-  }
+  constructor(
+    private readonly headerLength: number,
+    /** Length of the payload, from the header. Throws if it cannot be right. */
+    private readonly payloadLength: (header: DataView) => number
+  ) {}
 
-  get available(): number {
-    return this.writePos - this.readPos;
-  }
-
-  append(chunk: Uint8Array): void {
-    if (chunk.byteLength === 0) return;
-    const avail = this.available;
-    if (this.buf.byteLength - this.writePos < chunk.byteLength) {
-      if (this.buf.byteLength - avail >= chunk.byteLength && this.readPos > 0) {
-        this.buf.copyWithin(0, this.readPos, this.writePos);
-        this.writePos = avail;
-        this.readPos = 0;
-      } else {
-        let nextCap = this.buf.byteLength;
-        const needed = avail + chunk.byteLength;
-        while (nextCap < needed) {
-          nextCap *= 2;
-        }
-        const grown = new Uint8Array(nextCap);
-        grown.set(this.buf.subarray(this.readPos, this.writePos), 0);
-        this.buf = grown;
-        this.writePos = avail;
-        this.readPos = 0;
+  /** [onMessage] gets the whole message, which is valid only until it returns. */
+  push(chunk: Uint8Array, onMessage: (message: Uint8Array) => void): void {
+    let at = 0;
+    while (this.partialLength > 0 && at < chunk.byteLength) {
+      const needed = this.messageLength(this.partial, this.partialLength) ?? this.headerLength;
+      const taken = Math.min(needed - this.partialLength, chunk.byteLength - at);
+      this.keep(chunk.subarray(at, at + taken), needed);
+      at += taken;
+      if (this.messageLength(this.partial, this.partialLength) === this.partialLength) {
+        const message = this.partial.subarray(0, this.partialLength);
+        this.partialLength = 0;
+        onMessage(message);
       }
     }
-    this.buf.set(chunk, this.writePos);
-    this.writePos += chunk.byteLength;
-  }
-
-  peekByte(offset = 0): number {
-    return this.buf[this.readPos + offset]!;
-  }
-
-  peekUint32LE(offset = 0): number {
-    const view = new DataView(this.buf.buffer, this.buf.byteOffset + this.readPos + offset, 4);
-    return view.getUint32(0, true);
-  }
-
-  consumeCopy(skipHeader: number, length: number): Uint8Array {
-    const start = this.readPos + skipHeader;
-    const end = start + length;
-    const out = this.buf.slice(start, end);
-    this.readPos = end;
-    if (this.readPos === this.writePos) {
-      this.readPos = 0;
-      this.writePos = 0;
+    while (at < chunk.byteLength) {
+      const rest = chunk.subarray(at);
+      const length = this.messageLength(rest, rest.byteLength);
+      if (length === null || length > rest.byteLength) return this.keep(rest, length ?? this.headerLength);
+      onMessage(rest.subarray(0, length));
+      at += length;
     }
-    return out;
+  }
+
+  /** Null while the header is not complete. */
+  private messageLength(bytes: Uint8Array, available: number): number | null {
+    if (available < this.headerLength) return null;
+    return this.headerLength + this.payloadLength(new DataView(bytes.buffer, bytes.byteOffset, this.headerLength));
+  }
+
+  private keep(bytes: Uint8Array, room: number): void {
+    if (this.partial.byteLength < room) {
+      const larger = new Uint8Array(Math.max(room, this.partial.byteLength * 2));
+      larger.set(this.partial.subarray(0, this.partialLength));
+      this.partial = larger;
+    }
+    this.partial.set(bytes, this.partialLength);
+    this.partialLength += bytes.byteLength;
   }
 }
 
@@ -493,22 +490,16 @@ class ByteAccumulator {
  * `[msgType: u8][len: u32 LE][payload: len bytes]`.
  */
 export class ControlStreamParser {
-  private readonly acc = new ByteAccumulator(65_536);
+  private readonly splitter = new MessageSplitter(5, (header) => {
+    const length = header.getUint32(1, true);
+    if (length > MAX_CONTROL_PAYLOAD_BYTES) {
+      throw new Error(`Control frame length ${length} exceeds max ${MAX_CONTROL_PAYLOAD_BYTES}`);
+    }
+    return length;
+  });
 
   push(chunk: Uint8Array, onFrame: (frame: ControlFrame) => void): void {
-    this.acc.append(chunk);
-    while (this.acc.available >= 5) {
-      const msgType = this.acc.peekByte(0);
-      const len = this.acc.peekUint32LE(1);
-      if (len > MAX_CONTROL_PAYLOAD_BYTES) {
-        throw new Error(`Control frame length ${len} exceeds max ${MAX_CONTROL_PAYLOAD_BYTES}`);
-      }
-      if (this.acc.available < 5 + len) {
-        break;
-      }
-      const payload = this.acc.consumeCopy(5, len);
-      onFrame({ msgType, payload });
-    }
+    this.splitter.push(chunk, (message) => onFrame({ msgType: message[0]!, payload: message.subarray(5) }));
   }
 }
 
@@ -517,20 +508,15 @@ export class ControlStreamParser {
  * `[len: u32 LE][payload: len bytes]`.
  */
 export class VideoStreamParser {
-  private readonly acc = new ByteAccumulator(262_144);
+  private readonly splitter = new MessageSplitter(4, (header) => {
+    const length = header.getUint32(0, true);
+    if (length > MAX_VIDEO_FRAME_BYTES) {
+      throw new Error(`Video frame length ${length} exceeds max ${MAX_VIDEO_FRAME_BYTES}`);
+    }
+    return length;
+  });
 
   push(chunk: Uint8Array, onPayload: (payload: Uint8Array) => void): void {
-    this.acc.append(chunk);
-    while (this.acc.available >= 4) {
-      const len = this.acc.peekUint32LE(0);
-      if (len > MAX_VIDEO_FRAME_BYTES) {
-        throw new Error(`Video frame length ${len} exceeds max ${MAX_VIDEO_FRAME_BYTES}`);
-      }
-      if (this.acc.available < 4 + len) {
-        break;
-      }
-      const payload = this.acc.consumeCopy(4, len);
-      onPayload(payload);
-    }
+    this.splitter.push(chunk, (message) => onPayload(message.subarray(4)));
   }
 }

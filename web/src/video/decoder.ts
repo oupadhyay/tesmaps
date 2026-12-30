@@ -158,6 +158,8 @@ export class VideoPipeline {
   private renderFps = 0;
   private lastFpsSampleAt = performance.now();
 
+  private readonly onResize = () => this.syncBackingStore();
+
   private readonly onContextLost = (ev: Event) => {
     ev.preventDefault();
     this.contextLost = true;
@@ -175,9 +177,11 @@ export class VideoPipeline {
     this.syncBackingStore();
 
     if (typeof ResizeObserver !== "undefined") {
-      this.resizeObserver = new ResizeObserver(() => this.syncBackingStore());
+      this.resizeObserver = new ResizeObserver(this.onResize);
       this.resizeObserver.observe(this.canvas);
     }
+    // For another pixel ratio, which leaves the size in CSS pixels as it is.
+    window.addEventListener?.("resize", this.onResize);
     this.canvas.addEventListener("webglcontextlost", this.onContextLost);
     this.canvas.addEventListener("webglcontextrestored", this.onContextRestored);
   }
@@ -346,7 +350,8 @@ export class VideoPipeline {
       return;
     }
 
-    this.smoothness.onArrival(pkt.seq, Number(pkt.timestampUs) / 1000, performance.now());
+    const now = performance.now();
+    this.smoothness.onArrival(pkt.seq, pkt.timestampUs / 1000, now);
 
     const ownSps = pkt.isKeyframe ? codecFromSps(pkt.data) : null;
     const codec = ownSps ?? (pkt.isKeyframe && this.cachedSpsPps ? codecFromSps(this.cachedSpsPps) : null);
@@ -382,12 +387,12 @@ export class VideoPipeline {
       payload = merged;
     }
 
-    this.pacer.onArrival(Number(pkt.timestampUs) / 1000, performance.now());
+    this.pacer.onArrival(pkt.timestampUs / 1000, now);
     try {
       this.encoded.push(
         new EncodedVideoChunk({
           type: pkt.isKeyframe ? "key" : "delta",
-          timestamp: Number(pkt.timestampUs),
+          timestamp: pkt.timestampUs,
           data: payload
         })
       );
@@ -467,7 +472,6 @@ export class VideoPipeline {
       this.videoWidth = shownW;
       this.videoHeight = shownH;
 
-      this.syncBackingStore();
       const cw = this.canvas.width;
       const ch = this.canvas.height;
       const vp = computeAspectFitViewport(cw, ch, shownW, shownH);
@@ -576,6 +580,7 @@ export class VideoPipeline {
   destroy(): void {
     this.reset();
     this.resizeObserver?.disconnect();
+    window.removeEventListener?.("resize", this.onResize);
     this.canvas.removeEventListener("webglcontextlost", this.onContextLost);
     this.canvas.removeEventListener("webglcontextrestored", this.onContextRestored);
   }
