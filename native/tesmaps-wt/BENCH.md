@@ -1,8 +1,8 @@
 # Network bench: what was tried
 
 Rig: `cargo build --release -p tesmaps-wt-bench`, then
-`target/release/tesmaps-wt-bench run --radio clean|hold|lossy --seed 1 --seconds 60 [--flow]`.
-Base is commit 5210d32. All numbers are from a Mac (M3) that other jobs used too, none from a phone.
+`target/release/tesmaps-wt-bench run --radio clean|hold|lossy --seed 1 --seconds 60 [--loss 0.05] [--flow]`.
+Base is commit 5210d32. Unless it says otherwise, numbers are from a Mac (M3) that other jobs used too.
 `idealP99` cannot be reached: it ignores that the radio passes 40 Mbit/s. `boundP99` counts that. For seeds 1-3 a
 simulation puts it 50.7 ms above ideal on hold and lossy without flow control, and 28.6 ms with it.
 
@@ -44,7 +44,37 @@ A link that is too slow (a copy of the rig with 4 Mbit/s and a queue of 100 pack
 9% of the packets are lost instead of 3%, 508 frames arrive instead of 464, median staleness 3.2 s instead of 3.9 s,
 and 0.37 s with `--flow`. A window that grows four times faster lost 25%.
 
-## CPU of the phone process
+## Random loss, and control messages behind video
+
+The version above shared one 512 KB window between all streams, and a loss made it smaller. Now QUIC's window stays
+open, and only the video has a limit: 128 KB on its way, 64 KB after losses. The tests in `src/video.rs` run the real
+QUIC of both sides on a virtual clock, so the load of the machine does not count. `cargo test --release video:: --
+--nocapture` prints the new numbers. The two old columns come from the same tests on the old code.
+
+| 40 Mbit/s, 8 frames lost in a 2.5 s pause, 20 seeds | Base | 512 KB, shared | **Now** |
+|---|---|---|---|
+| First frame after the pause, no loss, median | 2250 ms | 52 ms | 52 ms |
+| the same with 5% random loss, median / worst | 1829 / 2276 ms | 2283 / 2334 ms | 52 / 224 ms |
+| the same with 15% | falls behind before the pause | 2270 / 6859 ms | 62 / 249 ms |
+| Ping behind a 2 MB frame at 8 Mbit/s | 101 ms | 1574 ms | 120 ms (249 with 256 KB) |
+| Send calls for 600 frames (985 would do) | 1091 | 978 | 978 |
+
+**Not measured yet with the 128 KB limit:** the bench itself (clean, hold, lossy). The tables above are from 512 KB.
+
+## CPU on the Pixel 9 Pro XL
+
+`tools/perf/native-bench.sh`, 5 alternating pairs of 20 s, clean, loopback on the phone, version with 512 KB:
+
+| | Base | New |
+|---|---|---|
+| `cpuUsPerFrame` | 2204 (2081-2219) | 1447 (1249-1472), -34% |
+| Send calls per frame, for about 12 packets | 1.7 (1.7-1.8) | 1.7 (1.7-1.9) |
+
+An emulator had shown 4.0 calls against 2.2, in one run of 5 s. Neither the phone nor the virtual clock repeats that.
+The counter is that of the whole system, so other processes count too; that this was the reason is a guess. Batched
+sends work on the phone's loopback. The hotspot's interface is not checked.
+
+## CPU of the phone process, on the Mac
 
 Instructions per frame, because `cpuUsPerFrame` follows the Mac's load and core type. Clean radio.
 
@@ -60,11 +90,10 @@ Instructions per frame, because `cpuUsPerFrame` follows the Mac's load and core 
 | Floor: 12 plain sends and 4 receives per frame, no QUIC | 449-465 | 2 |
 
 So 8% fewer instructions, and no measurable change of `cpuUsPerFrame` (249 and 250 us). Tenfold is not possible on the
-Mac: two thirds of the cost are the kernel's sends. AES is about 1% of the samples. Android can pass a frame to the
-kernel in about two sends (GSO); whether it does on the hotspot is not checked.
+Mac: two thirds of the cost are the kernel's sends. AES is about 1% of the samples.
 
 ## Open
 
-- The gain on lossy from alternating runs, 3 per seed.
-- The phone: CPU, GSO, the thread name, and the real Wi-Fi.
+- The bench with the 128 KB limit, old and new alternating.
+- The phone: the thread name, batched sends on the hotspot, and the real Wi-Fi.
 - The rig's car is a quinn client, which acknowledges every second packet. Chrome decides that by its own rules.
