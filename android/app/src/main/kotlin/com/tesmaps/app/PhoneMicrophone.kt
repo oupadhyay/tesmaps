@@ -27,6 +27,7 @@ class PhoneMicrophone(
 ) : AapMicrophone {
     private class Recording(val recorder: AudioRecord) {
         @Volatile var stopped = false
+        @Volatile var stopReason: String? = null
         lateinit var thread: Thread
     }
 
@@ -35,7 +36,7 @@ class PhoneMicrophone(
     @SuppressLint("MissingPermission") // Checked first.
     @Synchronized
     override fun start(onPcm: (ByteArray) -> Unit): Boolean {
-        stop()
+        stop("Android Auto opened it again")
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             onEvent("voice_error", "Voice input needs the microphone permission")
             return false
@@ -74,9 +75,10 @@ class PhoneMicrophone(
     }
 
     @Synchronized
-    override fun stop() {
+    override fun stop(reason: String) {
         val recording = current ?: return
         current = null
+        recording.stopReason = reason
         recording.stopped = true
         runCatching { recording.recorder.stop() } // Ends a blocked read.
         recording.thread.join(1_000)
@@ -110,8 +112,9 @@ class PhoneMicrophone(
             onEvent(
                 "voice_stop",
                 String.format(
-                    Locale.US, "%.1f s, peak %.0f dBFS%s",
+                    Locale.US, "%.1f s, peak %.0f dBFS%s, %s",
                     total.toDouble() / SAMPLE_RATE, peakDbfs, if (silenced) ", silenced by Android" else "",
+                    recording.stopReason ?: "the recorder failed",
                 ),
             )
         }

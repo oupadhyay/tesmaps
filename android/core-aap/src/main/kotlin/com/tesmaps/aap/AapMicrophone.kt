@@ -8,8 +8,8 @@ interface AapMicrophone {
      */
     fun start(onPcm: (ByteArray) -> Unit): Boolean
 
-    /** No [start] callback may follow. Also called when the session ends. */
-    fun stop()
+    /** No [start] callback may follow. Also called when the session ends. [reason] is for the log. */
+    fun stop(reason: String)
 }
 
 /** Cuts PCM into frames of 2048 samples (128 ms), the size that head units send. */
@@ -34,6 +34,7 @@ internal class MicrophoneFramer(private val onFrame: (ByteArray) -> Unit) {
 
     companion object {
         const val FRAME_BYTES = 4096
+        const val BYTES_PER_SECOND = 32_000
         const val FRAME_US = 128_000L
     }
 }

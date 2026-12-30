@@ -171,7 +171,7 @@ class AapSession(
         connection = null
         closeSocket()
         sender.shutdownNow()
-        microphoneRunner.execute(::closeMicrophone)
+        microphoneRunner.execute { closeMicrophone("the session ended") }
         microphoneRunner.shutdown()
         microphoneRunner.awaitTermination(MICROPHONE_CLOSE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         listener.onEnded(stopReason ?: reason, closedByUser)
@@ -319,7 +319,7 @@ class AapSession(
                 val open = ProtoMessage.parse(message.body).int(1) == 1
                 microphoneRunner.execute {
                     if (open) openMicrophone() else {
-                        closeMicrophone()
+                        closeMicrophone("Android Auto closed it")
                         respondToMicrophoneRequest(STATUS_OK)
                     }
                 }
@@ -330,12 +330,18 @@ class AapSession(
     }
 
     private fun openMicrophone() {
-        closeMicrophone() // The phone may open it again without closing it.
+        closeMicrophone("Android Auto opened it again") // It may do that without closing it first.
         val session = ++microphoneSession
         // The lock holds back the first audio until the answer is in the queue.
         val opened = synchronized(microphoneLock) {
             val framer = MicrophoneFramer { sendMicrophoneFrame(session, it) }
-            val started = microphone?.start { pcm -> synchronized(microphoneLock) { framer.add(pcm) } } == true
+            var recorded = 0L
+            val started = microphone?.start { pcm ->
+                val before = recorded
+                recorded += pcm.size
+                if (recorded >= MICROPHONE_LIMIT_BYTES && before < MICROPHONE_LIMIT_BYTES) closeMicrophoneAtLimit(session)
+                synchronized(microphoneLock) { framer.add(pcm) }
+            } == true
             if (started) openMicrophoneSession = session
             respondToMicrophoneRequest(if (started) STATUS_OK else STATUS_INTERNAL_ERROR)
             started
@@ -343,10 +349,24 @@ class AapSession(
         listener.onStatus(if (opened) "Voice input started" else "Voice input is not available")
     }
 
-    private fun closeMicrophone() {
+    private fun closeMicrophone(reason: String) {
         if (openMicrophoneSession == 0) return
         openMicrophoneSession = 0
-        microphone?.stop()
+        microphone?.stop(reason)
+    }
+
+    /**
+     * Android Auto once left the microphone open for 47 minutes. AAP has no message with which a head unit ends a
+     * voice input, so this only stops the recording: Android Auto hears nothing more until it asks again.
+     */
+    private fun closeMicrophoneAtLimit(session: Int) {
+        try {
+            microphoneRunner.execute {
+                if (openMicrophoneSession == session) closeMicrophone("time limit of $MICROPHONE_LIMIT_SECONDS s")
+            }
+        } catch (_: RejectedExecutionException) {
+            // The session just ended, which also closes the microphone.
+        }
     }
 
     private fun respondToMicrophoneRequest(status: Long) {
@@ -401,6 +421,9 @@ class AapSession(
         const val KEYFRAME_TIMEOUT_MS = 5_000L
         const val VIDEO_WINDOW = 10
         const val AUDIO_WINDOW = 16
+        /** Voice inputs in the car took 2 to 13 s. A long dictation still fits. */
+        const val MICROPHONE_LIMIT_SECONDS = 120
+        const val MICROPHONE_LIMIT_BYTES = MICROPHONE_LIMIT_SECONDS.toLong() * MicrophoneFramer.BYTES_PER_SECOND
         const val MAX_QUEUED_MICROPHONE_FRAMES = 8 // about 1 s
         const val STATUS_OK = 0L
         const val STATUS_INTERNAL_ERROR = -7L

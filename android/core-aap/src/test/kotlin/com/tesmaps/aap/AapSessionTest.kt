@@ -18,6 +18,7 @@ import java.net.Socket
 import java.security.KeyStore
 import java.util.Base64
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
@@ -46,6 +47,7 @@ class AapSessionTest {
         /** A real recorder needs time to open and close. */
         @Volatile var slowMs = 0L
         val calls = LinkedBlockingQueue<String>()
+        val stopReasons = LinkedBlockingQueue<String>()
         @Volatile var onPcm: ((ByteArray) -> Unit)? = null
 
         override fun start(onPcm: (ByteArray) -> Unit): Boolean {
@@ -58,8 +60,9 @@ class AapSessionTest {
             return true
         }
 
-        override fun stop() {
+        override fun stop(reason: String) {
             calls.add("stop")
+            stopReasons.add(reason)
             Thread.sleep(slowMs)
         }
     }
@@ -313,6 +316,45 @@ class AapSessionTest {
         phone!!.close()
         waitFor("ended")
         assertEquals(listOf("start", "stop"), microphone.calls.toList())
+    }
+
+    @Test
+    fun closesAMicrophoneThatAndroidAutoLeftOpen() {
+        val link = connect()
+        fun open() {
+            link.askForMicrophone(true)
+            assertEquals(0, nextMicrophoneAnswer(link).int(1))
+        }
+        fun speak(seconds: Int) = repeat(seconds * 50) { microphone.onPcm!!(ByteArray(640)) }
+
+        open()
+        speak(119)
+        assertEquals("a long dictation goes on", null, microphone.stopReasons.poll(300, MILLISECONDS))
+        speak(2)
+        assertEquals("time limit of 120 s", microphone.stopReasons.poll(5, SECONDS))
+        speak(130)
+        assertEquals("once", null, microphone.stopReasons.poll(300, MILLISECONDS))
+
+        // Android Auto still thinks that it is open. Its next request must work in either case.
+        link.askForMicrophone(false)
+        assertEquals(0, nextMicrophoneAnswer(link).int(1))
+        open()
+        speak(5)
+        open()
+        assertEquals("Android Auto opened it again", microphone.stopReasons.poll(5, SECONDS))
+        speak(119) // The limit counts from the last request.
+        assertEquals(null, microphone.stopReasons.poll(300, MILLISECONDS))
+        link.askForMicrophone(false)
+        assertEquals("Android Auto closed it", microphone.stopReasons.poll(5, SECONDS))
+    }
+
+    /** Skips the speech that was sent before the answer. */
+    private fun nextMicrophoneAnswer(link: AapConnection): ProtoMessage {
+        while (true) {
+            val message = link.receive()
+            if (message.id == AapId.MICROPHONE_RESPONSE) return ProtoMessage.parse(message.body)
+            assertEquals(AapId.MEDIA_DATA, message.id)
+        }
     }
 
     @Test
