@@ -114,4 +114,17 @@ class WebTransportBridgeTest {
         bridge.stop(handle)
         assertEquals(77L, stoppedHandle)
     }
+
+    /** The native library finds these methods by name, so R8 must not rename or remove any of them. */
+    @Test
+    fun shrinkingKeepsEveryCallbackThatTheNativeLibraryCalls() {
+        val callbacks = WebTransportBridge.NativeCallback::class.java.methods
+            .filterNot { java.lang.reflect.Modifier.isStatic(it.modifiers) }
+            .map { it.name }
+
+        val rules = java.io.File("consumer-rules.pro").readText()
+
+        assertTrue("onVideoDelivered" in callbacks)
+        assertEquals(emptyList<String>(), callbacks.filterNot { "void $it(" in rules })
+    }
 }

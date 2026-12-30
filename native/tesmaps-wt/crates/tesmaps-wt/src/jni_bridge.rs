@@ -1,7 +1,10 @@
+//! JNI entry points of `WebTransportBridge.kt`, and the way back to its `NativeCallback`.
+
 use crate::cert_info_json;
 use crate::server::{ServerCallbacks, ServerParams, TesmapsServer};
-use jni::objects::{GlobalRef, JByteArray, JObject, JString, JValue};
-use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::objects::{GlobalRef, JByteArray, JMethodID, JObject, JString, JValue};
+use jni::signature::{Primitive, ReturnType};
+use jni::sys::{jboolean, jint, jlong, jstring, jvalue, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -50,79 +53,144 @@ fn registry() -> &'static HandleRegistry {
     REG.get_or_init(HandleRegistry::new)
 }
 
+/// The callback's methods, looked up once: by name it costs more than the call.
+struct Methods {
+    client_connected: JMethodID,
+    client_disconnected: JMethodID,
+    control_message: JMethodID,
+    touch_event: JMethodID,
+    server_error: JMethodID,
+    video_delivered: JMethodID,
+}
+
+impl Methods {
+    fn of(env: &mut JNIEnv<'_>, callback: &JObject<'_>) -> jni::errors::Result<Self> {
+        const STRING: &str = "(Ljava/lang/String;)V";
+        const BYTES: &str = "([B)V";
+        let class = env.get_object_class(callback)?;
+        let mut find = |name: &str, signature: &str| env.get_method_id(&class, name, signature);
+        Ok(Self {
+            client_connected: find("onClientConnected", STRING)?,
+            client_disconnected: find("onClientDisconnected", STRING)?,
+            control_message: find("onControlMessage", BYTES)?,
+            touch_event: find("onTouchEvent", BYTES)?,
+            server_error: find("onServerError", STRING)?,
+            video_delivered: find("onVideoDelivered", "(I)V")?,
+        })
+    }
+}
+
 struct JniCallbacks {
     jvm: JavaVM,
+    /// Also keeps the class loaded, so that `methods` stay valid.
     callback: GlobalRef,
+    methods: Methods,
 }
 
 impl JniCallbacks {
-    fn call_string_method(&self, method: &str, value: &str) {
-        let Ok(mut env) = self.jvm.attach_current_thread() else {
+    /// Runs `call` with an environment for this thread. The network threads stay attached until they end, because
+    /// attaching for each call costs more than the call. As daemons, they do not keep the process alive.
+    fn with_env(&self, call: impl FnOnce(&mut JNIEnv<'_>) -> jni::errors::Result<()>) {
+        let Ok(mut env) = self.jvm.attach_current_thread_as_daemon() else {
             return;
         };
-        let _ = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
-            let jstr = env.new_string(value)?;
-            let arg = JObject::from(jstr);
-            let call_res = env.call_method(
-                self.callback.as_obj(),
+        keep_thread_name();
+        if let Err(e) = call(&mut env) {
+            tracing::warn!("JNI callback failed: {e}");
+        }
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    }
+
+    fn call(&self, env: &mut JNIEnv<'_>, method: JMethodID, argument: jvalue) -> jni::errors::Result<()> {
+        // SAFETY: `Methods::of` took the method from the class of this object, and each caller below passes the one
+        // argument that its signature names.
+        unsafe {
+            env.call_method_unchecked(
+                &self.callback,
                 method,
-                "(Ljava/lang/String;)V",
-                &[JValue::Object(&arg)],
-            );
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
-            }
-            if let Err(e) = call_res {
-                tracing::warn!(method, "JNI callback failed: {e}");
-            }
-            Ok(())
+                ReturnType::Primitive(Primitive::Void),
+                &[argument],
+            )
+        }
+        .map(|_| ())
+    }
+
+    fn call_string(&self, method: JMethodID, value: &str) {
+        self.with_env(|env| {
+            env.with_local_frame(4, |env| {
+                let argument = env.new_string(value)?;
+                self.call(env, method, JValue::Object(&argument).as_jni())
+            })
         });
     }
 
-    fn call_bytes_method(&self, method: &str, bytes: &[u8]) {
-        let Ok(mut env) = self.jvm.attach_current_thread() else {
-            return;
-        };
-        let _ = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
-            let jarr = env.byte_array_from_slice(bytes)?;
-            let arg = JObject::from(jarr);
-            let call_res = env.call_method(
-                self.callback.as_obj(),
-                method,
-                "([B)V",
-                &[JValue::Object(&arg)],
-            );
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
-            }
-            if let Err(e) = call_res {
-                tracing::warn!(method, "JNI callback failed: {e}");
-            }
-            Ok(())
+    fn call_bytes(&self, method: JMethodID, bytes: &[u8]) {
+        self.with_env(|env| {
+            env.with_local_frame(4, |env| {
+                let argument = env.byte_array_from_slice(bytes)?;
+                self.call(env, method, JValue::Object(&argument).as_jni())
+            })
         });
     }
 }
 
 impl ServerCallbacks for JniCallbacks {
     fn on_client_connected(&self, remote_addr: &str) {
-        self.call_string_method("onClientConnected", remote_addr);
+        self.call_string(self.methods.client_connected, remote_addr);
     }
 
     fn on_client_disconnected(&self, reason: &str) {
-        self.call_string_method("onClientDisconnected", reason);
+        self.call_string(self.methods.client_disconnected, reason);
     }
 
     fn on_control_message(&self, json_utf8: &[u8]) {
-        self.call_bytes_method("onControlMessage", json_utf8);
+        self.call_bytes(self.methods.control_message, json_utf8);
     }
 
     fn on_touch_event(&self, touch_bytes: &[u8]) {
-        self.call_bytes_method("onTouchEvent", touch_bytes);
+        self.call_bytes(self.methods.touch_event, touch_bytes);
     }
 
     fn on_server_error(&self, message: &str) {
-        self.call_string_method("onServerError", message);
+        self.call_string(self.methods.server_error, message);
     }
+
+    fn on_video_delivered(&self, frames: u32) {
+        let argument = JValue::Int(frames.try_into().unwrap_or(jint::MAX)).as_jni();
+        self.with_env(|env| self.call(env, self.methods.video_delivered, argument));
+    }
+}
+
+/// Attaching renames a thread to "Thread-N". The app finds the network thread by name, for hints and CPU telemetry.
+fn keep_thread_name() {
+    #[cfg(target_os = "android")]
+    {
+        thread_local!(static NAMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        let is_ours = std::thread::current().name() == Some(crate::server::THREAD_NAME);
+        if is_ours && !NAMED.replace(true) {
+            // SAFETY: the name is a C string, and the call only names the calling thread.
+            unsafe { libc::prctl(libc::PR_SET_NAME, c"tesmaps-wt".as_ptr()) };
+        }
+    }
+}
+
+/// Copies a Java array, without filling the memory with zeroes first.
+fn read_bytes(env: &JNIEnv<'_>, array: &JByteArray<'_>) -> jni::errors::Result<Vec<u8>> {
+    let length = env.get_array_length(array)?;
+    let mut bytes: Vec<u8> = Vec::with_capacity(length as usize);
+    let raw = env.get_raw();
+    // SAFETY: JNI writes `length` bytes into memory that has room for them. The range is the whole array, whose length
+    // never changes, so it cannot throw.
+    unsafe {
+        let get = (**raw)
+            .GetByteArrayRegion
+            .ok_or(jni::errors::Error::JNIEnvMethodNotFound("GetByteArrayRegion"))?;
+        get(raw, array.as_raw(), 0, length, bytes.as_mut_ptr().cast());
+        bytes.set_len(length as usize);
+    }
+    Ok(bytes)
 }
 
 fn read_jstring(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Result<String, String> {
@@ -202,6 +270,15 @@ pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeStart<'loca
             }
         };
 
+        let methods = match Methods::of(&mut env, &callback) {
+            Ok(methods) => methods,
+            Err(e) => {
+                let _ = env.exception_clear();
+                notify_error_direct(&mut env, &callback, &format!("callback method missing: {e}"));
+                return 0;
+            }
+        };
+
         let params = match ServerParams::from_strings(&bind_ip_str, port, secret_str, &virtual_ip_str)
         {
             Ok(p) => p,
@@ -214,6 +291,7 @@ pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeStart<'loca
         let callbacks: Arc<dyn ServerCallbacks> = Arc::new(JniCallbacks {
             jvm,
             callback: global_cb,
+            methods,
         });
 
         match TesmapsServer::start_owned(params, callbacks) {
@@ -256,7 +334,7 @@ pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeSendVideo<'
         let Some(server) = registry().get(handle) else {
             return JNI_FALSE;
         };
-        let Ok(bytes) = env.convert_byte_array(frame_bytes) else {
+        let Ok(bytes) = read_bytes(&env, &frame_bytes) else {
             return JNI_FALSE;
         };
         if server.send_video(bytes, is_keyframe != JNI_FALSE) {
@@ -282,7 +360,7 @@ pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeSendAudio<'
         let Some(server) = registry().get(handle) else {
             return JNI_FALSE;
         };
-        let Ok(bytes) = env.convert_byte_array(frame_bytes) else {
+        let Ok(bytes) = read_bytes(&env, &frame_bytes) else {
             return JNI_FALSE;
         };
         if server.send_audio(bytes) {
@@ -308,7 +386,7 @@ pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeSendControl
         let Some(server) = registry().get(handle) else {
             return JNI_FALSE;
         };
-        let Ok(bytes) = env.convert_byte_array(json_utf8) else {
+        let Ok(bytes) = read_bytes(&env, &json_utf8) else {
             return JNI_FALSE;
         };
         if server.send_control(bytes) {
