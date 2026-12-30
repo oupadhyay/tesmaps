@@ -19,6 +19,7 @@ import {
   type VideoPacket
 } from "../protocol/wire.ts";
 import { LinkWatch, TransportChooser } from "./fallback.ts";
+import { Heartbeat, HEARTBEAT_MS, isHeartbeatOn } from "./heartbeat.ts";
 import { fetchCodeAccepted, waitForPhone, webSocketAuthToken, webSocketUrl, type TransportMode } from "./mode.ts";
 import { buildWebTransportUrl } from "./storage.ts";
 
@@ -98,6 +99,7 @@ export class TesmapsTransport {
   private linkWatch: LinkWatch | null = null;
   private watchTimer: number | null = null;
   private isAskingPhone = false;
+  private heartbeat: Heartbeat | null = null;
   private controlWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private generation = 0;
   private autoReconnect = false;
@@ -131,6 +133,11 @@ export class TesmapsTransport {
 
   isConnected(): boolean {
     return this.status.state === "connected" && (this.controlWriter !== null || this.socket !== null);
+  }
+
+  /** Milliseconds between two heartbeats now, or 0. For the telemetry. */
+  get heartbeatMs(): number {
+    return this.heartbeat !== null && isHeartbeatOn(Date.now()) ? HEARTBEAT_MS : 0;
   }
 
   connect(config: TransportConfig): void {
@@ -392,6 +399,7 @@ export class TesmapsTransport {
 
       this.startPingLoop(gen);
       this.startLinkWatch(gen);
+      this.heartbeat = Heartbeat.start(wt.datagrams);
       this.callbacks.onConnected();
 
       void this.readControlStream(gen, bidi.readable);
@@ -678,6 +686,8 @@ export class TesmapsTransport {
     if (this.watchTimer !== null) window.clearInterval(this.watchTimer);
     this.watchTimer = null;
     this.linkWatch = null;
+    this.heartbeat?.stop();
+    this.heartbeat = null;
     this.clearConnectTimer();
     this.pendingPings.clear();
     if (this.socket) {
