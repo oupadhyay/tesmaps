@@ -22,11 +22,12 @@ export class SmoothnessMeter {
     return this.freezeCount;
   }
 
-  onArrival(seq: number, tsMs: number, now: number): void {
+  /** [isAfterHold] means that the source waited for the link, so its gap is a freeze and not a still picture. */
+  onArrival(seq: number, tsMs: number, now: number, isAfterHold = false): void {
     if (this.lastArrivalAt !== null) this.gaps.add(now - this.lastArrivalAt);
     this.lastArrivalAt = now;
     // After a lost frame, nobody knows whether the source stood still.
-    if (this.last !== null && seq === ((this.last.seq + 1) & 0xffff)) {
+    if (!isAfterHold && this.last !== null && seq === ((this.last.seq + 1) & 0xffff)) {
       const ms = tsMs - this.last.ts;
       if (ms > FREEZE_MS / 2) this.stills.push({ until: tsMs, ms });
     }

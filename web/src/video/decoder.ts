@@ -351,7 +351,7 @@ export class VideoPipeline {
     }
 
     const now = performance.now();
-    this.smoothness.onArrival(pkt.seq, pkt.timestampUs / 1000, now);
+    this.smoothness.onArrival(pkt.seq, pkt.timestampUs / 1000, now, pkt.isAfterHold);
 
     const ownSps = pkt.isKeyframe ? codecFromSps(pkt.data) : null;
     const codec = ownSps ?? (pkt.isKeyframe && this.cachedSpsPps ? codecFromSps(this.cachedSpsPps) : null);

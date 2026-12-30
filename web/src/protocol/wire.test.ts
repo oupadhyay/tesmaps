@@ -171,6 +171,13 @@ describe("Phase 0 wire protocol framing", () => {
     }
   });
 
+  it("reads the flag of a frame that had to wait for the link", () => {
+    const packet = (flags: number) =>
+      decodeVideoPacket(encodeVideoStreamFrame({ flags, seq: 1, timestampUs: 1n, width: 1280, height: 720, data: Uint8Array.of(1) }).subarray(4));
+    expect([packet(0), packet(0x01), packet(0x04), packet(0x05)].map((p) => [p.isKeyframe, p.isAfterHold]))
+      .toEqual([[false, false], [true, false], [false, true], [true, true]]);
+  });
+
   it("refuses a frame length that cannot be right", () => {
     const parser = new VideoStreamParser();
     parser.push(Uint8Array.of(0xff, 0xff), () => {});

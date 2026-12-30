@@ -5,6 +5,8 @@ export const CTRL_TYPE_TOUCH = 0x10;
 export const VIDEO_MAGIC = 0x01;
 export const VIDEO_FLAG_KEYFRAME = 0x01;
 export const VIDEO_FLAG_SPS_PPS_ONLY = 0x02;
+/** Android Auto had to wait for the link before this frame, so the gap before it is no still picture. */
+export const VIDEO_FLAG_AFTER_HOLD = 0x04;
 
 export const AUDIO_MAGIC = 0x02;
 export const AUDIO_STREAM_MEDIA = 1;
@@ -55,6 +57,7 @@ export interface VideoPacket {
   readonly flags: number;
   readonly isKeyframe: boolean;
   readonly isSpsPpsOnly: boolean;
+  readonly isAfterHold: boolean;
   readonly seq: number;
   /** A number holds microseconds exactly for 285 years, and costs less than a bigint for each frame. */
   readonly timestampUs: number;
@@ -400,6 +403,7 @@ export function decodeVideoPacket(payload: Uint8Array): VideoPacket {
     flags,
     isKeyframe: (flags & VIDEO_FLAG_KEYFRAME) !== 0,
     isSpsPpsOnly: (flags & VIDEO_FLAG_SPS_PPS_ONLY) !== 0,
+    isAfterHold: (flags & VIDEO_FLAG_AFTER_HOLD) !== 0,
     seq,
     timestampUs,
     width,
