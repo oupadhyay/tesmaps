@@ -20,7 +20,7 @@ npm run -s build
 
 | Command | Question |
 |---|---|
-| `node perf/pacing.mjs dev\|held-out\|curve [folder with tesmaps-logs-*]` | Delay against pauses, hitches and frames not drawn |
+| `node perf/pacing.mjs dev\|held-out\|curve\|quickack [folder with tesmaps-logs-*]` | Delay against pauses, hitches and frames not drawn |
 | `node perf/stream.mjs both calm\|bursts 720p 20 4` | The same in Chrome, and CPU for each frame. `THROTTLE=4` slows the page's CPU |
 | `node perf/recovery.mjs both 2000,6000,15000 3 [udp-blocked]` | Time from the end of an outage to a moving picture |
 | `node perf/rules.mjs` | Still picture, replaced page, change to TCP, outage over TCP |

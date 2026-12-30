@@ -1,7 +1,8 @@
 // Delay against smoothness of the frame pacer, base and new, on a virtual clock.
-//   node perf/pacing.mjs [dev|held-out|curve] [folder with car logs]
-// Schedules: the generated one of src/video/replay.ts, calm links with and without pauses, and, with the logs, each
-// second of a drive rebuilt from its rxFps and arrivalGapMs (p50, p95, max). The policy was chosen on "dev" only.
+//   node perf/pacing.mjs [dev|held-out|curve|quickack] [folder with car logs]
+// "quickack" asks what is left when a frame above 16 KB no longer waits 40 ms on the phone for an acknowledgement
+// (px-aap 43b1a79). No log exists yet with that change, but some minutes of the drives had no such waits. It compares
+// the seconds with and without them: what the page logged there, and a replay of both.
 import { build } from "esbuild";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -58,6 +59,24 @@ function calm(seconds, seed, jitter, everyMs = Infinity, pauseMs = 0) {
 function loggedSeconds(file, from, count) {
   return readFileSync(file, "utf8").split("\n").filter((l) => l.includes('"browser_telemetry"')).map((l) => JSON.parse(l).data)
     .filter((d) => d.arrivalGapMs && d.rxFps >= 20 && d.rxFps <= 70).map((d) => ({ fps: d.rxFps, ...d.arrivalGapMs })).slice(from, from + count);
+}
+
+/**
+ * Seconds at 40 fps or more, by the phone's own gaps in the same 5 s: p95 below 35 ms is a source without the wait,
+ * 50 to 70 ms one with it. The window before must be of the same kind, because the pacer looks back 5 s.
+ */
+function byPhoneWait(file) {
+  const lines = readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return {}; } });
+  const page = lines.filter((l) => l.event === "browser_telemetry" && l.data.arrivalGapMs && l.data.rxFps >= 40 && l.data.rxFps <= 70);
+  const found = { without: [], with: [] };
+  let previous = null;
+  for (const sample of lines.filter((l) => l.kind === "sample" && l.sourceFrameGapMs)) {
+    const p95 = sample.videoSentFps >= 45 ? sample.sourceFrameGapMs.p95 : NaN;
+    const kind = p95 < 35 ? "without" : p95 >= 50 && p95 <= 70 ? "with" : null;
+    if (kind && kind === previous) found[kind].push(...page.filter((l) => l.tsMs >= sample.tsMs - 5000 && l.tsMs < sample.tsMs).map((l) => l.data));
+    previous = kind;
+  }
+  return found;
 }
 
 /** Frames whose arrival gaps have the logged count, p50, p95 and max in each second. */
@@ -151,7 +170,7 @@ function play(frames, Pacer, phase) {
 }
 
 const [mode = "dev", logs] = process.argv.slice(2);
-const dev = mode !== "held-out";
+const dev = mode === "dev" || mode === "curve";
 const seeds = dev ? [1, 2, 3] : [201, 202, 203];
 const base = await load(at(".cache/base/src"), "base");
 const schedules = {
@@ -171,7 +190,26 @@ if (logs && existsSync(logs)) {
     : [["20261227-015622.jsonl", 1200, 700], ["20261227-015622.jsonl", 2900, 1700], ["20261227-050249.jsonl", 1500, 1500], ["20261229-001021.jsonl", 600, 1300], ["20261229-001021.jsonl", 4500, 1500]];
   for (const [part, from, count] of parts) {
     const path = file(part);
-    if (path) schedules[`drive ${part.slice(4, 13)}, s ${from}+${count}`] = (seed) => rebuild(loggedSeconds(path, from, count), seed);
+    if (!path) continue;
+    const name = `drive ${part.slice(4, 13)}, s ${from}+${count}`;
+    schedules[name] = (seed) => rebuild(loggedSeconds(path, from, count), seed);
+  }
+}
+if (mode === "quickack") {
+  for (const name of Object.keys(schedules)) delete schedules[name];
+  const drives = ["20261225-064103.jsonl", "20261227-015622.jsonl", "20261227-050249.jsonl", "20261229-001021.jsonl"];
+  const paths = readdirSync(logs).filter((name) => name.startsWith("tesmaps-logs-")).flatMap((name) => readdirSync(join(logs, name, "telemetry")).map((f) => join(logs, name, "telemetry", f)));
+  const all = { with: [], without: [] };
+  // Another log folder can hold copies of the same drives.
+  for (const path of drives.map((d) => paths.find((f) => f.endsWith(d))).filter(Boolean)) {
+    const found = byPhoneWait(path);
+    for (const kind of ["with", "without"]) all[kind].push(...found[kind]);
+  }
+  for (const [kind, seconds] of Object.entries(all)) {
+    const logged = seconds.map((d) => d.bufferDelayMs).sort((a, b) => a - b);
+    const part = seconds.slice(0, 1200);
+    schedules[`${kind} the phone's wait: ${seconds.length} s, the page logged bufferDelayMs p50 ${quantile(logged, .5)}, p95 ${quantile(logged, .95)}; replay of ${part.length} s`] =
+      (seed) => rebuild(part.map((d) => ({ fps: d.rxFps, ...d.arrivalGapMs })), seed);
   }
 }
 const versions = { base: base.FramePacer };
