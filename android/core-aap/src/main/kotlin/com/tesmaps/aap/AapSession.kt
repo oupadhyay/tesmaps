@@ -7,6 +7,7 @@ import java.net.Socket
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -26,13 +27,27 @@ class AapSession(
     /** Without one, Android Auto's requests to open the microphone are refused. */
     private val microphone: AapMicrophone? = null,
     nightMode: Boolean = true,
+    /** Acknowledge a video frame only after [onVideoDelivered], so that Android Auto pauses while the link is down. */
+    private val flowControl: Boolean = false,
+    /** Frames that Android Auto may send ahead of their acknowledgements. */
+    private val videoWindow: Int = if (flowControl) FLOW_CONTROL_WINDOW else VIDEO_WINDOW,
+    /** Major and minor protocol version to ask for. */
+    private val protocolVersion: Pair<Int, Int> = 1 to 6,
 ) {
     /** Called on the session thread, except for [onStatus] about voice input. */
     interface Listener {
         fun onStatus(message: String)
 
+        /**
+         * One video frame, ready to send: the [WireFormat] header, then the picture. Only the sequence number is
+         * missing, see [WireFormat.setVideoSeq]. The array belongs to the listener. Overriding this instead of
+         * [onVideo] saves a copy of each frame.
+         */
+        fun onWireFrame(frame: ByteArray, timestampUs: Long, isKeyframe: Boolean) =
+            onVideo(frame.copyOfRange(WireFormat.VIDEO_HEADER_SIZE, frame.size), timestampUs, isKeyframe)
+
         /** One Annex-B access unit. A keyframe always starts with SPS and PPS. */
-        fun onVideo(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean)
+        fun onVideo(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean) {}
 
         /** Called on the send thread with the time since [sendTouch]. */
         fun onTouchSent(delayMs: Double) {}
@@ -41,10 +56,16 @@ class AapSession(
         fun onEnded(reason: String, byUser: Boolean)
     }
 
-    private val sender = Executors.newSingleThreadScheduledExecutor { Thread(it, "tesmaps-aap-send").apply { isDaemon = true } }
+    private val sender = Executors.newSingleThreadScheduledExecutor { 
+        Thread(it, "tesmaps-aap-send").apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY // It carries the touches, and the acknowledgements that keep the video going.
+        }
+    }
     /** Opening and closing a recorder can take hundreds of ms, which would hold up the video on the session thread. */
     private val microphoneRunner = Executors.newSingleThreadExecutor { Thread(it, "tesmaps-aap-mic").apply { isDaemon = true } }
 
+    @Volatile private var sessionThread: Thread? = null
     @Volatile private var socket: Socket? = null
     @Volatile private var connection: AapConnection? = null
     @Volatile private var stopReason: String? = null
@@ -56,7 +77,12 @@ class AapSession(
     @Volatile private var nightSensorOpen = false
     private var codecConfig = ByteArray(0)
     private var videoSeen = false
-    private val mediaSessions = HashMap<Int, Int>()
+    private val videoAcks = VideoAcks(videoWindow, flowControl, video.fps)
+    private val ackLock = Any()
+    private var videoAck = mediaAck(0) // Guarded by ackLock.
+    private var ackTimerAt = Long.MAX_VALUE // Guarded by ackLock.
+    private val ackQueued = AtomicBoolean()
+    private var audioAck = mediaAck(0)
     private val microphoneLock = Any()
     /** Counts up for each voice input. Used only on [microphoneRunner]. */
     private var microphoneSession = 0
@@ -65,10 +91,11 @@ class AapSession(
 
     fun start() {
         // This thread carries the video, so it goes before other work. Android maps this to "urgent display".
-        Thread(::run, "tesmaps-aap").apply {
+        sessionThread = Thread(::run, "tesmaps-aap").apply {
             isDaemon = true
             priority = Thread.MAX_PRIORITY
-        }.start()
+            start()
+        }
     }
 
     /** Says goodbye first, so that the head unit server accepts the next connection. */
@@ -124,12 +151,27 @@ class AapSession(
 
     /**
      * [frames] frames given to [Listener.onVideo] left the phone, or never will. With flow control, Android Auto gets
-     * its acknowledgement only now, so it makes no frames that the link cannot carry.
+     * its acknowledgement only now, so it makes no frames that the link cannot carry. Never blocks, and may be called
+     * from any thread, also from inside the listener.
      */
-    fun onVideoDelivered(frames: Int) {}
+    fun onVideoDelivered(frames: Int) {
+        if (!flowControl) return
+        videoAcks.onDelivered(frames, System.nanoTime())
+        sendAcksSoon()
+    }
+
+    /** The client is gone, or a new one came: no reports will follow for the frames so far. Never blocks. */
+    fun releaseVideo() {
+        if (!flowControl) return
+        videoAcks.releaseAll()
+        sendAcksSoon()
+    }
 
     /** Paces the acknowledgements, so that Android Auto makes at most [fps] frames per second. Needs no restart. */
-    fun setMaxFps(fps: Int) {}
+    fun setMaxFps(fps: Int) {
+        videoAcks.setMaxFps(if (fps < video.fps) fps else 0)
+        sendAcksSoon()
+    }
 
     /**
      * AAP has no keyframe request, and Android Auto sends keyframes only every 35-55 s. Giving the screen back and
@@ -157,12 +199,36 @@ class AapSession(
         runLater(delayMs) { it.send(channel, id, proto(build)) }
 
     /** Tasks without a delay run in the order of the calls. */
-    private fun runLater(delayMs: Long = 0, send: (AapConnection) -> Unit) {
+    private fun runLater(delay: Long = 0, unit: TimeUnit = TimeUnit.MILLISECONDS, send: (AapConnection) -> Unit) {
         val live = connection ?: return
         try {
-            sender.schedule({ runCatching { send(live) } }, delayMs, TimeUnit.MILLISECONDS)
+            sender.schedule({ runCatching { send(live) } }, delay, unit)
         } catch (_: RejectedExecutionException) {
             // The session just ended.
+        }
+    }
+
+    private fun sendAcksSoon() {
+        // On the session thread this comes from inside the listener, and [onVideoFrame] sends them right after it.
+        if (Thread.currentThread() === sessionThread) return
+        if (connection == null || !ackQueued.compareAndSet(false, true)) return
+        runLater {
+            ackQueued.set(false)
+            sendDueAcks(it)
+        }
+    }
+
+    /** Sends the video acknowledgements that are due, and comes back when the next one is. */
+    private fun sendDueAcks(live: AapConnection): Unit = synchronized(ackLock) {
+        val now = System.nanoTime()
+        repeat(videoAcks.take(now)) { live.send(AapChannel.VIDEO, videoAck) }
+        val next = videoAcks.nextTakeAt()
+        if (next < ackTimerAt) {
+            ackTimerAt = next
+            runLater(next - now, TimeUnit.NANOSECONDS) {
+                synchronized(ackLock) { if (ackTimerAt == next) ackTimerAt = Long.MAX_VALUE }
+                sendDueAcks(it)
+            }
         }
     }
 
@@ -199,7 +265,7 @@ class AapSession(
         tcp.soTimeout = READ_TIMEOUT_MS
 
         val live = AapConnection(identity.engine(), tcp.getInputStream(), tcp.getOutputStream())
-        live.sendPlain(AapId.VERSION_REQUEST, AapConnection.u16(1) + AapConnection.u16(6))
+        live.sendPlain(AapId.VERSION_REQUEST, AapConnection.u16(protocolVersion.first) + AapConnection.u16(protocolVersion.second))
         val version = try {
             live.receive()
         } catch (_: java.net.SocketTimeoutException) {
@@ -210,7 +276,7 @@ class AapSession(
         }
         if (version.id != AapId.VERSION_RESPONSE || version.body.size < 6) return "unexpected reply ${version.id} to the version request"
         fun u16(at: Int) = ((version.body[at].toInt() and 0xFF) shl 8) or (version.body[at + 1].toInt() and 0xFF)
-        if (u16(4) != 0) return "Android Auto refused protocol 1.6 (status ${u16(4)})"
+        if (u16(4) != 0) return "Android Auto refused protocol ${protocolVersion.first}.${protocolVersion.second} (status ${u16(4)})"
         listener.onStatus("Android Auto protocol ${u16(0)}.${u16(2)}")
 
         live.handshake()
@@ -273,20 +339,21 @@ class AapSession(
             AapId.MEDIA_SETUP -> {
                 live.send(message.channel, AapId.MEDIA_CONFIG, proto {
                     int(1, 2) // ready
-                    int(2, if (isVideo) VIDEO_WINDOW else AUDIO_WINDOW)
+                    int(2, if (isVideo) videoWindow else AUDIO_WINDOW)
                     int(3, 0)
                 })
                 if (isVideo) live.send(message.channel, AapId.VIDEO_FOCUS_NOTIFICATION, proto { int(1, 1).bool(2, true) })
             }
-            AapId.MEDIA_START -> mediaSessions[message.channel] = ProtoMessage.parse(message.body).int(1) ?: 0
+            AapId.MEDIA_START -> {
+                val ack = mediaAck(ProtoMessage.parse(message.body).int(1) ?: 0)
+                if (isVideo) endVideoStream(live, ack) else audioAck = ack
+            }
+            AapId.MEDIA_STOP -> if (isVideo) endVideoStream(live)
             AapId.MEDIA_CODEC_CONFIG -> {
                 if (isVideo) codecConfig = message.body
-                acknowledge(live, message.channel)
+                live.send(message.channel, if (isVideo) synchronized(ackLock) { videoAck } else audioAck)
             }
-            AapId.MEDIA_DATA -> {
-                if (isVideo && message.body.size > 8) onVideoFrame(message.body)
-                acknowledge(live, message.channel)
-            }
+            AapId.MEDIA_DATA -> if (isVideo) onVideoFrame(live, message.data) else live.send(message.channel, audioAck)
             AapId.VIDEO_FOCUS_REQUEST -> {
                 val request = ProtoMessage.parse(message.body)
                 val userLeft = request.int(2) == 2 && request.int(3) != 1 // native screen, not "phone screen off"
@@ -302,24 +369,52 @@ class AapSession(
         return null
     }
 
-    private fun onVideoFrame(body: ByteArray) {
+    /**
+     * Turns the message into a wire frame in place: the wire header covers the id and the timestamp, and
+     * [AapMessage.HEADROOM] puts the picture right behind it.
+     */
+    private fun onVideoFrame(live: AapConnection, message: ByteArray) {
+        val hasPicture = message.size > WireFormat.VIDEO_HEADER_SIZE
         var timestampUs = 0L
-        for (i in 0 until 8) timestampUs = (timestampUs shl 8) or (body[i].toLong() and 0xFF)
-        val frame = body.copyOfRange(8, body.size)
-        val types = AnnexBHelper.findNalus(frame).map { it.naluType }
-        val isKeyframe = AnnexBHelper.NALU_TYPE_IDR in types
-        if (isKeyframe) awaitingKeyframe = false
-        if (!videoSeen) {
-            videoSeen = true
-            listener.onStatus("Android Auto is on screen")
+        if (hasPicture) for (i in AapMessage.PAYLOAD until WireFormat.VIDEO_HEADER_SIZE) timestampUs = (timestampUs shl 8) or (message[i].toLong() and 0xFF)
+        // The listener may report the frame from inside its call, so it has to count before that.
+        videoAcks.onFrame(System.nanoTime(), timestampUs * 1_000)
+        if (hasPicture) {
+            val types = AnnexBHelper.leadingNaluTypes(message, WireFormat.VIDEO_HEADER_SIZE)
+            val isKeyframe = AnnexBHelper.hasNaluType(types, AnnexBHelper.NALU_TYPE_IDR)
+            if (isKeyframe) awaitingKeyframe = false
+            if (!videoSeen) {
+                videoSeen = true
+                listener.onStatus("Android Auto is on screen")
+            }
+            // The phone sends SPS and PPS once per stream; a browser that joins later needs them again.
+            val needsConfig = isKeyframe && !AnnexBHelper.hasNaluType(types, AnnexBHelper.NALU_TYPE_SPS)
+            val frame = if (needsConfig) withCodecConfig(message) else message
+            val flags = if (isKeyframe) WireFormat.FLAG_VIDEO_KEYFRAME else 0
+            WireFormat.writeVideoHeader(frame, flags, 0, timestampUs, video.width, video.height)
+            listener.onWireFrame(frame, timestampUs, isKeyframe)
+        } else {
+            onVideoDelivered(1) // Nothing to show.
         }
-        // The phone sends SPS and PPS once per stream; a browser that joins later needs them again.
-        val complete = if (isKeyframe && AnnexBHelper.NALU_TYPE_SPS !in types) codecConfig + frame else frame
-        listener.onVideo(complete, timestampUs, isKeyframe)
+        sendDueAcks(live)
     }
 
-    private fun acknowledge(live: AapConnection, channel: Int) =
-        live.send(channel, AapId.MEDIA_ACK, proto { int(1, mediaSessions[channel] ?: 0).int(2, 1) })
+    private fun withCodecConfig(message: ByteArray): ByteArray {
+        val pictureAt = WireFormat.VIDEO_HEADER_SIZE
+        val frame = ByteArray(message.size + codecConfig.size)
+        codecConfig.copyInto(frame, pictureAt)
+        message.copyInto(frame, pictureAt + codecConfig.size, pictureAt)
+        return frame
+    }
+
+    /**
+     * Android Auto starts each stream with a full window. So the frames of the old one are acknowledged now, under
+     * their own session id, and count no more.
+     */
+    private fun endVideoStream(live: AapConnection, nextAck: ByteArray? = null) = synchronized(ackLock) {
+        repeat(videoAcks.reset()) { live.send(AapChannel.VIDEO, videoAck) }
+        if (nextAck != null) videoAck = nextAck
+    }
 
     private fun onMicrophone(live: AapConnection, message: AapMessage): String? {
         when (message.id) {
@@ -429,6 +524,7 @@ class AapSession(
         const val FOCUS_CYCLE_INTERVAL_MS = 1_000L
         const val KEYFRAME_TIMEOUT_MS = 5_000L
         const val VIDEO_WINDOW = 10
+        const val FLOW_CONTROL_WINDOW = 8
         const val AUDIO_WINDOW = 16
         /** Voice inputs in the car took 2 to 13 s. A long dictation still fits. */
         const val MICROPHONE_LIMIT_SECONDS = 120
@@ -436,5 +532,8 @@ class AapSession(
         const val MAX_QUEUED_MICROPHONE_FRAMES = 8 // about 1 s
         const val STATUS_OK = 0L
         const val STATUS_INTERNAL_ERROR = -7L
+
+        /** Ready to send, because there is one for each frame. It covers one frame, as in every known head unit. */
+        fun mediaAck(session: Int) = AapConnection.message(AapId.MEDIA_ACK, proto { int(1, session).int(2, 1) })
     }
 }

@@ -20,6 +20,30 @@ object AnnexBHelper {
     )
 
     /**
+     * The types of the NAL units up to and with the first slice, as bits: bit n stands for type n. Whether a frame is
+     * a keyframe and brings SPS and PPS is known by then, so this never reads the picture itself.
+     */
+    fun leadingNaluTypes(data: ByteArray, offset: Int = 0): Int {
+        var types = 0
+        var i = offset
+        while (i + 3 < data.size) {
+            if (data[i + 2] > 1) {
+                i += 3 // Neither this byte nor the two before it can begin a start code.
+            } else if (data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i + 2] == 1.toByte()) {
+                val type = data[i + 3].toInt() and 0x1F
+                types = types or (1 shl type)
+                if (type in NALU_TYPE_SLICE_NON_IDR..NALU_TYPE_IDR) return types
+                i += 3
+            } else {
+                i++
+            }
+        }
+        return types
+    }
+
+    fun hasNaluType(types: Int, type: Int): Boolean = types and (1 shl type) != 0
+
+    /**
      * Parses all Annex-B NAL units present in [data].
      */
     fun findNalus(data: ByteArray, offset: Int = 0, length: Int = data.size - offset): List<NaluSlice> {
@@ -54,19 +78,11 @@ object AnnexBHelper {
     }
 
     fun containsSpsAndPps(data: ByteArray): Boolean {
-        var hasSps = false
-        var hasPps = false
-        for (nalu in findNalus(data)) {
-            if (nalu.naluType == NALU_TYPE_SPS) hasSps = true
-            if (nalu.naluType == NALU_TYPE_PPS) hasPps = true
-            if (hasSps && hasPps) return true
-        }
-        return false
+        val types = leadingNaluTypes(data)
+        return hasNaluType(types, NALU_TYPE_SPS) && hasNaluType(types, NALU_TYPE_PPS)
     }
 
-    fun containsIdr(data: ByteArray): Boolean {
-        return findNalus(data).any { it.naluType == NALU_TYPE_IDR }
-    }
+    fun containsIdr(data: ByteArray): Boolean = hasNaluType(leadingNaluTypes(data), NALU_TYPE_IDR)
 
     /**
      * Extracts SPS (type 7) and PPS (type 8) NALUs (with their start codes) concatenated in order.

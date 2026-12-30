@@ -11,16 +11,12 @@ import org.junit.BeforeClass
 import org.junit.ClassRule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.security.KeyStore
-import java.util.Base64
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
-import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 
 /** Runs the real client against a fake Android Auto that speaks the same framing and TLS. */
@@ -28,8 +24,11 @@ class AapSessionTest {
 
     private val events = LinkedBlockingQueue<String>()
     private val frames = LinkedBlockingQueue<Triple<ByteArray, Long, Boolean>>()
+    private var wireListener: ((ByteArray) -> Unit)? = null
     private val listener = object : AapSession.Listener {
         override fun onStatus(message: String) { events.add(message) }
+        override fun onWireFrame(frame: ByteArray, timestampUs: Long, isKeyframe: Boolean) =
+            wireListener?.invoke(frame) ?: super.onWireFrame(frame, timestampUs, isKeyframe)
         override fun onVideo(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean) {
             frames.add(Triple(annexB, timestampUs, isKeyframe))
         }
@@ -174,6 +173,38 @@ class AapSessionTest {
         assertEquals(1, link.expect(0, AapId.BYEBYE_REQUEST).int(1))
         link.send(0, AapId.BYEBYE_RESPONSE, ByteArray(0))
         assertEquals("ended: stopped", waitFor("ended"))
+    }
+
+    @Test
+    fun aReadyWireFrameEqualsTheOneThatTheAppWouldBuild() {
+        // Arrange
+        val wireFrames = LinkedBlockingQueue<ByteArray>()
+        wireListener = { wireFrames.add(it) }
+        config = AapVideoConfig.fit(1080, 60, 1600, 1000)
+        val link = connect()
+        link.startVideo()
+        val withOwnConfig = CODEC_CONFIG + nal(0x65, 500)
+        val pictures = listOf(nal(0x65, 50_000), withOwnConfig, nal(0x41, 20_000), nal(0x41, 40), byteArrayOf(0, 0, 0, 1, 9, 0x10) + nal(0x65))
+
+        for ((i, picture) in pictures.withIndex()) {
+            // Act
+            link.send(AapChannel.VIDEO, AapId.MEDIA_DATA, data(i, picture))
+            link.expect(AapChannel.VIDEO, AapId.MEDIA_ACK)
+            val frame = wireFrames.poll(5, SECONDS)!!
+            WireFormat.setVideoSeq(frame, 0xABCD)
+
+            // Assert
+            val isKeyframe = i != 2 && i != 3
+            val expected = WireFormat.encodeVideoFrame(
+                flags = if (isKeyframe) WireFormat.FLAG_VIDEO_KEYFRAME else 0,
+                seq = 0xABCD,
+                timestampUs = i.toLong(),
+                width = config.width,
+                height = config.height,
+                payload = if (isKeyframe && picture !== withOwnConfig) CODEC_CONFIG + picture else picture,
+            )
+            assertArrayEquals("frame $i", expected, frame)
+        }
     }
 
     @Test
@@ -398,32 +429,11 @@ class AapSessionTest {
         private lateinit var identity: HeadUnitIdentity
         private lateinit var phoneTls: SSLContext
 
-        /** Makes throwaway certificates with the JDK's keytool. */
         @BeforeClass @JvmStatic
         fun makeCertificates() {
-            val store = File(folder.root, "test.p12")
-            val password = "throwaway"
-            val keytool = File(System.getProperty("java.home"), "bin/keytool").path
-            val log = ProcessBuilder(
-                keytool, "-genkeypair", "-alias", "t", "-keyalg", "RSA", "-keysize", "2048", "-dname", "CN=test",
-                "-storetype", "PKCS12", "-keystore", store.path, "-storepass", password,
-            ).redirectErrorStream(true).start()
-            val output = log.inputStream.bufferedReader().readText()
-            check(log.waitFor() == 0) { output }
-
-            val keys = KeyStore.getInstance("PKCS12").apply { store.inputStream().use { load(it, password.toCharArray()) } }
-            fun pem(label: String, der: ByteArray) =
-                "-----BEGIN $label-----\n${Base64.getMimeEncoder().encodeToString(der)}\n-----END $label-----\n"
-            File(folder.root, HeadUnitIdentity.CERT_FILE).writeText(pem("CERTIFICATE", keys.getCertificate("t").encoded))
-            File(folder.root, HeadUnitIdentity.KEY_FILE)
-                .writeText(pem("PRIVATE KEY", keys.getKey("t", password.toCharArray()).encoded))
-            identity = HeadUnitIdentity.load(folder.root)!!
-
-            val managers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(keys, password.toCharArray()) }
-            val trust = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm()).apply {
-                init(KeyStore.getInstance("PKCS12").apply { load(null, null); setCertificateEntry("t", keys.getCertificate("t")) })
-            }
-            phoneTls = SSLContext.getInstance("TLS").apply { init(managers.keyManagers, trust.trustManagers, null) }
+            val certificates = TestCertificates(folder.root)
+            identity = certificates.identity
+            phoneTls = certificates.phoneTls
         }
     }
 }

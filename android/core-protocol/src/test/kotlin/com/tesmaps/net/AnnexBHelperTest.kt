@@ -36,6 +36,31 @@ class AnnexBHelperTest {
     }
 
     @Test
+    fun readsNoFurtherThanTheFirstSlice() {
+        val sei = byteArrayOf(0, 0, 1, 0x06, 5, 1, 0)
+        val twoSlices = pFrame + idrOnly
+        assertEquals((1 shl 7) or (1 shl 8) or (1 shl 5), AnnexBHelper.leadingNaluTypes(spsPps + idrOnly))
+        assertEquals((1 shl 6) or (1 shl 1), AnnexBHelper.leadingNaluTypes(sei + twoSlices))
+        assertEquals(1 shl 5, AnnexBHelper.leadingNaluTypes(byteArrayOf(9, 9, 9) + idrOnly, 3))
+        assertEquals(0, AnnexBHelper.leadingNaluTypes(ByteArray(40)))
+        assertEquals(0, AnnexBHelper.leadingNaluTypes(byteArrayOf(0, 0, 1)))
+    }
+
+    @Test
+    fun findsEveryStartCodeThatTheFullParserFinds() {
+        val random = java.util.Random(1)
+        repeat(20_000) {
+            val data = ByteArray(random.nextInt(24)) { random.nextInt(4).toByte() }
+            val all = AnnexBHelper.findNalus(data).map { it.naluType }
+            val firstSlice = all.indexOfFirst { it in 1..5 }
+            val leading = if (firstSlice < 0) all else all.take(firstSlice + 1)
+            // Type 0 does not count: only one of the two reports an empty unit.
+            val expected = leading.fold(0) { bits, type -> bits or (1 shl type) } and 1.inv()
+            assertEquals(data.contentToString(), expected, AnnexBHelper.leadingNaluTypes(data) and 1.inv())
+        }
+    }
+
+    @Test
     fun prependsSpsPpsToIdrOnlyWhenMissing() {
         val patched = AnnexBHelper.ensureSpsPpsPrepended(idrOnly, spsPps)
         assertArrayEquals(spsPps + idrOnly, patched)

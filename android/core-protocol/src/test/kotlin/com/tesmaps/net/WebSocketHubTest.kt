@@ -8,8 +8,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.DataInputStream
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.WebSocket
@@ -17,16 +19,19 @@ import java.nio.ByteBuffer
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicInteger
 
 class WebSocketHubTest {
 
     private val events = LinkedBlockingQueue<String>()
+    private val delivered = AtomicInteger()
     private val hub = WebSocketHub(
         object : ClientCallback {
             override fun onClientConnected(remoteAddr: String) { events.add("connected") }
             override fun onClientDisconnected(reason: String) { events.add("disconnected: $reason") }
             override fun onControlMessage(jsonUtf8: ByteArray) { events.add("json ${jsonUtf8.size}") }
             override fun onTouchEvent(touchBytes: ByteArray) { events.add("touch ${touchBytes.size}") }
+            override fun onVideoDelivered(frames: Int) { delivered.addAndGet(frames) }
         },
     ) { WebSocketHub.authToken("TESMAPS1") }
     private val server = LocalWebServer(webSockets = hub) { null }
@@ -119,11 +124,84 @@ class WebSocketHubTest {
         assertNull(events.poll(300, java.util.concurrent.TimeUnit.MILLISECONDS))
     }
 
+    /** A page behind a link that carries nothing until the test reads. */
+    private fun connectWithoutReading(): Socket {
+        val socket = Socket()
+        socket.receiveBufferSize = 4 * 1024
+        socket.connect(java.net.InetSocketAddress("127.0.0.1", server.port))
+        socket.getOutputStream().write(
+            ("GET /ws?auth=${WebSocketHub.authToken("TESMAPS1")} HTTP/1.1\r\nUpgrade: websocket\r\n" +
+                "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: abc\r\n\r\n").toByteArray(),
+        )
+        assertEquals("connected", nextEvent())
+        return socket
+    }
+
+    private fun waitForDelivered(count: Int) {
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (delivered.get() < count && System.nanoTime() < deadline) Thread.sleep(5)
+        Thread.sleep(50) // Time for one too many.
+        assertEquals(count, delivered.get())
+    }
+
+    @Test
+    fun reportsEachAcceptedFrameOnceAndOnlyAfterItLeft() {
+        connectWithoutReading().use { page ->
+            // Act: one second of video into a dead link.
+            repeat(60) { assertTrue(hub.sendVideo(ByteArray(15_000), it == 0)) }
+            Thread.sleep(300)
+
+            // Assert: only what the page's socket and 64 KB on this side hold has left.
+            val early = delivered.get()
+            val room = (page.receiveBufferSize + 64 * 1024) / 15_000
+            assertTrue("$early frames reported, room for $room", early in 1..room + 1)
+
+            // A keyframe goes in and all frames come out once the link is back.
+            assertTrue(hub.sendVideo(ByteArray(200_000), true))
+            assertEquals(early, delivered.get())
+            page.soTimeout = 5_000
+            val input = DataInputStream(page.getInputStream().buffered())
+            while (input.readLine().isNotEmpty()) Unit
+            repeat(60) { input.skipBytes(4); input.readFully(ByteArray(15_000)) }
+            waitForDelivered(61)
+        }
+    }
+
+    @Test
+    fun reportsFramesThatAKeyframeEvicts() {
+        connectWithoutReading().use {
+            // Arrange: a full queue behind a dead link, which has refused a frame.
+            var accepted = 0
+            while (hub.sendVideo(ByteArray(15_000), accepted == 0)) accepted++
+            Thread.sleep(100)
+            val before = delivered.get()
+
+            // Act
+            assertTrue(hub.sendVideo(ByteArray(15_000), true))
+
+            // Assert: the deltas in the queue are given up. The frame that is being written is not.
+            assertTrue("${delivered.get() - before} of $accepted", delivered.get() - before in accepted - before - 2..accepted - before)
+        }
+    }
+
     @Test
     fun authTokenMatchesTheWebClient() = assertEquals(
         "109079626ba0ba8046977db0decd7fdf299a5d35f4e04fe1f7dcbb6c5c671c73",
         WebSocketHub.authToken(" tesm-aps1 "),
     )
+
+    @Test
+    fun backlogKeepsEarlierKeyframes() {
+        // The same cases as in the tests of `VideoQueue` in the native library.
+        val backlog = VideoBacklog(4)
+        assertTrue(backlog.offer(byteArrayOf(10), true))
+        for (i in 11..13) assertTrue(backlog.offer(byteArrayOf(i.toByte()), false))
+        assertTrue(backlog.offer(byteArrayOf(20), true))
+        assertEquals(2, backlog.size)
+        for (i in 21..23) assertTrue(backlog.offer(byteArrayOf(i.toByte()), true))
+        assertEquals("only keyframes: the oldest one goes", listOf<Byte>(20, 21, 22, 23), List(4) { backlog.poll()!![0] })
+        assertNull(backlog.poll())
+    }
 
     @Test
     fun backlogSendsNoDeltaAfterADroppedOne() {

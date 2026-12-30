@@ -23,6 +23,7 @@ internal object AapId {
     const val MEDIA_CODEC_CONFIG = 1
     const val MEDIA_SETUP = 0x8000
     const val MEDIA_START = 0x8001
+    const val MEDIA_STOP = 0x8002
     const val MEDIA_CONFIG = 0x8003
     const val MEDIA_ACK = 0x8004
     const val MICROPHONE_REQUEST = 0x8005

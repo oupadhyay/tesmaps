@@ -1,7 +1,6 @@
 package com.tesmaps.aap
 
-import java.io.ByteArrayOutputStream
-import java.io.DataInputStream
+import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -10,7 +9,22 @@ import javax.net.ssl.SSLEngine
 import javax.net.ssl.SSLEngineResult.HandshakeStatus
 import javax.net.ssl.SSLEngineResult.Status
 
-internal class AapMessage(val channel: Int, val id: Int, val body: ByteArray)
+/**
+ * One message: [HEADROOM] free bytes, the id, then the payload. The free bytes are there so that a video message
+ * becomes a wire frame in place, see [AapSession].
+ */
+internal class AapMessage(val channel: Int, val data: ByteArray) {
+    val id: Int get() = ((data[HEADROOM].toInt() and 0xFF) shl 8) or (data[HEADROOM + 1].toInt() and 0xFF)
+
+    /** A copy of the payload. The video path reads [data] instead. */
+    val body: ByteArray get() = data.copyOfRange(PAYLOAD, data.size)
+
+    companion object {
+        /** A video message has 10 bytes before its picture (id, timestamp); a wire frame has 16. */
+        const val HEADROOM = 6
+        const val PAYLOAD = HEADROOM + 2
+    }
+}
 
 /**
  * AAP framing and the TLS layer inside it. TLS records travel as AAP frames, so this drives an [SSLEngine]
@@ -21,55 +35,96 @@ internal class AapMessage(val channel: Int, val id: Int, val body: ByteArray)
  */
 internal class AapConnection(
     private val engine: SSLEngine,
-    input: InputStream,
+    private val input: InputStream,
     private val output: OutputStream,
 ) {
-    private val input = DataInputStream(input.buffered(64 * 1024))
+    /** Bytes from the socket, from [netStart] to [netEnd]. Larger than any frame. */
+    private val net = ByteArray(NET_BUFFER_BYTES)
+    private val netView = ByteBuffer.wrap(net)
+    private var netStart = 0
+    private var netEnd = 0
+
+    /** TLS bytes that did not make a whole record yet. Android Auto puts one record in each frame, so mostly empty. */
+    private var pending = ByteBuffer.allocate(64 * 1024).apply { flip() }
+
+    /** One record in plain text, for the cases where it cannot go to its final place at once. */
+    private val record = ByteBuffer.allocate(maxOf(engine.session.applicationBufferSize, 32 * 1024))
+
+    /** A message in one frame: its size is known only after decryption, so it takes a detour through this. */
+    private val whole = Assembly(32 * 1024)
+
+    /** Messages in several frames, by channel. */
+    private val partial = arrayOfNulls<Assembly>(256)
+
+    /** Asked once: on Android's TLS library the question costs more than encrypting an acknowledgement. */
+    private val recordRoom = maxOf(engine.session.packetBufferSize, MAX_RECORD_BYTES)
+
     private val sendLock = Any()
-    private val partial = HashMap<Int, ByteArrayOutputStream>()
-    private var encrypted = ByteBuffer.allocate(64 * 1024).apply { flip() }
-    private var plain = ByteBuffer.allocate(engine.session.applicationBufferSize)
+    private var out = ByteBuffer.allocate(64 * 1024) // Guarded by sendLock.
 
     fun sendPlain(id: Int, body: ByteArray) = synchronized(sendLock) {
-        writeFrame(CONTROL_CHANNEL, FLAG_FIRST or FLAG_LAST, u16(id) + body, null)
-        output.flush()
+        val message = message(id, body)
+        out.clear()
+        reserve(message.size + FRAME_HEADER_BYTES)
+        out.put(CONTROL_CHANNEL.toByte()).put((FLAG_FIRST or FLAG_LAST).toByte())
+        out.putShort(frameLength(message.size)).put(message)
+        flush()
     }
 
     /** [control] marks a control message (channel open) that is sent on a service channel. */
-    fun send(channel: Int, id: Int, body: ByteArray, control: Boolean = false) = synchronized(sendLock) {
-        val message = u16(id) + body
-        var at = 0
+    fun send(channel: Int, id: Int, body: ByteArray, control: Boolean = false) = send(channel, message(id, body), control)
+
+    /** Sends a [message] made by [Companion.message], in one write. */
+    fun send(channel: Int, message: ByteArray, control: Boolean = false) = synchronized(sendLock) {
+        out.clear()
+        val source = ByteBuffer.wrap(message)
         do {
-            val end = minOf(at + MAX_FRAGMENT, message.size)
+            val first = source.position() == 0
+            val end = minOf(source.position() + MAX_FRAGMENT, message.size)
             var flags = FLAG_ENCRYPTED
-            if (at == 0) flags = flags or FLAG_FIRST
+            if (first) flags = flags or FLAG_FIRST
             if (end == message.size) flags = flags or FLAG_LAST
             if (control) flags = flags or FLAG_CONTROL
-            val total = message.size.takeIf { at == 0 && end < message.size }
-            writeFrame(channel, flags, encrypt(message, at, end - at), total)
-            at = end
-        } while (at < message.size)
-        output.flush()
+            reserve(FIRST_FRAME_HEADER_BYTES)
+            out.put(channel.toByte()).put(flags.toByte())
+            val lengthAt = out.position()
+            out.putShort(0)
+            if (first && end < message.size) out.putInt(message.size)
+            val bodyAt = out.position()
+            source.limit(end)
+            encrypt(source)
+            out.putShort(lengthAt, frameLength(out.position() - bodyAt))
+        } while (end < message.size)
+        flush()
     }
 
     /** Reads one complete message. */
     fun receive(): AapMessage {
         while (true) {
-            val frame = readFrame()
-            val data = if (frame.flags and FLAG_ENCRYPTED != 0) decrypt(frame.body) else frame.body
-            val first = frame.flags and FLAG_FIRST != 0
-            val last = frame.flags and FLAG_LAST != 0
-            if (first && last) return message(frame.channel, data)
-            val buffer = if (first) {
-                ByteArrayOutputStream(frame.total).also { partial[frame.channel] = it }
-            } else {
-                partial[frame.channel] ?: throw IOException("fragment without a start on channel ${frame.channel}")
+            fill(FRAME_HEADER_BYTES)
+            val flags = net[netStart + 1].toInt()
+            val opensMessage = flags and (FLAG_FIRST or FLAG_LAST) == FLAG_FIRST
+            val headerBytes = if (opensMessage) FIRST_FRAME_HEADER_BYTES else FRAME_HEADER_BYTES
+            val length = netView.getShort(netStart + 2).toInt() and 0xFFFF
+            fill(headerBytes + length)
+            val channel = net[netStart].toInt() and 0xFF
+            val total = if (opensMessage) netView.getInt(netStart + FRAME_HEADER_BYTES) else 0
+            if (total !in 0..MAX_MESSAGE) throw IOException("message too large")
+            val bodyAt = netStart + headerBytes
+            netStart = bodyAt + length
+
+            val first = flags and FLAG_FIRST != 0
+            val last = flags and FLAG_LAST != 0
+            val target = when {
+                first && last -> whole.apply { clear() }
+                first -> Assembly(total).also { partial[channel] = it }
+                else -> partial[channel] ?: throw IOException("fragment without a start on channel $channel")
             }
-            if (buffer.size() + data.size > MAX_MESSAGE) throw IOException("message too large")
-            buffer.write(data)
+            if (flags and FLAG_ENCRYPTED != 0) decrypt(bodyAt, length, target) else target.append(net, bodyAt, length)
             if (last) {
-                partial.remove(frame.channel)
-                return message(frame.channel, buffer.toByteArray())
+                partial[channel] = null
+                if (target.size < 2) throw IOException("message without an id")
+                return AapMessage(channel, target.toArray())
             }
         }
     }
@@ -79,81 +134,133 @@ internal class AapConnection(
         engine.beginHandshake()
         while (true) {
             when (engine.handshakeStatus) {
-                HandshakeStatus.NEED_WRAP -> sendPlain(AapId.ENCAPSULATED_SSL, encrypt(ByteArray(0), 0, 0))
+                HandshakeStatus.NEED_WRAP -> sendPlain(AapId.ENCAPSULATED_SSL, wrapHandshake())
                 HandshakeStatus.NEED_TASK -> while (true) (engine.delegatedTask ?: break).run()
                 HandshakeStatus.FINISHED, HandshakeStatus.NOT_HANDSHAKING -> return
                 else -> {
                     // Records left over from the previous message come first.
-                    if (unwrapOnce() == Status.BUFFER_UNDERFLOW) {
+                    record.clear()
+                    if (unwrap(pending, record) == Status.BUFFER_UNDERFLOW) {
                         val message = receive()
                         if (message.id != AapId.ENCAPSULATED_SSL) throw IOException("expected TLS data, got message ${message.id}")
-                        appendEncrypted(message.body)
+                        keepPending(message.data, AapMessage.PAYLOAD, message.data.size - AapMessage.PAYLOAD)
                     }
                 }
             }
         }
     }
 
-    private fun message(channel: Int, data: ByteArray): AapMessage {
-        if (data.size < 2) throw IOException("message without an id")
-        return AapMessage(channel, ((data[0].toInt() and 0xFF) shl 8) or (data[1].toInt() and 0xFF), data.copyOfRange(2, data.size))
+    /** Waits until [count] bytes from [netStart] on are in [net]. */
+    private fun fill(count: Int) {
+        if (netStart == netEnd) {
+            netStart = 0
+            netEnd = 0
+        }
+        if (netStart + count > net.size) {
+            System.arraycopy(net, netStart, net, 0, netEnd - netStart)
+            netEnd -= netStart
+            netStart = 0
+        }
+        while (netEnd - netStart < count) {
+            val read = input.read(net, netEnd, net.size - netEnd)
+            if (read < 0) throw EOFException()
+            netEnd += read
+        }
     }
 
-    private class Frame(val channel: Int, val flags: Int, val total: Int, val body: ByteArray)
-
-    private fun readFrame(): Frame {
-        val channel = input.readUnsignedByte()
-        val flags = input.readUnsignedByte()
-        val length = input.readUnsignedShort()
-        val total = if (flags and (FLAG_FIRST or FLAG_LAST) == FLAG_FIRST) input.readInt() else 0
-        if (total !in 0..MAX_MESSAGE) throw IOException("message too large")
-        return Frame(channel, flags, total, ByteArray(length).also(input::readFully))
+    /** Decrypts [length] bytes of [net] straight into [target]. */
+    private fun decrypt(at: Int, length: Int, target: Assembly) {
+        val source = if (pending.hasRemaining()) {
+            keepPending(net, at, length)
+            pending
+        } else {
+            netView.limit(at + length).position(at)
+        }
+        while (source.hasRemaining()) {
+            val before = source.position()
+            val status = unwrap(source, target.buffer)
+            if (status == Status.BUFFER_UNDERFLOW) break
+            if (status == Status.OK && source.position() == before) throw IOException("TLS makes no progress")
+            if (status == Status.BUFFER_OVERFLOW) {
+                // The engine wants more room than the record needs. Part of it may already be in the target.
+                record.clear()
+                if (unwrap(source, record) == Status.BUFFER_OVERFLOW) throw IOException("TLS record too large")
+                target.append(record.array(), 0, record.position())
+            }
+        }
+        if (source === netView) {
+            if (source.hasRemaining()) keepPending(net, source.position(), source.remaining())
+            source.clear()
+        }
     }
 
-    private fun writeFrame(channel: Int, flags: Int, body: ByteArray, total: Int?) {
-        if (body.size > 0xFFFF) throw IOException("frame too large")
-        output.write(byteArrayOf(channel.toByte(), flags.toByte()) + u16(body.size))
-        if (total != null) output.write(u16(total ushr 16) + u16(total and 0xFFFF))
-        output.write(body)
+    private fun unwrap(source: ByteBuffer, target: ByteBuffer): Status {
+        val status = engine.unwrap(source, target).status
+        if (status == Status.CLOSED) throw IOException("TLS closed by the phone")
+        return status
     }
 
-    private fun encrypt(data: ByteArray, offset: Int, length: Int): ByteArray {
-        val source = ByteBuffer.wrap(data, offset, length)
-        val out = ByteArrayOutputStream()
-        val target = ByteBuffer.allocate(engine.session.packetBufferSize)
+    private fun keepPending(data: ByteArray, offset: Int, length: Int) {
+        pending.compact()
+        if (pending.remaining() < length) {
+            pending.flip()
+            pending = ByteBuffer.allocate(pending.remaining() + length + 64 * 1024).put(pending)
+        }
+        pending.put(data, offset, length).flip()
+    }
+
+    private fun wrapHandshake(): ByteArray = synchronized(sendLock) {
+        out.clear()
+        encrypt(ByteBuffer.allocate(0))
+        out.array().copyOf(out.position())
+    }
+
+    /** Adds [source] to [out] as TLS records. An empty source still lets the engine send what it has to. */
+    private fun encrypt(source: ByteBuffer) {
         do {
-            target.clear()
-            val result = engine.wrap(source, target)
+            reserve(recordRoom)
+            val result = engine.wrap(source, out)
             if (result.status != Status.OK) throw IOException("TLS wrap: ${result.status}")
-            out.write(target.array(), 0, target.position())
         } while (source.hasRemaining())
-        return out.toByteArray()
     }
 
-    private fun appendEncrypted(data: ByteArray) {
-        encrypted.compact()
-        if (encrypted.remaining() < data.size) {
-            encrypted.flip()
-            encrypted = ByteBuffer.allocate(encrypted.remaining() + data.size + 64 * 1024).put(encrypted)
+    private fun reserve(count: Int) {
+        if (out.remaining() >= count) return
+        out.flip()
+        out = ByteBuffer.allocate(maxOf(out.capacity() * 2, out.limit() + count)).put(out)
+    }
+
+    private fun flush() {
+        output.write(out.array(), 0, out.position())
+        output.flush()
+    }
+
+    private fun frameLength(size: Int): Short {
+        if (size > 0xFFFF) throw IOException("frame too large")
+        return size.toShort()
+    }
+
+    /** A message in the making, with room for the data that [AapMessage] keeps free. */
+    private class Assembly(expectedSize: Int) {
+        var buffer: ByteBuffer = ByteBuffer.allocate(AapMessage.HEADROOM + expectedSize).position(AapMessage.HEADROOM)
+            private set
+        val size: Int get() = buffer.position() - AapMessage.HEADROOM
+
+        fun clear() {
+            buffer.clear().position(AapMessage.HEADROOM)
         }
-        encrypted.put(data).flip()
-    }
 
-    private fun unwrapOnce(): Status {
-        while (true) {
-            val result = engine.unwrap(encrypted, plain)
-            if (result.status == Status.CLOSED) throw IOException("TLS closed by the phone")
-            if (result.status != Status.BUFFER_OVERFLOW) return result.status
-            plain.flip()
-            plain = ByteBuffer.allocate(plain.capacity() + engine.session.applicationBufferSize).put(plain)
+        fun append(data: ByteArray, offset: Int, length: Int) {
+            if (size + length > MAX_MESSAGE) throw IOException("message too large")
+            if (buffer.remaining() < length) {
+                buffer.flip()
+                buffer = ByteBuffer.allocate(maxOf(buffer.capacity() * 2, buffer.limit() + length)).put(buffer)
+            }
+            buffer.put(data, offset, length)
         }
-    }
 
-    private fun decrypt(body: ByteArray): ByteArray {
-        appendEncrypted(body)
-        plain.clear()
-        while (encrypted.hasRemaining() && unwrapOnce() == Status.OK) Unit
-        return plain.array().copyOf(plain.position())
+        /** Hands out the array itself if the message fills it, which is the normal case for several fragments. */
+        fun toArray(): ByteArray = buffer.array().let { if (it.size == buffer.position()) it else it.copyOf(buffer.position()) }
     }
 
     companion object {
@@ -162,9 +269,16 @@ internal class AapConnection(
         private const val FLAG_LAST = 0x02
         private const val FLAG_CONTROL = 0x04
         private const val FLAG_ENCRYPTED = 0x08
+        private const val FRAME_HEADER_BYTES = 4
+        private const val FIRST_FRAME_HEADER_BYTES = 8
+        private const val NET_BUFFER_BYTES = 128 * 1024
+        /** The largest record that TLS 1.2 allows. */
+        private const val MAX_RECORD_BYTES = 5 + 0x4000 + 2048
         private const val MAX_FRAGMENT = 0x4000
         private const val MAX_MESSAGE = 8 * 1024 * 1024
 
         fun u16(value: Int): ByteArray = byteArrayOf((value ushr 8).toByte(), value.toByte())
+
+        fun message(id: Int, body: ByteArray): ByteArray = u16(id) + body
     }
 }

@@ -1,6 +1,5 @@
 package com.tesmaps.net
 
-import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -54,7 +53,7 @@ class WebSocketHub(
 
     /** Completes the upgrade on [socket] and serves it until it closes. [raw] is the TCP socket below TLS. */
     internal fun serve(raw: Socket, socket: Socket, input: InputStream, head: RequestHead) {
-        val out = BufferedOutputStream(socket.getOutputStream(), WRITE_BUFFER_BYTES)
+        val out = socket.getOutputStream()
         val key = head.headers["sec-websocket-key"]
         val status = when {
             head.method != "GET" || head.headers["upgrade"]?.lowercase(Locale.ROOT) != "websocket" ||
@@ -76,6 +75,8 @@ class WebSocketHub(
         )
         out.flush()
         raw.tcpNoDelay = true
+        // What the kernel holds counts as delivered, so it may hold only a few frames.
+        raw.sendBufferSize = SEND_BUFFER_BYTES
         // The browser pings every 2 s, so a silent socket is a dead one.
         socket.soTimeout = IDLE_TIMEOUT_MS
 
@@ -115,6 +116,7 @@ class WebSocketHub(
         private val video = VideoBacklog(VIDEO_CAPACITY)
         private var closed = false
         private var replaced = false
+        private val writeBuffer = ByteArray(WRITE_BUFFER_BYTES)
 
         fun offer(message: ByteArray, isAudio: Boolean): Boolean = synchronized(monitor) {
             val queue = if (isAudio) audio else control
@@ -124,10 +126,21 @@ class WebSocketHub(
             true
         }
 
-        fun offerVideo(frame: ByteArray, isKeyframe: Boolean): Boolean = synchronized(monitor) {
-            if (closed || !video.offer(frame, isKeyframe)) return false
-            monitor.notifyAll()
-            true
+        fun offerVideo(frame: ByteArray, isKeyframe: Boolean): Boolean {
+            val evicted: Int
+            synchronized(monitor) {
+                val before = video.size
+                if (closed || !video.offer(frame, isKeyframe)) return false
+                evicted = before + 1 - video.size
+                monitor.notifyAll()
+            }
+            if (evicted > 0) reportDelivered(evicted)
+            return true
+        }
+
+        private fun reportDelivered(frames: Int) {
+            // The frames of a replaced client do not count for the new one.
+            if (synchronized(lock) { active === this }) callback.onVideoDelivered(frames)
         }
 
         /** Closes the TCP socket directly: closing TLS could block behind a stalled write. */
@@ -158,16 +171,22 @@ class WebSocketHub(
         fun writeLoop() {
             try {
                 while (true) {
+                    var isVideo = false
                     val message = synchronized(monitor) {
                         var next: ByteArray? = null
                         while (!closed) {
-                            next = control.poll() ?: audio.poll() ?: video.poll()
+                            next = control.poll() ?: audio.poll()
+                            if (next == null) {
+                                next = video.poll()
+                                isVideo = next != null
+                            }
                             if (next != null) break
                             monitor.wait()
                         }
                         next
                     } ?: break
                     writeFrame(OP_BINARY, message)
+                    if (isVideo) reportDelivered(1)
                 }
                 if (synchronized(monitor) { replaced }) {
                     writeFrame(OP_CLOSE, byteArrayOf((CLOSE_REPLACED shr 8).toByte(), CLOSE_REPLACED.toByte()))
@@ -178,15 +197,21 @@ class WebSocketHub(
             }
         }
 
-        private fun writeFrame(opcode: Int, payload: ByteArray) = synchronized(out) {
-            out.write(frameHeader(opcode, payload.size))
-            out.write(payload)
-            out.flush()
+        /** Header and payload go out together: a header in a packet and a TLS record of its own costs more than a copy. */
+        private fun writeFrame(opcode: Int, payload: ByteArray) = synchronized(writeBuffer) {
+            var filled = putFrameHeader(writeBuffer, opcode, payload.size)
+            var from = 0
+            do {
+                val count = minOf(payload.size - from, writeBuffer.size - filled)
+                System.arraycopy(payload, from, writeBuffer, filled, count)
+                out.write(writeBuffer, 0, filled + count)
+                from += count
+                filled = 0
+            } while (from < payload.size)
         }
 
         fun readLoop(input: DataInputStream): String {
-            var message = ByteArray(0)
-            var inMessage = false
+            var fragments: ByteArray? = null // The message so far, if it comes in parts.
             while (true) {
                 val first = input.readUnsignedByte()
                 val second = input.readUnsignedByte()
@@ -196,12 +221,12 @@ class WebSocketHub(
                     127 -> input.readLong()
                     else -> short.toLong()
                 }
-                if (length !in 0..MAX_MESSAGE_BYTES || message.size + length > MAX_MESSAGE_BYTES) {
+                if (length !in 0..MAX_MESSAGE_BYTES || (fragments?.size ?: 0) + length > MAX_MESSAGE_BYTES) {
                     throw IOException("client message too large")
                 }
-                val mask = ByteArray(4).also(input::readFully)
+                val mask = input.readInt()
                 val payload = ByteArray(length.toInt()).also(input::readFully)
-                for (i in payload.indices) payload[i] = (payload[i].toInt() xor mask[i and 3].toInt()).toByte()
+                for (i in payload.indices) payload[i] = (payload[i].toInt() xor (mask ushr (24 - 8 * (i and 3)))).toByte()
 
                 when (val opcode = first and 0x0F) {
                     OP_CLOSE -> {
@@ -212,13 +237,11 @@ class WebSocketHub(
                     OP_PING -> writeFrame(OP_PONG, payload)
                     OP_PONG -> Unit
                     OP_CONTINUATION, OP_TEXT, OP_BINARY -> {
-                        if ((opcode == OP_CONTINUATION) != inMessage) throw IOException("bad fragmentation")
-                        message += payload
-                        inMessage = first and 0x80 == 0
-                        if (!inMessage) {
-                            dispatch(message)
-                            message = ByteArray(0)
-                        }
+                        if ((opcode == OP_CONTINUATION) != (fragments != null)) throw IOException("bad fragmentation")
+                        val message = fragments?.plus(payload) ?: payload
+                        val isLast = first and 0x80 != 0
+                        fragments = if (isLast) null else message
+                        if (isLast) dispatch(message)
                     }
                     else -> throw IOException("unknown opcode $opcode")
                 }
@@ -242,13 +265,16 @@ class WebSocketHub(
         /** Must match `WS_CLOSE_REPLACED` in the web client. */
         const val CLOSE_REPLACED = 4001
         private const val CLOSE_TIMEOUT_MS = 1_000L
-        /** One second at 60 fps. Must match `VIDEO_QUEUE_CAPACITY` in the native library, which explains it. */
-        private const val VIDEO_CAPACITY = 60
+        /** Three seconds at 60 fps. Must match `VIDEO_QUEUE_CAPACITY` in the native library, which explains it. */
+        private const val VIDEO_CAPACITY = 180
         private const val AUDIO_CAPACITY = 32
         private const val CONTROL_CAPACITY = 64
         private const val MAX_MESSAGE_BYTES = 1L shl 20
         private const val IDLE_TIMEOUT_MS = 20_000
-        private const val WRITE_BUFFER_BYTES = 256 * 1024
+        /** Room for most frames in one write. */
+        private const val WRITE_BUFFER_BYTES = 64 * 1024
+        /** Four frames or so. Linux doubles it, which is enough for 13 Mbit/s at a round trip of 60 ms. */
+        private const val SEND_BUFFER_BYTES = 64 * 1024
         private const val OP_CONTINUATION = 0
         private const val OP_TEXT = 1
         private const val OP_BINARY = 2
@@ -268,39 +294,48 @@ class WebSocketHub(
         internal fun acceptKey(key: String): String = Base64.getEncoder()
             .encodeToString(MessageDigest.getInstance("SHA-1").digest((key + ACCEPT_GUID).toByteArray()))
 
-        internal fun frameHeader(opcode: Int, size: Int): ByteArray {
-            val first = (0x80 or opcode).toByte()
-            return when {
-                size < 126 -> byteArrayOf(first, size.toByte())
-                size <= 0xFFFF -> byteArrayOf(first, 126, (size shr 8).toByte(), size.toByte())
-                else -> byteArrayOf(
-                    first, 127, 0, 0, 0, 0,
-                    (size ushr 24).toByte(), (size ushr 16).toByte(), (size ushr 8).toByte(), size.toByte(),
-                )
+        /** Writes the header of an unmasked frame of [size] bytes to the start of [target] and returns its length. */
+        private fun putFrameHeader(target: ByteArray, opcode: Int, size: Int): Int {
+            target[0] = (0x80 or opcode).toByte()
+            if (size < 126) {
+                target[1] = size.toByte()
+                return 2
             }
+            val lengthBytes = if (size <= 0xFFFF) 2 else 8
+            target[1] = if (lengthBytes == 2) 126 else 127
+            for (i in 0 until lengthBytes) target[2 + i] = (size.toLong() ushr (8 * (lengthBytes - 1 - i))).toByte()
+            return 2 + lengthBytes
         }
     }
 }
 
 /**
- * Small frame backlog that never blocks the encoder. After it drops one delta frame, every later delta is
- * undecodable, so it refuses them until the next keyframe. The caller should request that keyframe.
+ * Small frame backlog that never blocks the encoder, with the same rule as `VideoQueue` in the native library. After
+ * it refuses one delta frame, every later delta is undecodable, so it refuses them until the next keyframe. The caller
+ * should request that keyframe. A keyframe always gets in: it evicts the deltas if there is no room or if they are
+ * stale, but not an earlier keyframe, unless there are only keyframes.
  */
 internal class VideoBacklog(private val capacity: Int) {
-    private val frames = ArrayDeque<ByteArray>()
+    private class Frame(val data: ByteArray, val isKeyframe: Boolean)
+
+    private val frames = ArrayDeque<Frame>()
     private var waitingForKeyframe = false
 
-    fun offer(frame: ByteArray, isKeyframe: Boolean): Boolean {
+    val size: Int get() = frames.size
+
+    fun offer(data: ByteArray, isKeyframe: Boolean): Boolean {
+        val full = frames.size >= capacity
         if (isKeyframe) {
-            if (frames.size >= capacity || waitingForKeyframe) frames.clear()
+            if (full || waitingForKeyframe) frames.removeIf { !it.isKeyframe }
+            if (frames.size >= capacity) frames.poll()
             waitingForKeyframe = false
-        } else if (waitingForKeyframe || frames.size >= capacity) {
+        } else if (full || waitingForKeyframe) {
             waitingForKeyframe = true
             return false
         }
-        frames.add(frame)
+        frames.add(Frame(data, isKeyframe))
         return true
     }
 
-    fun poll(): ByteArray? = frames.poll()
+    fun poll(): ByteArray? = frames.poll()?.data
 }
