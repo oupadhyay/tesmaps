@@ -127,6 +127,42 @@ describe("FramePacer", () => {
     expect(pacer.next(80 * REFRESH + 5, () => {})).toBe(78);
     expect(pacer.next(81 * REFRESH + 5, () => {})).toBe(79);
   });
+
+  it("drops target delay to 0ms immediately after an RTT step-up rolls out of the window", () => {
+    const pacer = new FramePacer<number>();
+    // Frame 0 arrives at late=5ms, then 240 steady frames arrive at late=25ms (~4s total > 2.5s window).
+    pacer.onArrival(0, 5);
+    for (let i = 1; i <= 240; i++) {
+      const ts = i * REFRESH;
+      pacer.onArrival(ts, ts + 25);
+    }
+    // Once frame 0 expires from the 2.5s window, all active frames have late=25ms -> zero jitter.
+    expect(pacer.targetDelayMs).toBe(0);
+
+    // Also verify upward rebase on a large >128ms RTT step-up still yields exact 0ms steady jitter.
+    for (let i = 241; i <= 480; i++) {
+      const ts = i * REFRESH;
+      pacer.onArrival(ts, ts + 200);
+    }
+    expect(pacer.targetDelayMs).toBe(0);
+  });
+
+  it("tracks exact p90(late) - fastest immediately on an RTT step-down", () => {
+    const pacer = new FramePacer<number>();
+    // 120 frames at late=35ms, followed by 15 frames at late=5ms (all within 2.5s window).
+    for (let i = 0; i < 120; i++) {
+      const ts = i * REFRESH;
+      pacer.onArrival(ts, ts + 35);
+    }
+    expect(pacer.targetDelayMs).toBe(0);
+
+    for (let i = 120; i < 135; i++) {
+      const ts = i * REFRESH;
+      pacer.onArrival(ts, ts + 5);
+    }
+    // True p90 of (late - fastest) across 120x35ms + 15x5ms is 35 - 5 = 30ms.
+    expect(pacer.targetDelayMs).toBe(30);
+  });
 });
 
 describe("replay of a car-like link", () => {

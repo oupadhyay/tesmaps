@@ -72,10 +72,12 @@ function bootstrap(): void {
       transport?.sendJson({ type: "idr_request", reason, tsMs: Date.now() });
     },
     onFirstFrame: () => {
+      video.invalidateDisplayRect();
       touch?.invalidateDisplayRect();
       refreshPage();
     },
     onVideoResize: () => {
+      video.invalidateDisplayRect();
       touch?.invalidateDisplayRect();
     },
     onError: () => refreshPage()
@@ -85,9 +87,9 @@ function bootstrap(): void {
     surface: canvas,
     overlay: touchOverlay,
     getDisplayRect: () => video.getVideoDisplayRect(),
-    onSendTouch: (action, actionIndex, pointers) => {
+    onSendTouch: (action, actionIndex, pointers, reliable) => {
       video.notifyTouch();
-      transport?.sendTouch(action, actionIndex, pointers);
+      transport?.sendTouch(action, actionIndex, pointers, reliable);
     },
     onUserActivity: () => {
       page?.closePanel();
@@ -106,6 +108,7 @@ function bootstrap(): void {
     }
   );
   new ResizeObserver(() => {
+    video.invalidateDisplayRect();
     activeTouch.invalidateDisplayRect();
     viewport.onResize();
   }).observe(canvas);

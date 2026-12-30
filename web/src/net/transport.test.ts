@@ -13,11 +13,13 @@ interface FakeWtOptions {
   withDatagrams?: boolean;
   maxDatagramSize?: number;
   failDatagramWrite?: boolean;
+  datagramBackpressure?: boolean;
 }
 
 function makeFakeWebTransport(opts: FakeWtOptions = {}) {
   const controlWrites: Uint8Array[] = [];
   const datagramWrites: Uint8Array[] = [];
+  let releasePendingDatagram: (() => void) | null = null;
   let resolveClosed!: () => void;
   const closed = new Promise<{ reason?: string }>((res) => {
     resolveClosed = () => res({ reason: "test-done" });
@@ -39,14 +41,22 @@ function makeFakeWebTransport(opts: FakeWtOptions = {}) {
     ? {
         maxDatagramSize: opts.maxDatagramSize ?? 1200,
         readable: new ReadableStream<Uint8Array>({ start() {} }),
-        writable: new WritableStream<Uint8Array>({
-          write(chunk) {
-            if (opts.failDatagramWrite) {
-              return Promise.reject(new Error("datagrams unsupported"));
+        writable: new WritableStream<Uint8Array>(
+          {
+            write(chunk) {
+              if (opts.failDatagramWrite) {
+                return Promise.reject(new Error("datagrams unsupported"));
+              }
+              datagramWrites.push(chunk.slice());
+              if (opts.datagramBackpressure) {
+                return new Promise<void>((res) => {
+                  releasePendingDatagram = res;
+                });
+              }
             }
-            datagramWrites.push(chunk.slice());
-          }
-        })
+          },
+          new CountQueuingStrategy({ highWaterMark: 1 })
+        )
       }
     : undefined;
 
@@ -67,7 +77,7 @@ function makeFakeWebTransport(opts: FakeWtOptions = {}) {
     }
   }
 
-  return { FakeWT, controlWrites, datagramWrites };
+  return { FakeWT, controlWrites, datagramWrites, releaseDatagram: () => releasePendingDatagram?.() };
 }
 
 function stubBrowser(FakeWT: unknown) {
@@ -204,6 +214,53 @@ describe("TesmapsTransport WebTransport datagram touch", () => {
     const touchControlFrames = controlWrites.filter((buf) => buf[0] === CTRL_TYPE_TOUCH);
     expect(touchControlFrames).toHaveLength(1);
     expect(decodeTouchPacket(touchControlFrames[0]!.subarray(5)).action).toBe(TOUCH_ACTION_MOVE);
+
+    transport.disconnect();
+  });
+
+  it("drops backpressured unreliable MOVE datagrams instead of queueing unboundedly or spilling onto control bidi", async () => {
+    const { FakeWT, controlWrites, datagramWrites, releaseDatagram } = makeFakeWebTransport({
+      withDatagrams: true,
+      maxDatagramSize: 1200,
+      datagramBackpressure: true
+    });
+    stubBrowser(FakeWT);
+
+    const transport = new TesmapsTransport({
+      onPageBuild: async () => false,
+      onStatusChange: () => {},
+      onConnected: () => {},
+      onDisconnected: () => {},
+      onControlJson: () => {},
+      onVideoPacket: () => {},
+      onAudioPacket: () => {},
+      onRttUpdate: () => {}
+    });
+
+    transport.connect({ secret: "TESMAPS1", host: "127.0.0.1", port: 4433 });
+    await flushMicrotasks();
+
+    const ptrs = [{ pointerId: 0, xNorm: 1000, yNorm: 2000 }];
+    // First move fills the highWaterMark=1 datagram queue (desiredSize drops to 0).
+    expect(transport.sendTouch(TOUCH_ACTION_MOVE, 0, ptrs)).toBe(true);
+    // Subsequent moves under backpressure must be dropped cleanly (return false) and NOT spilled to control bidi.
+    expect(transport.sendTouch(TOUCH_ACTION_MOVE, 0, ptrs)).toBe(false);
+    expect(transport.sendTouch(TOUCH_ACTION_MOVE, 0, ptrs)).toBe(false);
+    // Explicit reliable MOVE (e.g., flushed before PDOWN) still routes onto reliable control bidi!
+    expect(transport.sendTouch(TOUCH_ACTION_MOVE, 0, ptrs, true)).toBe(true);
+    await flushMicrotasks();
+
+    expect(datagramWrites).toHaveLength(1);
+    const touchControlFrames = controlWrites.filter((buf) => buf[0] === CTRL_TYPE_TOUCH);
+    expect(touchControlFrames).toHaveLength(1);
+    expect(decodeTouchPacket(touchControlFrames[0]!.subarray(5)).action).toBe(TOUCH_ACTION_MOVE);
+
+    releaseDatagram();
+    await flushMicrotasks();
+    // Once backpressure clears, datagram moves resume.
+    expect(transport.sendTouch(TOUCH_ACTION_MOVE, 0, ptrs)).toBe(true);
+    await flushMicrotasks();
+    expect(datagramWrites).toHaveLength(2);
 
     transport.disconnect();
   });

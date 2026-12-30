@@ -61,6 +61,8 @@ export interface VideoPacket {
   readonly isSpsPpsOnly: boolean;
   readonly seq: number;
   readonly timestampUs: bigint;
+  /** Exact microsecond timestamp as a JS number (exact up to 2^53 - 1, ~285 years). */
+  readonly timestampUsNumber?: number;
   /** Timestamp in milliseconds computed directly without BigInt allocation. */
   readonly timestampMs?: number;
   readonly width: number;
@@ -399,6 +401,7 @@ class DecodedVideoPacket implements VideoPacket {
   readonly isKeyframe: boolean;
   readonly isSpsPpsOnly: boolean;
   readonly seq: number;
+  readonly timestampUsNumber: number;
   readonly timestampMs: number;
   readonly width: number;
   readonly height: number;
@@ -421,7 +424,9 @@ class DecodedVideoPacket implements VideoPacket {
     this.seq = seq;
     this.tsLo = tsLo;
     this.tsHi = tsHi;
-    this.timestampMs = (tsLo + tsHi * TWO_POW_32) * 0.001;
+    const timestampUsNumber = tsLo + tsHi * TWO_POW_32;
+    this.timestampUsNumber = timestampUsNumber;
+    this.timestampMs = timestampUsNumber / 1000;
     this.width = width;
     this.height = height;
     this.data = data;

@@ -221,11 +221,21 @@ export class VideoPipeline {
 
   private readonly onContextRestored = () => {
     this.contextLost = false;
-    this.initWebGL2Resources();
+    if (!this.initWebGL2Resources()) {
+      this.glProgram = null;
+      this.glVao = null;
+      this.glTexture = null;
+      this.glShown = null;
+      this.invalidateGlGeometry();
+    }
   };
 
   private readonly onWindowResize = () => {
     this.syncBackingStore();
+  };
+
+  private readonly onWindowScroll = () => {
+    this.cachedDisplayRect = null;
   };
 
   constructor(canvas: HTMLCanvasElement, callbacks: VideoDecoderCallbacks) {
@@ -239,7 +249,8 @@ export class VideoPipeline {
       this.resizeObserver.observe(this.canvas);
     }
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-      window.addEventListener("resize", this.onWindowResize);
+      window.addEventListener("resize", this.onWindowResize, { passive: true });
+      window.addEventListener("scroll", this.onWindowScroll, { passive: true });
       this.windowResizeBound = true;
     }
     this.canvas.addEventListener("webglcontextlost", this.onContextLost);
@@ -312,6 +323,8 @@ export class VideoPipeline {
     const vao = gl.createVertexArray();
     const tex = gl.createTexture();
     if (!vao || !tex) {
+      if (vao) gl.deleteVertexArray(vao);
+      if (tex) gl.deleteTexture(tex);
       gl.deleteProgram(prog);
       return false;
     }
@@ -439,8 +452,8 @@ export class VideoPipeline {
     }
 
     const now = performance.now();
-    const tsMs = pkt.timestampMs ?? Number(pkt.timestampUs) * 0.001;
-    const tsUs = pkt.timestampMs !== undefined ? Math.round(pkt.timestampMs * 1000) : Number(pkt.timestampUs);
+    const tsUs = pkt.timestampUsNumber ?? Number(pkt.timestampUs);
+    const tsMs = pkt.timestampMs ?? tsUs / 1000;
     this.smoothness.onArrival(pkt.seq, tsMs, now);
 
     const ownSps = pkt.isKeyframe ? codecFromSps(pkt.data) : null;
@@ -581,7 +594,7 @@ export class VideoPipeline {
     const now = performance.now();
     this.inDecoder = Math.max(0, this.inDecoder - 1);
     this.decodedAny = true;
-    this.pacer.push(frame, frame.timestamp * 0.001, now);
+    this.pacer.push(frame, frame.timestamp / 1000, now);
     if (this.rafId !== null && now - this.rafRequestedAt > NOT_DRAWING_MS) {
       this.burstDraining = false;
       this.pacer.drop(1, (old) => this.skipFrame(old, "hidden"));
@@ -685,7 +698,7 @@ export class VideoPipeline {
 
       this.totalRenderedFrames++;
       this.renderWindowCount++;
-      this.smoothness.onDraw(frame.timestamp * 0.001, performance.now());
+      this.smoothness.onDraw(frame.timestamp / 1000, performance.now());
       if (!this.hasActiveFrame) {
         this.hasActiveFrame = true;
         this.callbacks.onFirstFrame?.(this.videoWidth, this.videoHeight);
@@ -782,6 +795,7 @@ export class VideoPipeline {
     this.resizeObserver?.disconnect();
     if (this.windowResizeBound) {
       window.removeEventListener("resize", this.onWindowResize);
+      window.removeEventListener("scroll", this.onWindowScroll);
       this.windowResizeBound = false;
     }
     this.canvas.removeEventListener("webglcontextlost", this.onContextLost);

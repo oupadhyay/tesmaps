@@ -178,24 +178,37 @@ export class TesmapsTransport {
   sendTouch(
     action: TouchAction,
     actionIndex: number,
-    pointers: readonly TouchPointer[]
+    pointers: readonly TouchPointer[],
+    reliable = false
   ): boolean {
     if (pointers.length === 0) return false;
     if (this.socket) return this.sendOnSocket(encodeTouchPayload(action, actionIndex, pointers));
     // Route high-frequency MOVE updates over unreliable WebTransport datagrams to avoid HoL blocking
-    // behind reliable control JSON/telemetry; keep DOWN/UP/PDOWN/PUP/CANCEL strictly reliable.
-    if (action === TOUCH_ACTION_MOVE && this.datagramWriter) {
+    // behind reliable control JSON/telemetry; keep DOWN/UP/PDOWN/PUP/CANCEL and explicit reliable moves
+    // strictly ordered on the control bidi stream.
+    if (action === TOUCH_ACTION_MOVE && !reliable && this.datagramWriter) {
       const payload = encodeTouchPayload(action, actionIndex, pointers);
       const maxSize = this.transport?.datagrams?.maxDatagramSize;
       if (maxSize === undefined || payload.byteLength <= maxSize) {
         const writer = this.datagramWriter;
-        const gen = this.generation;
-        void writer.write(payload).catch(() => {
-          if (gen === this.generation && this.datagramWriter === writer) {
-            this.releaseDatagramWriter();
+        const desired = writer.desiredSize;
+        if (desired === null) {
+          // Datagram stream errored/closed; release and fall through to control bidi.
+          this.releaseDatagramWriter();
+        } else {
+          if (desired !== undefined && desired <= 0) {
+            // Backpressured: drop superseded unreliable MOVE rather than queueing unbounded writes
+            // or spilling congested moves onto the reliable control bidi stream.
+            return false;
           }
-        });
-        return true;
+          const gen = this.generation;
+          void writer.write(payload).catch(() => {
+            if (gen === this.generation && this.datagramWriter === writer) {
+              this.releaseDatagramWriter();
+            }
+          });
+          return true;
+        }
       }
     }
     if (!this.controlWriter) return false;

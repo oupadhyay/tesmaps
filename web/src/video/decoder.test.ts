@@ -116,6 +116,7 @@ describe("VideoPipeline bursts", () => {
     let now = 0;
     const decodedQueue: number[] = [];
 
+    const winListeners = new Map<string, Set<() => void>>();
     vi.stubGlobal("performance", { now: () => now });
     vi.stubGlobal("window", {
       devicePixelRatio: 1,
@@ -127,6 +128,17 @@ describe("VideoPipeline bursts", () => {
       },
       cancelAnimationFrame: () => {
         rafQueue.length = 0;
+      },
+      addEventListener: (type: string, fn: () => void) => {
+        let set = winListeners.get(type);
+        if (!set) {
+          set = new Set();
+          winListeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        winListeners.get(type)?.delete(fn);
       }
     });
     vi.stubGlobal(
@@ -206,6 +218,7 @@ describe("codec string", () => {
     const rafQueue: (() => void)[] = [];
     let now = 0;
 
+    const winListeners = new Map<string, Set<() => void>>();
     vi.stubGlobal("performance", { now: () => now });
     vi.stubGlobal("window", {
       devicePixelRatio: 1,
@@ -217,6 +230,17 @@ describe("codec string", () => {
       },
       cancelAnimationFrame: () => {
         rafQueue.length = 0;
+      },
+      addEventListener: (type: string, fn: () => void) => {
+        let set = winListeners.get(type);
+        if (!set) {
+          set = new Set();
+          winListeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        winListeners.get(type)?.delete(fn);
       }
     });
     vi.stubGlobal("EncodedVideoChunk", class {});
@@ -346,7 +370,7 @@ describe("codec string", () => {
     expect(glCalls.texImage2D).toBe(5);
     expect(glCalls.drawArrays).toBe(5);
 
-    // getVideoDisplayRect caches getBoundingClientRect across repeated calls until syncBackingStore.
+    // getVideoDisplayRect caches getBoundingClientRect across repeated calls until syncBackingStore or scroll.
     const r1 = video.getVideoDisplayRect();
     const r2 = video.getVideoDisplayRect();
     expect(r1).toEqual({ left: 0, top: 0, width: 1920, height: 1080 });
@@ -355,7 +379,119 @@ describe("codec string", () => {
     video.syncBackingStore();
     video.getVideoDisplayRect();
     expect(rectReads).toBe(2);
+    for (const fn of winListeners.get("scroll") ?? []) fn();
+    video.getVideoDisplayRect();
+    expect(rectReads).toBe(3);
 
+    video.destroy();
+    expect(winListeners.get("scroll")?.size ?? 0).toBe(0);
+    expect(winListeners.get("resize")?.size ?? 0).toBe(0);
+  });
+
+  it("nulls stale WebGL2 handles safely when context restore fails to reinitialize resources", () => {
+    let output: (frame: unknown) => void = () => {};
+    const rafQueue: (() => void)[] = [];
+    const canvasListeners = new Map<string, (ev: Event) => void>();
+    let failProgram = false;
+    let drawCalls = 0;
+
+    vi.stubGlobal("performance", { now: () => 0 });
+    vi.stubGlobal("window", {
+      devicePixelRatio: 1,
+      innerWidth: 1920,
+      innerHeight: 1080,
+      requestAnimationFrame: (cb: () => void) => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      },
+      cancelAnimationFrame: () => {
+        rafQueue.length = 0;
+      }
+    });
+    vi.stubGlobal("EncodedVideoChunk", class {});
+    vi.stubGlobal(
+      "VideoDecoder",
+      class extends FakeVideoDecoder {
+        constructor(init: { output: (frame: unknown) => void }) {
+          super();
+          output = init.output;
+        }
+      }
+    );
+
+    const fakeGl = {
+      VERTEX_SHADER: 1,
+      FRAGMENT_SHADER: 2,
+      COMPILE_STATUS: 3,
+      LINK_STATUS: 4,
+      FRAMEBUFFER: 5,
+      TEXTURE_2D: 6,
+      TEXTURE_WRAP_S: 7,
+      TEXTURE_WRAP_T: 8,
+      TEXTURE_MIN_FILTER: 9,
+      TEXTURE_MAG_FILTER: 10,
+      CLAMP_TO_EDGE: 11,
+      LINEAR: 12,
+      TEXTURE0: 13,
+      RGBA: 14,
+      UNSIGNED_BYTE: 15,
+      COLOR_BUFFER_BIT: 16,
+      TRIANGLE_STRIP: 17,
+      createShader: () => ({}),
+      shaderSource: () => {},
+      compileShader: () => {},
+      getShaderParameter: () => true,
+      deleteShader: () => {},
+      createProgram: () => (failProgram ? null : {}),
+      attachShader: () => {},
+      linkProgram: () => {},
+      getProgramParameter: () => true,
+      deleteProgram: () => {},
+      createVertexArray: () => ({}),
+      deleteVertexArray: () => {},
+      createTexture: () => ({}),
+      deleteTexture: () => {},
+      getUniformLocation: () => ({}),
+      bindFramebuffer: () => {},
+      clearColor: () => {},
+      clear: () => {},
+      viewport: () => {},
+      useProgram: () => {},
+      uniform1i: () => {},
+      uniform2f: () => {},
+      bindVertexArray: () => {},
+      activeTexture: () => {},
+      bindTexture: () => {},
+      texParameteri: () => {},
+      texImage2D: () => {},
+      drawArrays: () => {
+        drawCalls++;
+      }
+    };
+
+    const canvas = {
+      width: 0,
+      height: 0,
+      clientWidth: 1920,
+      clientHeight: 1080,
+      getContext: (kind: string) => (kind === "webgl2" ? fakeGl : null),
+      addEventListener: (type: string, fn: (ev: Event) => void) => canvasListeners.set(type, fn),
+      removeEventListener: (type: string) => canvasListeners.delete(type)
+    } as unknown as HTMLCanvasElement;
+
+    const video = new VideoPipeline(canvas, { onRequestIdr: () => {} });
+    canvasListeners.get("webglcontextlost")?.({ preventDefault: () => {} } as Event);
+    failProgram = true;
+    canvasListeners.get("webglcontextrestored")?.({} as Event);
+
+    const close = vi.fn();
+    video.enqueuePacket(packet(true));
+    output({ timestamp: 0, displayWidth: 1920, displayHeight: 1080, close });
+    rafQueue.shift()?.();
+
+    // Must not draw using stale handles, and must still close the decoded VideoFrame.
+    expect(drawCalls).toBe(0);
+    expect(close).toHaveBeenCalledTimes(1);
     video.destroy();
   });
 

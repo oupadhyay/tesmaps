@@ -8,6 +8,16 @@ const JITTER_PERCENTILE = 0.9;
 /** Ring capacity (power of two; 512 covers >8s at 60 fps). */
 const RING_CAP = 512;
 const RING_MASK = RING_CAP - 1;
+/**
+ * Anchored 1ms histogram of raw `late` relative to `histOrigin`.
+ * Keeping `histOrigin <= fastest <= histOrigin + HIST_REBASE_DRIFT_MS` guarantees that
+ * `fastest + MAX_TARGET_DELAY_MS <= histOrigin + 164 < HIST_OVERFLOW_BIN (255)`,
+ * so p90(late) - fastest is exact under arbitrary RTT step-ups, step-downs, and spikes.
+ */
+const HIST_BINS = 256;
+const HIST_OVERFLOW_BIN = HIST_BINS - 1;
+const HIST_HEADROOM_MS = 8;
+const HIST_REBASE_DRIFT_MS = 128;
 /** While touching the screen, bias target buffer delay toward 0ms for instant visual response. */
 const TOUCH_BOOST_MS = 500;
 /** The phone's clock restarted, or the link stopped for so long that catching up makes no sense. */
@@ -37,12 +47,18 @@ export class FramePacer<T> {
   private qSize = 0;
   private qMask = INITIAL_QUEUE_CAP - 1;
 
-  /** O(1) arrival window ring + 1ms bucket histogram for exact O(1) sliding-window percentile. */
+  /**
+   * O(1) arrival window ring storing raw `late` and its current anchored histogram bin.
+   * Because bins are relative to a stable `histOrigin` (not a moving `fastest`),
+   * `quantile(late_i - fastest) === quantile(late_i) - fastest` remains exact when `fastest` shifts.
+   */
   private readonly arrTimes = new Float64Array(RING_CAP);
-  private readonly arrBuckets = new Uint8Array(RING_CAP);
+  private readonly arrLates = new Float64Array(RING_CAP);
+  private readonly arrBins = new Uint8Array(RING_CAP);
   private arrHead = 0;
   private arrSize = 0;
-  private readonly hist = new Int16Array(MAX_TARGET_DELAY_MS + 1);
+  private readonly hist = new Int16Array(HIST_BINS);
+  private histOrigin = 0;
 
   /** O(1) monotonic deque of (arrivalNow, arrivalNow - ts) for exact sliding-window minimum. */
   private readonly minTimes = new Float64Array(RING_CAP);
@@ -113,12 +129,13 @@ export class FramePacer<T> {
 
     const cutoff = now - JITTER_WINDOW_MS;
     const arrTimes = this.arrTimes;
-    const arrBuckets = this.arrBuckets;
+    const arrLates = this.arrLates;
+    const arrBins = this.arrBins;
     const hist = this.hist;
 
-    // Evict expired samples from the arrival ring and 1ms jitter histogram.
+    // Evict expired samples from the arrival ring and anchored 1ms histogram.
     while (this.arrSize > 0 && arrTimes[this.arrHead]! < cutoff) {
-      hist[arrBuckets[this.arrHead]!]!--;
+      hist[arrBins[this.arrHead]!]!--;
       this.arrHead = (this.arrHead + 1) & RING_MASK;
       this.arrSize--;
     }
@@ -146,39 +163,50 @@ export class FramePacer<T> {
     const fastest = minLates[mHead]!;
     this.fastest = fastest;
 
-    // Insert quantized jitter bucket into the sliding histogram.
-    const rawJitter = late - fastest;
-    const bucket =
-      rawJitter <= 0
+    // Keep histOrigin <= fastest <= histOrigin + HIST_REBASE_DRIFT_MS; rare rebase on large RTT shifts.
+    if (this.arrSize === 0) {
+      this.histOrigin = Math.floor(fastest) - HIST_HEADROOM_MS;
+    } else if (fastest < this.histOrigin || fastest - this.histOrigin > HIST_REBASE_DRIFT_MS) {
+      this.rebaseHistogram(Math.floor(fastest) - HIST_HEADROOM_MS);
+    }
+
+    // Insert quantized raw `late` offset from `histOrigin`.
+    const rel = late - this.histOrigin;
+    const bin =
+      rel <= 0
         ? 0
-        : rawJitter >= MAX_TARGET_DELAY_MS
-          ? MAX_TARGET_DELAY_MS
-          : (rawJitter + 0.5) | 0;
+        : rel >= HIST_OVERFLOW_BIN
+          ? HIST_OVERFLOW_BIN
+          : Math.floor(rel + 0.5);
 
     if (this.arrSize === RING_CAP) {
-      hist[arrBuckets[this.arrHead]!]!--;
+      hist[arrBins[this.arrHead]!]!--;
       this.arrHead = (this.arrHead + 1) & RING_MASK;
       this.arrSize--;
     }
     const tail = (this.arrHead + this.arrSize) & RING_MASK;
     arrTimes[tail] = now;
-    arrBuckets[tail] = bucket;
-    hist[bucket]!++;
+    arrLates[tail] = late;
+    arrBins[tail] = bin;
+    hist[bin]!++;
     this.arrSize++;
 
-    // O(MAX_TARGET_DELAY_MS) scan (~33 tiny integer adds) for the exact sliding percentile.
+    // Scan at most MAX_TARGET_DELAY_MS bins starting from fastest's rounded bin.
+    // Monotonicity guarantees every active sample has bin >= startBin.
+    const startBin = Math.floor(fastest - this.histOrigin + 0.5);
+    const maxScanBin = startBin + MAX_TARGET_DELAY_MS - 1;
     const rank = ((this.arrSize - 1) * JITTER_PERCENTILE) | 0;
     let cum = 0;
-    let pBucket = MAX_TARGET_DELAY_MS;
-    for (let b = 0; b <= MAX_TARGET_DELAY_MS; b++) {
+    let targetDelay = MAX_TARGET_DELAY_MS;
+    for (let b = startBin; b <= maxScanBin; b++) {
       cum += hist[b]!;
       if (cum > rank) {
-        pBucket = b;
+        targetDelay = b - startBin;
         break;
       }
     }
 
-    this.target = pBucket;
+    this.target = targetDelay;
     this.wanted = fastest + this.effectiveTarget(now);
   }
 
@@ -288,6 +316,7 @@ export class FramePacer<T> {
     this.minHead = 0;
     this.minTail = 0;
     this.hist.fill(0);
+    this.histOrigin = 0;
     this.hasLast = false;
     this.lastLate = 0;
     this.fastest = 0;
@@ -297,6 +326,28 @@ export class FramePacer<T> {
     this.overdueStreak = 0;
     this.lastTouchAt = Number.NEGATIVE_INFINITY;
     this.lastNow = 0;
+  }
+
+  private rebaseHistogram(newOrigin: number): void {
+    this.histOrigin = newOrigin;
+    const hist = this.hist;
+    hist.fill(0);
+    const arrLates = this.arrLates;
+    const arrBins = this.arrBins;
+    const size = this.arrSize;
+    let idx = this.arrHead;
+    for (let i = 0; i < size; i++) {
+      const rel = arrLates[idx]! - newOrigin;
+      const bin =
+        rel <= 0
+          ? 0
+          : rel >= HIST_OVERFLOW_BIN
+            ? HIST_OVERFLOW_BIN
+            : Math.floor(rel + 0.5);
+      arrBins[idx] = bin;
+      hist[bin]!++;
+      idx = (idx + 1) & RING_MASK;
+    }
   }
 
   private effectiveTarget(now: number): number {

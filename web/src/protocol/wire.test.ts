@@ -139,6 +139,7 @@ describe("Phase 0 wire protocol framing", () => {
     expect(pkt.timestampUs).toBe(1_234_567_890n);
     expect(pkt.width).toBe(1920);
     expect(pkt.height).toBe(1080);
+    expect(pkt.timestampUsNumber).toBe(1_234_567_890);
     expect(pkt.timestampMs).toBeCloseTo(1_234_567.89, 3);
     expect(Array.from(pkt.data)).toEqual(Array.from(nalu));
   });
@@ -146,7 +147,7 @@ describe("Phase 0 wire protocol framing", () => {
   it("handles zero-copy fast path for back-to-back complete frames and 64-bit timestamps > 2^32", () => {
     const nalu1 = Uint8Array.of(0, 0, 0, 1, 0x65, 0x11, 0x22);
     const nalu2 = Uint8Array.of(0, 0, 0, 1, 0x41, 0x33, 0x44, 0x55);
-    const bigTs = 0x1_0000_0005_0000n; // > 2^32 to test high 32-bit word assembly
+    const bigTs = 0x1_0000_0005_0001n; // > 2^32 with odd microsecond to prove exact integer timestampUsNumber
     const f1 = encodeVideoStreamFrame({
       flags: VIDEO_FLAG_KEYFRAME,
       seq: 65535,
@@ -168,12 +169,13 @@ describe("Phase 0 wire protocol framing", () => {
     combined.set(f2, f1.length);
 
     const parser = new VideoStreamParser();
-    const seen: { seq: number; tsUs: bigint; tsMs: number; bytes: number[] }[] = [];
+    const seen: { seq: number; tsUs: bigint; tsUsNum: number; tsMs: number; bytes: number[] }[] = [];
     parser.push(combined, (payload) => {
       const pkt = decodeVideoPacket(payload);
       seen.push({
         seq: pkt.seq,
         tsUs: pkt.timestampUs,
+        tsUsNum: pkt.timestampUsNumber ?? -1,
         tsMs: pkt.timestampMs ?? -1,
         bytes: Array.from(pkt.data)
       });
@@ -183,12 +185,14 @@ describe("Phase 0 wire protocol framing", () => {
     expect(seen[0]).toEqual({
       seq: 65535,
       tsUs: bigTs,
+      tsUsNum: Number(bigTs),
       tsMs: Number(bigTs) / 1000,
       bytes: Array.from(nalu1)
     });
     expect(seen[1]).toEqual({
       seq: 0,
       tsUs: bigTs + 33_333n,
+      tsUsNum: Number(bigTs + 33_333n),
       tsMs: Number(bigTs + 33_333n) / 1000,
       bytes: Array.from(nalu2)
     });

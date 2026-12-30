@@ -15,6 +15,7 @@ interface SentTouch {
   action: TouchAction;
   actionIndex: number;
   pointers: readonly TouchPointer[];
+  reliable: boolean | undefined;
   at: number;
 }
 
@@ -67,8 +68,8 @@ function makeHarness(initialRect = { left: 0, top: 0, width: 1280, height: 720 }
       rectReads++;
       return rect;
     },
-    onSendTouch: (action, actionIndex, pointers) => {
-      sent.push({ action, actionIndex, pointers, at: now });
+    onSendTouch: (action, actionIndex, pointers, reliable) => {
+      sent.push({ action, actionIndex, pointers, reliable, at: now });
     },
     onUserActivity: () => {
       activityCount++;
@@ -235,6 +236,72 @@ describe("TouchController ultra-low-latency dispatch", () => {
     h.fire("pointercancel", 30, 300, 300);
     expect(h.sent.at(-1)!.action).toBe(TOUCH_ACTION_CANCEL);
     expect(h.pendingRafCount()).toBe(0);
+    h.controller.destroy();
+  });
+
+  it("avoids unreliable MOVE race on pointerup and sends pre-PDOWN flushed MOVE reliably", () => {
+    const h = makeHarness({ left: 0, top: 0, width: 1000, height: 1000 });
+
+    h.setNow(0);
+    h.fire("pointerdown", 1, 100, 100);
+    h.setNow(2);
+    h.fire("pointermove", 1, 200, 200); // leading move sent immediately (unreliable)
+    expect(h.sent.at(-1)!.action).toBe(TOUCH_ACTION_MOVE);
+    expect(h.sent.at(-1)!.reliable).toBe(false);
+
+    // Sub-6ms coalesced move leaves moveDirty=true.
+    h.setNow(4);
+    h.fire("pointermove", 1, 300, 300);
+    expect(h.pendingRafCount()).toBe(1);
+
+    // Second finger down flushes coalesced move with reliable=true right before PDOWN.
+    h.setNow(5);
+    h.fire("pointerdown", 2, 400, 400);
+    expect(h.sent[h.sent.length - 2]!.action).toBe(TOUCH_ACTION_MOVE);
+    expect(h.sent[h.sent.length - 2]!.reliable).toBe(true);
+    expect(h.sent[h.sent.length - 1]!.action).toBe(TOUCH_ACTION_PDOWN);
+    expect(h.sent[h.sent.length - 1]!.reliable).toBe(true);
+
+    // Another coalesced move before pointerup must be cancelled rather than racing ahead of PUP/UP.
+    h.setNow(7);
+    h.fire("pointermove", 2, 500, 500);
+    expect(h.pendingRafCount()).toBe(1);
+    const countBeforeUp = h.sent.length;
+    h.setNow(8);
+    h.fire("pointerup", 2, 550, 550);
+    expect(h.sent).toHaveLength(countBeforeUp + 1);
+    expect(h.sent.at(-1)!.action).toBe(TOUCH_ACTION_PUP);
+    expect(h.sent.at(-1)!.reliable).toBe(true);
+    expect(h.sent.at(-1)!.pointers[1]!.xNorm).toBe(Math.round(0.55 * 65535));
+    expect(h.pendingRafCount()).toBe(0);
+
+    h.controller.destroy();
+  });
+
+  it("ignores lostpointercapture for an already-lifted pinch finger without cancelling remaining finger", () => {
+    const h = makeHarness({ left: 0, top: 0, width: 1000, height: 1000 });
+
+    h.setNow(0);
+    h.fire("pointerdown", 10, 200, 200);
+    h.setNow(10);
+    h.fire("pointerdown", 20, 600, 600);
+
+    // Lift finger 1; browsers fire lostpointercapture(10) immediately afterward.
+    h.setNow(20);
+    h.fire("pointerup", 10, 200, 200);
+    h.setNow(20);
+    h.fire("lostpointercapture", 10, 200, 200);
+
+    // Must NOT emit TOUCH_ACTION_CANCEL; finger 2 must remain active and emit MOVE + UP cleanly.
+    expect(h.sent.some((e) => e.action === TOUCH_ACTION_CANCEL)).toBe(false);
+    h.setNow(30);
+    h.fire("pointermove", 20, 700, 700);
+    expect(h.sent.at(-1)!.action).toBe(TOUCH_ACTION_MOVE);
+    expect(h.sent.at(-1)!.pointers).toHaveLength(1);
+    h.setNow(40);
+    h.fire("pointerup", 20, 700, 700);
+    expect(h.sent.at(-1)!.action).toBe(TOUCH_ACTION_UP);
+
     h.controller.destroy();
   });
 });

@@ -30,7 +30,8 @@ export interface TouchControllerOptions {
   readonly onSendTouch: (
     action: TouchAction,
     actionIndex: number,
-    pointers: readonly TouchPointer[]
+    pointers: readonly TouchPointer[],
+    reliable?: boolean
   ) => void;
   readonly onUserActivity?: () => void;
 }
@@ -91,7 +92,8 @@ export class TouchController {
       // Ignore synthetic events without active pointer capture
     }
 
-    this.flushPendingMove();
+    // Flush any coalesced move strictly on the reliable control stream so it cannot reorder past PDOWN.
+    this.flushPendingMove(true);
 
     const existing = this.active.get(ev.pointerId);
     let entry: ActiveTouch;
@@ -113,7 +115,7 @@ export class TouchController {
     this.updateCoords(entry, ev.clientX, ev.clientY);
 
     const action: TouchAction = this.active.size > 1 ? TOUCH_ACTION_PDOWN : TOUCH_ACTION_DOWN;
-    this.emitSlots(action, ev.pointerId);
+    this.emitSlots(action, ev.pointerId, true);
     this.renderDots();
   };
 
@@ -149,12 +151,14 @@ export class TouchController {
     ev.preventDefault();
     this.oldestEventAt ??= ev.timeStamp;
 
-    // Update final coordinate and flush any queued move before lifting
+    // Update final coordinate and cancel any queued unreliable MOVE: UP/PUP carries the final coordinates
+    // reliably and must not race with an unreliable datagram MOVE on a separate QUIC channel.
     this.updateCoords(entry, ev.clientX, ev.clientY);
-    this.flushPendingMove();
+    this.cancelMoveRaf();
+    this.moveDirty = false;
 
     const action: TouchAction = this.active.size > 1 ? TOUCH_ACTION_PUP : TOUCH_ACTION_UP;
-    this.emitSlots(action, ev.pointerId);
+    this.emitSlots(action, ev.pointerId, true);
 
     this.slots[entry.slotId] = null;
     this.active.delete(ev.pointerId);
@@ -165,11 +169,12 @@ export class TouchController {
   };
 
   private readonly onPointerCancel = (ev: PointerEvent) => {
-    if (this.active.size === 0) return;
+    // Ignore lostpointercapture for pointers that already lifted in onPointerUp (e.g., lifting finger 1 of a pinch).
+    if (!this.active.has(ev.pointerId)) return;
     ev.preventDefault();
     this.cancelMoveRaf();
     this.moveDirty = false;
-    this.emitSlots(TOUCH_ACTION_CANCEL, -1);
+    this.emitSlots(TOUCH_ACTION_CANCEL, -1, true);
     this.active.clear();
     this.slots.fill(null);
     this.lastMoveSentAt = Number.NEGATIVE_INFINITY;
@@ -271,7 +276,7 @@ export class TouchController {
     entry.clientY = clientY;
   }
 
-  private flushPendingMove(): void {
+  private flushPendingMove(reliable = false): void {
     this.cancelMoveRaf();
     if (!this.moveDirty || this.active.size === 0) {
       this.moveDirty = false;
@@ -279,7 +284,7 @@ export class TouchController {
     }
     this.moveDirty = false;
     this.lastMoveSentAt = performance.now();
-    this.emitSlots(TOUCH_ACTION_MOVE, -1);
+    this.emitSlots(TOUCH_ACTION_MOVE, -1, reliable);
   }
 
   private cancelMoveRaf(): void {
@@ -293,7 +298,7 @@ export class TouchController {
    * Emits all active pointers in ascending slotId order in a single pass over the 5-slot array,
    * avoiding Array.from / sort / map allocations on every touch event.
    */
-  private emitSlots(action: TouchAction, targetDomPointerId: number): void {
+  private emitSlots(action: TouchAction, targetDomPointerId: number, reliable = false): void {
     const count = this.active.size;
     if (count === 0) return;
     const wirePointers: TouchPointer[] = new Array<TouchPointer>(count);
@@ -313,7 +318,7 @@ export class TouchController {
     }
     if (idx === 0) return;
     this.eventsSent++;
-    this.onSendTouch(action, actionIndex, wirePointers);
+    this.onSendTouch(action, actionIndex, wirePointers, reliable);
     if (this.oldestEventAt !== null) this.sendDelays.add(performance.now() - this.oldestEventAt);
     this.oldestEventAt = null;
   }
