@@ -232,7 +232,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleSelectVideoPreset(preset: VideoPreset) {
-        TesmapsRuntime.store(this).setVideoPreset(preset)
+        TesmapsRuntime.store(this).chooseVideoPreset(preset)
         TesmapsRuntime.updateState { it.copy(videoPreset = preset) }
         if (TesmapsRuntime.uiState.value.isServerRunning) {
             SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_UPDATE_VIDEO_PRESET) {

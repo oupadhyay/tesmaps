@@ -115,6 +115,7 @@ export interface Viewport {
 export interface ConfigControlMessage extends ControlJsonBase {
   readonly type: "config";
   readonly audioMode?: AudioMode;
+  /** From the phone: a choice made in its app, or the answer to one made here. */
   readonly videoPreset?: VideoPreset;
   readonly width?: number;
   readonly height?: number;

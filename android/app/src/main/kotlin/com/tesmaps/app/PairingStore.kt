@@ -71,6 +71,18 @@ class PairingStore(context: Context) {
         prefs.edit().putString(KEY_VIDEO_PRESET, preset.id).apply()
     }
 
+    /** A choice in this app. The page sends its own saved choice when it connects, and must not undo a newer one. */
+    fun chooseVideoPreset(preset: VideoPreset) {
+        prefs.edit().putString(KEY_VIDEO_PRESET, preset.id).putBoolean(KEY_VIDEO_PRESET_CHOSEN, true).apply()
+    }
+
+    /** The choice of [chooseVideoPreset], once. Null if the page's choice is the newer one. */
+    fun takeChosenVideoPreset(): VideoPreset? {
+        if (!prefs.getBoolean(KEY_VIDEO_PRESET_CHOSEN, false)) return null
+        prefs.edit().remove(KEY_VIDEO_PRESET_CHOSEN).apply()
+        return getVideoPreset()
+    }
+
     /** The car page's last shape, so that the next session starts with it. Null for plain 16:9. */
     fun getViewport(): WireFormat.Viewport? =
         prefs.getString(KEY_VIEWPORT, null)?.split('x')?.let {
@@ -111,6 +123,7 @@ class PairingStore(context: Context) {
         private const val KEY_VIRTUAL_IP = "virtual_ip"
         private const val KEY_VIEWPORT = "viewport"
         private const val KEY_VIDEO_PRESET = "video_preset"
+        private const val KEY_VIDEO_PRESET_CHOSEN = "video_preset_chosen_here"
         private const val KEY_TRANSPORT = "transport"
         private const val KEY_VIDEO_SOURCE = "video_source"
         private const val KEY_HFP_PADDING_MS = "hfp_padding_ms"

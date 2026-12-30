@@ -269,8 +269,16 @@ class SmokeTestForegroundService : Service() {
                     )
                     telemetry.recordEvent("client_config", changes.joinToString())
                     if (msg.videoPreset != null) {
+                        val pagePreset = VideoPreset.fromId(msg.videoPreset)
+                        val chosen = TesmapsRuntime.store(this@SmokeTestForegroundService).takeChosenVideoPreset()
+                        if (chosen != null && chosen != pagePreset) {
+                            telemetry.recordEvent("video_preset_from_phone", chosen.id)
+                            sendControlMessage(
+                                WireFormat.ControlMessage.Config(width = null, height = null, fps = null, videoPreset = chosen.id)
+                            )
+                        }
                         // A page from before this setting sends no shape and shows only 16:9.
-                        switchPictureAsync(VideoPreset.fromId(msg.videoPreset), msg.viewport)
+                        switchPictureAsync(chosen ?: pagePreset, msg.viewport)
                     } else if (msg.width != null || msg.height != null) {
                         val nextPreset = VideoPreset.fromDimensions(msg.width, msg.height)
                         switchVideoPresetAsync(nextPreset)
@@ -798,6 +806,7 @@ class SmokeTestForegroundService : Service() {
                 (cmd.durationMs ?: MicProbeManager.DEFAULT_PROBE_DURATION_MS.toInt()).toLong(),
             )
             "set_video" -> {
+                TesmapsRuntime.store(this).takeChosenVideoPreset() // The page's choice is newer.
                 val preset = VideoPreset.fromDimensions(cmd.width, cmd.height)
                 switchVideoPresetAsync(preset)
             }

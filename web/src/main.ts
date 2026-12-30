@@ -8,6 +8,7 @@ import { pageBuild, PageUpdate } from "./net/update.ts";
 import {
   videoPresetDimensions,
   type AudioMode,
+  type ConfigControlMessage,
   type ControlJsonMessage,
   type PhoneStatusMessage,
   type SmokeEventControlMessage,
@@ -163,6 +164,10 @@ function bootstrap(): void {
           page?.offerLowerResolution();
           sendTelemetrySnapshot("heat_offer");
         }
+      } else if (msg.type === "config") {
+        // Chosen in the phone app. Without this, the next connection would bring the old choice back.
+        const { videoPreset } = msg as ConfigControlMessage;
+        if (videoPreset === "1080p60" || videoPreset === "720p60") persistAndApply({ videoPreset });
       }
     },
     onVideoPacket: (pkt) => {
