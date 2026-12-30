@@ -452,10 +452,9 @@ export class VideoPipeline {
   private scheduleRender(): void {
     if (this.rafId !== null || this.pacer.depth === 0) return;
     this.rafRequestedAt = performance.now();
-    this.rafId = window.requestAnimationFrame((refreshAt) => {
+    this.rafId = window.requestAnimationFrame(() => {
       this.rafId = null;
-      // The time of the refresh itself, because this callback can run late when the page is busy.
-      const frame = this.pacer.next(refreshAt, (old) => this.skipFrame(old, "catch_up"));
+      const frame = this.pacer.next(performance.now(), (old) => this.skipFrame(old, "catch_up"));
       if (frame) this.renderFrame(frame);
       this.feedDecoder();
       this.scheduleRender();

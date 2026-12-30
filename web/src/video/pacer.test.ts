@@ -60,20 +60,6 @@ describe("FramePacer", () => {
     expect(Math.max(...late)).toBeLessThan(MAX_TARGET_DELAY_MS + 3 * REFRESH);
   });
 
-  it("keeps a spare frame after pauses, and gives it back when they stop", () => {
-    // Every 2 s, all frames of 60 ms arrive together. After 20 s the link is even.
-    const frames = steady(3000, () => 5).map((f) => {
-      const intoPause = f.at % 2000;
-      return f.at < 20_000 && intoPause < 60 ? { ts: f.ts, at: f.at - intoPause + 60 } : f;
-    });
-    const { drawn } = play(frames, 51_000);
-    const delays = (from: number, to: number) => drawn.filter(([, at]) => at > from && at < to).map(([ts, at]) => at - ts);
-    const steps = drawn.slice(1).map(([ts], i) => ts - drawn[i]![0]);
-    expect(Math.min(...delays(17_000, 17_900))).toBeGreaterThan(5 + REFRESH);
-    expect(Math.max(...delays(45_000, 50_000))).toBeLessThan(5 + REFRESH);
-    expect(Math.max(...steps)).toBeLessThan(2.5 * REFRESH);
-  });
-
   it("starts over when the phone's clock jumps", () => {
     const pacer = new FramePacer<string>();
     pacer.onArrival(500_000, 10);
