@@ -102,6 +102,21 @@ class VideoCreditsTest {
     }
 
     @Test
+    fun oneLostReportAmongOthersIsPutRightInAStillPictureWithoutAnAlarm() {
+        send(first, 2)
+        credits.onDelivered(1) // The report of the other frame got lost.
+        send(first, 1)
+        credits.onDelivered(1)
+        assertEquals(1, credits.inFlight)
+        assertFalse(credits.onCarAlive())
+        nowMs = 4_000; assertFalse(credits.onCarAlive())
+        assertEquals(0, credits.inFlight)
+        assertEquals(3, first.returned.get())
+        send(first, 1)
+        assertEquals(3, first.returned.get()) // Flow control goes on.
+    }
+
+    @Test
     fun aLinkWithoutReportsRunsWithoutFlowControl() {
         send(first, 10)
         credits.onCarAlive(); nowMs = 4_000; credits.onCarAlive()

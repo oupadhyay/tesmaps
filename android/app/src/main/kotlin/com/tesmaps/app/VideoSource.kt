@@ -9,6 +9,7 @@ import com.tesmaps.aap.AapSession
 import com.tesmaps.aap.AapVideoConfig
 import com.tesmaps.aap.HeadUnitIdentity
 import com.tesmaps.net.WireFormat
+import java.io.Closeable
 import java.io.File
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
@@ -47,17 +48,20 @@ interface VideoSource {
  * because the connection carries short messages both ways. Each such frame comes late, and the picture jerks.
  * `core-aap/quickack` measures it.
  *
- * TCP_QUICKACK does not stay on, so it is set after each read.
+ * The option does not stay on, so it is set after each read.
  */
-class QuickAck(socket: Socket, private val isOn: () -> Boolean) : AapSession.ReadHook {
-    // A second descriptor of the same socket: Android has no public way to the first one.
-    private val descriptor: ParcelFileDescriptor? = runCatching { ParcelFileDescriptor.fromSocket(socket) }.getOrNull()
+class QuickAck(private val socket: Option, private val isOn: () -> Boolean) : AapSession.ReadHook {
+    /** The option on one socket. */
+    interface Option : Closeable {
+        fun set()
+    }
+
     @Volatile private var works = true
 
     override fun afterRead() {
         if (!works || !isOn()) return
         try {
-            Os.setsockoptInt(checkNotNull(descriptor).fileDescriptor, OsConstants.IPPROTO_TCP, TCP_QUICKACK, 1)
+            socket.set()
         } catch (t: Exception) {
             works = false
             Log.w("QuickAck", "Android Auto's data is not acknowledged at once: ${t.message}")
@@ -66,7 +70,19 @@ class QuickAck(socket: Socket, private val isOn: () -> Boolean) : AapSession.Rea
 
     override fun close() {
         works = false
-        descriptor?.close()
+        socket.close()
+    }
+
+    class KernelOption(socket: Socket) : Option {
+        // A second descriptor of the same socket: Android has no public way to the first one.
+        private val descriptor: ParcelFileDescriptor? = runCatching { ParcelFileDescriptor.fromSocket(socket) }.getOrNull()
+
+        override fun set() =
+            Os.setsockoptInt(checkNotNull(descriptor).fileDescriptor, OsConstants.IPPROTO_TCP, TCP_QUICKACK, 1)
+
+        override fun close() {
+            descriptor?.close()
+        }
     }
 
     private companion object {
@@ -87,12 +103,13 @@ class AndroidAutoSource(
     private val onStatus: (message: String, health: StageHealth) -> Unit,
     private val onTouchSent: (delayMs: Double) -> Unit,
     @Volatile private var night: Boolean,
-    private val flowControl: Boolean,
-    /** Asked after each read, so a change takes effect at once. */
-    private val quickAck: () -> Boolean,
+    /** Quick acknowledgements follow it at once. Flow control stays as it is when this source is made. */
+    private val tuning: () -> Tuning,
+    private val quickAckOption: (Socket) -> QuickAck.Option = QuickAck::KernelOption,
 ) : VideoSource {
     private val stopped = CountDownLatch(1)
     private val sequence = AtomicInteger()
+    private val flowControl = tuning().flowControl
 
     @Volatile private var session: AapSession? = null
     @Volatile private var maxFps = config.fps
@@ -130,9 +147,8 @@ class AndroidAutoSource(
         var retry = true
         var videoSeen = false
         lateinit var producer: VideoProducer
-        val current = AapSession(
+        val current = newSession(
             identity,
-            config,
             object : AapSession.Listener {
                 override fun onStatus(message: String) {
                     if (!videoSeen) onStatus(message, StageHealth.PENDING)
@@ -160,10 +176,6 @@ class AndroidAutoSource(
                     ended.countDown()
                 }
             },
-            microphone = microphone,
-            nightMode = night,
-            flowControl = flowControl,
-            readHook = { QuickAck(it, quickAck) },
         )
         // For each session, so that a restarted one gets no credit for frames of the last.
         producer = VideoProducer(current::onVideoDelivered)
@@ -176,6 +188,16 @@ class AndroidAutoSource(
         session = null
         return if (retry) videoSeen else null
     }
+
+    internal fun newSession(identity: HeadUnitIdentity, listener: AapSession.Listener) = AapSession(
+        identity,
+        config,
+        listener,
+        microphone = microphone,
+        nightMode = night,
+        flowControl = flowControl,
+        readHook = { socket -> QuickAck(quickAckOption(socket)) { tuning().quickAck } },
+    )
 
     override fun stop() {
         stopped.countDown()
