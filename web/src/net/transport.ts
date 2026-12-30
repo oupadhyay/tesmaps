@@ -467,7 +467,9 @@ export class TesmapsTransport {
 
   private handleControlMessage(msg: ControlJsonMessage): void {
     if (msg.type === "pong" && typeof msg.seq === "number") {
-      this.linkWatch?.onPong(typeof msg.videoSeq === "number" ? msg.videoSeq : undefined, performance.now());
+      // Over TCP everything comes in order, so a pong proves that the video before it has arrived.
+      const sentVideoSeq = this.mode === "wt" && typeof msg.videoSeq === "number" ? msg.videoSeq : undefined;
+      this.linkWatch?.onPong(sentVideoSeq, performance.now());
       const sentAt = this.pendingPings.get(msg.seq);
       if (sentAt !== undefined) {
         this.pendingPings.delete(msg.seq);
