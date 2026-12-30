@@ -139,7 +139,7 @@ class AapFlowControlTest {
         assertEquals(60.0, rateAfter, 6.0)
         assertTrue("the window did not grow: ${phone.permitsNow}", phone.permitsNow <= phone.maxUnacked + 2)
         // A phone that waits for ever sends the window and the safety frames. Any other keeps its own slow pace.
-        val most = 9 + 5 + if (waitLimitMs == null) 0 else (10_000 / waitLimitMs).toInt()
+        val most = phone.maxUnacked + 1 + 5 + if (waitLimitMs == null) 0 else (10_000 / waitLimitMs).toInt()
         assertTrue("$madeDuring frames", madeDuring <= most)
     }
 
@@ -267,12 +267,12 @@ class AapFlowControlTest {
         link.session = session
         open.add { session.stop(); phone.close() }
         session.start()
-        waitUntil { phone.made.size == 8 }
+        waitUntil { phone.maxUnacked > 0 && phone.made.size == phone.maxUnacked }
 
         // Act
         val slow = phone.rate(5_000)
         session.releaseVideo() // The client left.
-        waitUntil { phone.made.size >= 16 }
+        waitUntil { phone.made.size >= 2 * phone.maxUnacked }
 
         // Assert
         assertTrue("$slow fps", slow in 0.3..1.0)

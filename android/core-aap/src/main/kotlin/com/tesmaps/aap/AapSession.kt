@@ -539,7 +539,8 @@ class AapSession(
         const val FOCUS_CYCLE_INTERVAL_MS = 1_000L
         const val KEYFRAME_TIMEOUT_MS = 5_000L
         const val VIDEO_WINDOW = 10
-        const val FLOW_CONTROL_WINDOW = 8
+        /** 200 ms at 60 fps. Below that, a link that is only slow would cost frames: 4% of the pings in the car took over 133 ms. */
+        const val FLOW_CONTROL_WINDOW = 12
         const val AUDIO_WINDOW = 16
         /** Voice inputs in the car took 2 to 13 s. A long dictation still fits. */
         const val MICROPHONE_LIMIT_SECONDS = 120
