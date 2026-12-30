@@ -159,7 +159,10 @@ function bootstrap(): void {
         const rec = telemetry.recordSmokeEvent(smokeEvent);
         page?.showTestResult(rec);
       } else if (msg.type === "phone_status") {
-        if (heat.shouldOffer((msg as PhoneStatusMessage).thermal, settings.videoPreset)) page?.offerLowerResolution();
+        if (heat.shouldOffer((msg as PhoneStatusMessage).thermal, settings.videoPreset)) {
+          page?.offerLowerResolution();
+          sendTelemetrySnapshot("heat_offer");
+        }
       }
     },
     onVideoPacket: (pkt) => {
@@ -195,6 +198,18 @@ function bootstrap(): void {
     connect();
   }
 
+  function changeVideoPreset(preset: VideoPreset): void {
+    persistAndApply({ videoPreset: preset });
+    const dims = videoPresetDimensions(preset);
+    activeTransport.sendJson({
+      type: "smoke_cmd",
+      cmd: "set_video",
+      width: dims.width,
+      height: dims.height,
+      fps: dims.fps
+    });
+  }
+
   page = new CarPage(appRoot, canvas, settings, {
     onConnect: connectByHand,
     onDisconnect: () => activeTransport.disconnect("Disconnected by user"),
@@ -210,16 +225,10 @@ function bootstrap(): void {
       audio.setMode(mode);
       activeTransport.sendJson({ type: "config", audioMode: mode });
     },
-    onVideoPresetChange: (preset: VideoPreset) => {
-      persistAndApply({ videoPreset: preset });
-      const dims = videoPresetDimensions(preset);
-      activeTransport.sendJson({
-        type: "smoke_cmd",
-        cmd: "set_video",
-        width: dims.width,
-        height: dims.height,
-        fps: dims.fps
-      });
+    onVideoPresetChange: changeVideoPreset,
+    onHeatAnswer: (use720p) => {
+      sendTelemetrySnapshot(use720p ? "heat_use_720p" : "heat_keep_1080p");
+      if (use720p) changeVideoPreset("720p60");
     },
     onThemeChange: (theme: ThemeMode) => {
       persistAndApply({ theme });

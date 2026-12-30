@@ -14,6 +14,8 @@ export interface PageCallbacks {
   onSavePairing: (next: { secret: string; host: string; port: number }) => void;
   onAudioModeChange: (mode: AudioMode) => void;
   onVideoPresetChange: (preset: VideoPreset) => void;
+  /** The answer to [CarPage.offerLowerResolution]. */
+  onHeatAnswer: (use720p: boolean) => void;
   onThemeChange: (theme: ThemeMode) => void;
   onTelemetryToggle: (visible: boolean) => void;
   onTouchDotsToggle: (visible: boolean) => void;
@@ -354,16 +356,16 @@ export class CarPage {
     this.panel.append(head, this.mainView, this.detailsView);
     this.showView("main");
 
-    const answer = (label: string, act: () => void) =>
+    const answer = (label: string, use720p: boolean) =>
       button(label, () => {
         this.heatPrompt.hidden = true;
-        act();
+        this.callbacks.onHeatAnswer(use720p);
       });
     this.heatPrompt.hidden = true;
     this.heatPrompt.append(
       text("p", "Your phone is getting warm. 720p is easier on it."),
-      answer("Use 720p", () => this.callbacks.onVideoPresetChange("720p60")),
-      answer("Keep 1080p", () => {})
+      answer("Use 720p", true),
+      answer("Keep 1080p", false)
     );
   }
 

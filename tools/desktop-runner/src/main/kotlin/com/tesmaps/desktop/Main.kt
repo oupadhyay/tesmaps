@@ -78,6 +78,8 @@ fun main(args: Array<String>) {
                         ),
                     )
                     is WireFormat.ControlMessage.IdrRequest -> source.requestKeyframe()
+                    is WireFormat.ControlMessage.Telemetry -> message.payload["mark"]?.let { println("mark $it") }
+                    is WireFormat.ControlMessage.Config, is WireFormat.ControlMessage.SmokeCmd -> println("page: ${jsonUtf8.decodeToString()}")
                     else -> Unit
                 }
             }
@@ -128,8 +130,14 @@ fun main(args: Array<String>) {
         source.stop()
         done.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
     })
-    println("type q and Enter to stop")
-    Thread { while (true) if ((readlnOrNull() ?: break).trim() == "q") exitProcess(0) }.apply { isDaemon = true }.start()
+    println("type q and Enter to stop, or a JSON message for the page, such as {\"type\":\"phone_status\",\"thermal\":1}")
+    Thread {
+        while (true) {
+            val line = (readlnOrNull() ?: break).trim()
+            if (line == "q") exitProcess(0)
+            if (line.startsWith("{")) hub.sendControl(line.toByteArray())
+        }
+    }.apply { isDaemon = true }.start()
     while (done.count > 0) {
         if (done.await(5, java.util.concurrent.TimeUnit.SECONDS)) break
         println("video: ${sent.getAndSet(0) / 5.0} fps sent, ${dropped.getAndSet(0)} not sent")
