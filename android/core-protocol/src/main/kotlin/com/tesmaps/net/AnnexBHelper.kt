@@ -25,13 +25,13 @@ object AnnexBHelper {
     )
 
     /**
-     * Zero-allocation inspection of a single Annex-B access unit returning a bitmask of
+     * Zero-allocation inspection of a **single** H.264 Annex-B access unit returning a bitmask of
      * [FLAG_IDR], [FLAG_SPS], and [FLAG_PPS].
      *
      * Per ITU-T H.264 §7.4.1.2.3, non-VCL parameter NALUs (AUD/SPS/PPS/SEI) precede the primary
-     * coded picture's VCL slice NALUs (types 1..5), and all slices of an access unit share IDR vs
-     * non-IDR picture type. Stopping at the first VCL slice avoids scanning tens of KB of slice
-     * payload while remaining exact for every compliant access unit.
+     * coded picture's VCL slice NALUs (types 1..5), and all slices of a single access unit share
+     * IDR vs non-IDR picture type. Scanning stops immediately at the first VCL slice NALU (types
+     * 1..5); callers inspecting multi-access-unit buffers should use [findNalus].
      */
     fun inspectFrame(data: ByteArray, offset: Int = 0, length: Int = data.size - offset): Int {
         val end = offset + length
@@ -110,15 +110,31 @@ object AnnexBHelper {
         return result ?: emptyList()
     }
 
+    /**
+     * Returns true if this single Annex-B access unit contains both SPS (type 7) and PPS (type 8)
+     * before its first VCL slice NALU (types 1..5), per ITU-T H.264 §7.4.1.2.3.
+     */
     fun containsSpsAndPps(data: ByteArray): Boolean =
         (inspectFrame(data, 0, data.size) and (FLAG_SPS or FLAG_PPS)) == (FLAG_SPS or FLAG_PPS)
 
+    /**
+     * Slice overload of [containsSpsAndPps]; inspects a single Annex-B access unit in
+     * `[offset, offset + length)` stopping at the first VCL slice NALU (types 1..5).
+     */
     fun containsSpsAndPps(data: ByteArray, offset: Int, length: Int): Boolean =
         (inspectFrame(data, offset, length) and (FLAG_SPS or FLAG_PPS)) == (FLAG_SPS or FLAG_PPS)
 
+    /**
+     * Returns true if this single Annex-B access unit is an IDR keyframe (first VCL slice NALU
+     * is type 5), stopping at the first VCL slice NALU (types 1..5) per ITU-T H.264 §7.4.1.2.3.
+     */
     fun containsIdr(data: ByteArray): Boolean =
         (inspectFrame(data, 0, data.size) and FLAG_IDR) != 0
 
+    /**
+     * Slice overload of [containsIdr]; inspects a single Annex-B access unit in
+     * `[offset, offset + length)` stopping at the first VCL slice NALU (types 1..5).
+     */
     fun containsIdr(data: ByteArray, offset: Int, length: Int): Boolean =
         (inspectFrame(data, offset, length) and FLAG_IDR) != 0
 

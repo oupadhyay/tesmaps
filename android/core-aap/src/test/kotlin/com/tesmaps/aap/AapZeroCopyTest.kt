@@ -397,6 +397,173 @@ class AapZeroCopyTest {
         assertArrayEquals(byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0xDD.toByte()), msg.copyBody())
     }
 
+    @Test
+    fun stalledPeerNeverDeadlocksTouchVideoOrStop() {
+        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).apply {
+            receiveBufferSize = 4096
+        }
+        val videoFramesReceived = AtomicInteger(0)
+        val allVideoReceived = CountDownLatch(200)
+        val sessionEnded = CountDownLatch(1)
+        val endReason = AtomicReference<String?>(null)
+
+        val listener = object : AapSession.Listener {
+            override fun onStatus(message: String) = Unit
+            override fun onVideo(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean) = Unit
+            override fun onVideoBuffer(
+                buffer: ByteArray,
+                payloadOffset: Int,
+                payloadLength: Int,
+                timestampUs: Long,
+                isKeyframe: Boolean,
+            ) {
+                videoFramesReceived.incrementAndGet()
+                allVideoReceived.countDown()
+            }
+
+            override fun onEnded(reason: String, byUser: Boolean) {
+                endReason.set(reason)
+                sessionEnded.countDown()
+            }
+        }
+
+        val session = AapSession(identity, AapVideoConfig(AapResolution.P720), listener, port = server.localPort)
+        session.start()
+
+        val phone = server.accept()
+        phone.soTimeout = 10_000
+        try {
+            val engine = phoneTls.createSSLEngine().apply {
+                useClientMode = false
+                needClientAuth = true
+            }
+            val link = AapConnection(engine, phone.getInputStream(), phone.getOutputStream())
+            assertEquals(AapId.VERSION_REQUEST, link.receive().id)
+            link.sendPlain(AapId.VERSION_RESPONSE, byteArrayOf(0, 1, 0, 7, 0, 0))
+            link.handshake()
+            assertEquals(AapId.AUTH_COMPLETE, link.receive().id)
+
+            link.send(AapChannel.VIDEO, AapId.CHANNEL_OPEN_REQUEST, proto { int(1, 0).int(2, AapChannel.VIDEO) }, control = true)
+            assertEquals(AapId.CHANNEL_OPEN_RESPONSE, link.receive().id)
+            link.send(AapChannel.VIDEO, AapId.MEDIA_SETUP, proto { int(1, 3) })
+            assertEquals(AapId.MEDIA_CONFIG, link.receive().id)
+            assertEquals(AapId.VIDEO_FOCUS_NOTIFICATION, link.receive().id)
+            link.send(AapChannel.VIDEO, AapId.MEDIA_START, proto { int(1, 1).int(2, 0) })
+            link.send(AapChannel.VIDEO, AapId.MEDIA_CODEC_CONFIG, CODEC_CONFIG)
+            assertEquals(AapId.MEDIA_ACK, link.receive().id)
+
+            // From here on, the peer STOPS reading TCP completely.
+            // Blast 6,000 5-pointer touches (>800KB ciphertext + >2048 ring slots) to wedge rawOutput.write() and fill the ring.
+            val fivePointers = (0 until 5).map { WireFormat.TouchPointer(it, 32768, 16384) }
+            val moveEvent = WireFormat.TouchEvent(WireFormat.TOUCH_ACTION_MOVE, 0, fivePointers)
+            val downEvent = WireFormat.TouchEvent(WireFormat.TOUCH_ACTION_DOWN, 0, fivePointers)
+            val upEvent = WireFormat.TouchEvent(WireFormat.TOUCH_ACTION_UP, 0, fivePointers)
+
+            val blastStart = System.nanoTime()
+            repeat(6_000) { i ->
+                session.sendTouch(moveEvent)
+                // Also exercise bounded discrete touch events once ring is saturated.
+                if (i == 5_998) session.sendTouch(downEvent)
+                if (i == 5_999) session.sendTouch(upEvent)
+            }
+            val blastMs = (System.nanoTime() - blastStart) / 1_000_000
+            assertTrue("sendTouch blast should never hang (took ${blastMs}ms)", blastMs < 2_000)
+
+            // Meanwhile phone sends 200 video frames; tesmaps-aap must keep reading without blocking on ACK enqueue.
+            val pFrame = tsPrefix(10L) + byteArrayOf(0, 0, 0, 1, 0x41, 0x22, 0x33)
+            repeat(200) { link.send(AapChannel.VIDEO, AapId.MEDIA_DATA, pFrame) }
+            assertTrue(
+                "receive thread deadlocked on ACKs (received ${videoFramesReceived.get()}/200)",
+                allVideoReceived.await(3, TimeUnit.SECONDS),
+            )
+
+            // stop() must not block and independent watchdog must terminate the session cleanly within < 3s.
+            val stopStart = System.nanoTime()
+            session.stop("stalled-peer-stop")
+            val stopCallMs = (System.nanoTime() - stopStart) / 1_000_000
+            assertTrue("stop() call blocked for ${stopCallMs}ms", stopCallMs < 500)
+            assertTrue("session did not terminate cleanly within 3s", sessionEnded.await(3, TimeUnit.SECONDS))
+            assertEquals("stalled-peer-stop", endReason.get())
+        } finally {
+            runCatching { phone.close() }
+            runCatching { server.close() }
+        }
+    }
+
+    @Test
+    fun mediaCodecConfigAndMediaDataAcksPreserveStrictSessionOrderAndPriorityByeBye() {
+        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        val sessionEnded = CountDownLatch(1)
+        val listener = object : AapSession.Listener {
+            override fun onStatus(message: String) = Unit
+            override fun onVideo(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean) = Unit
+            override fun onEnded(reason: String, byUser: Boolean) { sessionEnded.countDown() }
+        }
+        val session = AapSession(identity, AapVideoConfig(AapResolution.P720), listener, port = server.localPort)
+        session.start()
+
+        val phone = server.accept()
+        phone.soTimeout = 10_000
+        try {
+            val engine = phoneTls.createSSLEngine().apply {
+                useClientMode = false
+                needClientAuth = true
+            }
+            val link = AapConnection(engine, phone.getInputStream(), phone.getOutputStream())
+            assertEquals(AapId.VERSION_REQUEST, link.receive().id)
+            link.sendPlain(AapId.VERSION_RESPONSE, byteArrayOf(0, 1, 0, 7, 0, 0))
+            link.handshake()
+            assertEquals(AapId.AUTH_COMPLETE, link.receive().id)
+
+            link.send(AapChannel.VIDEO, AapId.CHANNEL_OPEN_REQUEST, proto { int(1, 0).int(2, AapChannel.VIDEO) }, control = true)
+            assertEquals(AapId.CHANNEL_OPEN_RESPONSE, link.receive().id)
+            link.send(AapChannel.VIDEO, AapId.MEDIA_SETUP, proto { int(1, 3) })
+            assertEquals(AapId.MEDIA_CONFIG, link.receive().id)
+            assertEquals(AapId.VIDEO_FOCUS_NOTIFICATION, link.receive().id)
+
+            // Back-to-back stream restart without awaiting intermediate ACKs:
+            // session 7 MEDIA_CODEC_CONFIG + MEDIA_DATA, then session 99 MEDIA_CODEC_CONFIG + MEDIA_DATA.
+            val pFrame = tsPrefix(1L) + byteArrayOf(0, 0, 0, 1, 0x41, 0x11)
+            link.send(AapChannel.VIDEO, AapId.MEDIA_START, proto { int(1, 7).int(2, 0) })
+            link.send(AapChannel.VIDEO, AapId.MEDIA_CODEC_CONFIG, CODEC_CONFIG)
+            link.send(AapChannel.VIDEO, AapId.MEDIA_DATA, pFrame)
+            link.send(AapChannel.VIDEO, AapId.MEDIA_START, proto { int(1, 99).int(2, 0) })
+            link.send(AapChannel.VIDEO, AapId.MEDIA_CODEC_CONFIG, CODEC_CONFIG)
+            link.send(AapChannel.VIDEO, AapId.MEDIA_DATA, pFrame)
+
+            val ackSessions = List(4) {
+                val m = link.receive()
+                assertEquals(AapChannel.VIDEO, m.channel)
+                assertEquals(AapId.MEDIA_ACK, m.id)
+                ProtoMessage.parse(m.body).int(1)
+            }
+            assertEquals(listOf(7, 7, 99, 99), ackSessions)
+
+            // Queue a touch burst then immediately stop(): priority BYEBYE_REQUEST must arrive cleanly.
+            val move = WireFormat.TouchEvent(WireFormat.TOUCH_ACTION_MOVE, 0, listOf(WireFormat.TouchPointer(0, 32768, 16384)))
+            repeat(300) { session.sendTouch(move) }
+            session.stop()
+
+            var sawByeBye = false
+            var touchesBeforeByeBye = 0
+            while (!sawByeBye) {
+                val m = link.receive()
+                if (m.channel == 0 && m.id == AapId.BYEBYE_REQUEST) {
+                    sawByeBye = true
+                } else {
+                    assertEquals(AapId.INPUT_REPORT, m.id)
+                    touchesBeforeByeBye++
+                }
+            }
+            assertTrue("Expected BYEBYE_REQUEST", sawByeBye)
+            link.send(0, AapId.BYEBYE_RESPONSE, ByteArray(0))
+            assertTrue("Session should end cleanly", sessionEnded.await(5, TimeUnit.SECONDS))
+        } finally {
+            runCatching { phone.close() }
+            runCatching { server.close() }
+        }
+    }
+
     private fun tsPrefix(ts: Long): ByteArray = ByteArray(8) { (ts ushr (56 - 8 * it)).toByte() }
 
     private class ConnectedPair(
@@ -425,7 +592,8 @@ class AapZeroCopyTest {
             soTimeout = 10_000
         }
 
-        val clientEngine = identity.engine()
+        val freshIdentity = if (serverRespectsClientOrder) HeadUnitIdentity.load(folder.root)!! else identity
+        val clientEngine = freshIdentity.engine()
         val serverEngine = phoneTls.createSSLEngine().apply {
             useClientMode = false
             needClientAuth = true

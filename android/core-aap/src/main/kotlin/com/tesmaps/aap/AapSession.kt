@@ -9,8 +9,10 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicIntegerArray
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicLongArray
+import java.util.concurrent.atomic.AtomicReferenceArray
 import java.util.concurrent.locks.LockSupport
 
 /**
@@ -65,7 +67,11 @@ class AapSession(
 
     @Volatile private var socket: Socket? = null
     @Volatile private var connection: AapConnection? = null
+    private val stopRequested = AtomicBoolean(false)
     @Volatile private var stopReason: String? = null
+    private val stopLock = Any()
+    private var stopWatchdog: Thread? = null
+    private var sessionEnded = false
     @Volatile private var closedByUser = false
     @Volatile private var ignoreNativeRequestsUntil = 0L
     private var lastFocusCycleMs = Long.MIN_VALUE / 2 // Guarded by this.
@@ -94,13 +100,28 @@ class AapSession(
 
     /** Says goodbye first, so that the head unit server accepts the next connection. */
     fun stop(reason: String = "stopped") {
-        if (stopReason != null) return
+        if (!stopRequested.compareAndSet(false, true)) return
         stopReason = reason
         val live = connection
         if (live != null) {
-            // Schedule the fallback socket close before enqueueing goodbye so a full ring can never block stop().
-            sendDispatcher.postDelayed(GOODBYE_TIMEOUT_MS) { closeSocket() }
-            sendDispatcher.tryPost { runCatching { live.send(0, AapId.BYEBYE_REQUEST, BYEBYE_PAYLOAD) } }
+            // Send BYEBYE via out-of-band priority flag so it is never dropped or queued behind ring traffic.
+            sendDispatcher.requestGoodbye(live)
+            // Schedule socket-close watchdog independently of tesmaps-aap-send so a wedged TCP write cannot block stop().
+            synchronized(stopLock) {
+                if (!sessionEnded) {
+                    stopWatchdog = Thread({
+                        try {
+                            Thread.sleep(GOODBYE_TIMEOUT_MS)
+                            closeSocket()
+                        } catch (_: InterruptedException) {
+                            // Session already ended cleanly before the fallback timeout.
+                        }
+                    }, "tesmaps-aap-stop").apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+            }
         } else {
             closeSocket()
         }
@@ -153,13 +174,14 @@ class AapSession(
     private fun sendLater(channel: Int, id: Int, delayMs: Long = 0, build: ProtoWriter.() -> Unit) =
         runLater(delayMs) { it.send(channel, id, proto(build)) }
 
-    /** Tasks without a delay run in the order of the calls. */
-    private fun runLater(delayMs: Long = 0, send: (AapConnection) -> Unit) {
-        val live = connection ?: return
-        if (delayMs <= 0L) {
+    /** Tasks without a delay run in the order of the calls. Returns false if dropped due to shutdown or full queue. */
+    private fun runLater(delayMs: Long = 0, send: (AapConnection) -> Unit): Boolean {
+        val live = connection ?: return false
+        return if (delayMs <= 0L) {
             sendDispatcher.post { runCatching { send(live) } }
         } else {
             sendDispatcher.postDelayed(delayMs) { runCatching { send(live) } }
+            true
         }
     }
 
@@ -175,6 +197,13 @@ class AapSession(
             reason = t.message ?: t.javaClass.simpleName
         }
         connection = null
+        val watchdog: Thread?
+        synchronized(stopLock) {
+            sessionEnded = true
+            watchdog = stopWatchdog
+            stopWatchdog = null
+        }
+        watchdog?.interrupt()
         closeSocket()
         sendDispatcher.shutdownNow()
         microphoneRunner.execute { closeMicrophone("the session ended") }
@@ -290,13 +319,14 @@ class AapSession(
             }
             AapId.MEDIA_CODEC_CONFIG -> {
                 if (isVideo) codecConfig = msg.copyBody()
-                acknowledgeSync(live, msg.channel)
+                // Route through the same ordered dispatcher path as MEDIA_DATA so session ACKs never reorder.
+                acknowledge(live, msg.channel)
             }
             AapId.MEDIA_DATA -> {
                 if (isVideo && msg.bodyLength > 8) {
                     onVideoFrame(msg.buffer, msg.bodyOffset, msg.bodyLength)
                 }
-                acknowledgeAsync(live, msg.channel)
+                acknowledge(live, msg.channel)
             }
             AapId.VIDEO_FOCUS_REQUEST -> {
                 val request = ProtoMessage.parse(msg.buffer, msg.bodyOffset, msg.bodyLength)
@@ -352,12 +382,7 @@ class AapSession(
     private fun cachedAckPayload(channel: Int): ByteArray =
         if (channel in mediaAckPayloads.indices) mediaAckPayloads[channel] ?: defaultMediaAck else defaultMediaAck
 
-    private fun acknowledgeSync(live: AapConnection, channel: Int) {
-        val ack = cachedAckPayload(channel)
-        live.send(channel, AapId.MEDIA_ACK, ack, 0, ack.size)
-    }
-
-    private fun acknowledgeAsync(live: AapConnection, channel: Int) {
+    private fun acknowledge(live: AapConnection, channel: Int) {
         sendDispatcher.enqueueAck(live, channel, cachedAckPayload(channel))
     }
 
@@ -431,13 +456,14 @@ class AapSession(
             queuedMicrophoneFrames.decrementAndGet()
             return
         }
-        runLater { live ->
+        val queued = runLater { live ->
             queuedMicrophoneFrames.decrementAndGet()
             if (openMicrophoneSession == session) {
                 val timestamp = ByteArray(8) { (startUs ushr (56 - 8 * it)).toByte() }
                 live.send(AapChannel.MICROPHONE, AapId.MEDIA_DATA, timestamp + pcm)
             }
         }
+        if (!queued) queuedMicrophoneFrames.decrementAndGet()
     }
 
     private fun onSensor(live: AapConnection, msg: ReusableAapMessage): String? {
@@ -464,12 +490,29 @@ class AapSession(
      * Single-threaded high-priority outbound dispatcher (`tesmaps-aap-send`) backed by a lock-free
      * Vyukov MPSC ring buffer for zero-allocation, zero-contention touch & media ACK enqueueing,
      * immediate single-item flush, and automatic write coalescing when multiple frames are queued.
+     *
+     * Deadlock safety: no producer can block indefinitely when the peer stops reading TCP.
+     * - [requestGoodbye] uses an out-of-band priority flag checked before the ring.
+     * - [enqueueAck] is wait-free and coalesces overflow ACKs per channel if the ring fills.
+     * - Stale `TOUCH_ACTION_MOVE` events drop immediately when the ring is full; discrete touch
+     *   events and control posts use a bounded wait that aborts immediately on stop/shutdown.
      */
     private class SendDispatcher(private val listener: Listener) {
         private val startLock = Any()
         @Volatile private var thread: Thread? = null
+        @Volatile private var stopping = false
         @Volatile private var stopped = false
         private val consumerParked = AtomicBoolean(false)
+
+        // Out-of-band priority goodbye (preempts all queued ring traffic so stop() never stalls or drops BYEBYE).
+        private val goodbyePending = AtomicBoolean(false)
+        @Volatile private var goodbyeLive: AapConnection? = null
+
+        // Wait-free per-channel overflow ACK coalescing when a stalled peer fills the ring.
+        private val overflowAckCounts = AtomicIntegerArray(OVERFLOW_ACK_CHANNELS)
+        private val overflowAckPayloads = AtomicReferenceArray<ByteArray?>(OVERFLOW_ACK_CHANNELS)
+        @Volatile private var overflowAckLive: AapConnection? = null
+        @Volatile private var hasOverflowAcks = false
 
         // Lock-free Vyukov bounded MPSC ring buffer (power of 2 capacity).
         private val producerPos = AtomicLong(0L)
@@ -485,7 +528,7 @@ class AapSession(
         private val slotAction = arrayOfNulls<() -> Unit>(RING_CAPACITY)
         private val touchSlab = ByteArray(RING_CAPACITY * TOUCH_SLOT_STRIDE)
 
-        // Rare delayed tasks (requestKeyframe 400ms, stop goodbye 1000ms).
+        // Rare delayed tasks (requestKeyframe 400ms focus re-acquire).
         private class DelayedTask(val dueNs: Long, val action: () -> Unit)
         private val delayedLock = Any()
         private val delayed = ArrayList<DelayedTask>(4)
@@ -495,7 +538,7 @@ class AapSession(
         private val batchTouchTs = LongArray(BATCH_LIMIT)
 
         fun start() {
-            if (!stopped && thread == null) ensureStarted()
+            if (!stopped && !stopping && thread == null) ensureStarted()
         }
 
         private fun ensureStarted(): Thread? {
@@ -518,27 +561,59 @@ class AapSession(
             }
         }
 
-        private fun claimSlot(): Long {
-            var spins = 0
+        /** Non-blocking slot claim; returns -1L immediately if the ring is full or stopping. */
+        private fun tryClaimSlot(): Long {
             while (true) {
-                if (stopped) return -1L
+                if (stopped || stopping) return -1L
                 val pos = producerPos.get()
                 val idx = (pos and RING_MASK).toInt()
                 val diff = slotSeq.get(idx) - pos
                 if (diff == 0L) {
                     if (producerPos.compareAndSet(pos, pos + 1L)) return pos
                 } else if (diff < 0L) {
-                    // Ring momentarily full: wake consumer and wait briefly without starving it.
                     wakeConsumer()
+                    return -1L
+                }
+            }
+        }
+
+        /** Bounded slot claim for discrete touches and control posts; never blocks indefinitely on a wedged socket. */
+        private fun claimSlotBounded(maxWaitNs: Long): Long {
+            var deadlineNs = 0L
+            var spins = 0
+            while (true) {
+                if (stopped || stopping) return -1L
+                val pos = producerPos.get()
+                val idx = (pos and RING_MASK).toInt()
+                val diff = slotSeq.get(idx) - pos
+                if (diff == 0L) {
+                    if (producerPos.compareAndSet(pos, pos + 1L)) return pos
+                } else if (diff < 0L) {
+                    wakeConsumer()
+                    val now = System.nanoTime()
+                    if (deadlineNs == 0L) {
+                        deadlineNs = now + maxWaitNs
+                    } else if (now - deadlineNs >= 0L) {
+                        return -1L
+                    }
                     if (++spins < 64) {
                         Thread.onSpinWait()
-                    } else if (spins < 1024) {
+                    } else if (spins < 256) {
                         Thread.yield()
                     } else {
                         LockSupport.parkNanos(50_000L)
                     }
                 }
             }
+        }
+
+        fun requestGoodbye(live: AapConnection) {
+            stopping = true
+            if (stopped) return
+            if (thread == null) ensureStarted() ?: return
+            goodbyeLive = live
+            goodbyePending.set(true)
+            wakeConsumer()
         }
 
         fun enqueueTouch(
@@ -549,9 +624,14 @@ class AapSession(
             videoWidth: Int,
             videoHeight: Int,
         ) {
-            if (stopped) return
+            if (stopped || stopping) return
             if (thread == null) ensureStarted() ?: return
-            val pos = claimSlot()
+            // Drop stale MOVE immediately if ring is saturated; give discrete touch edges a short bounded wait.
+            val pos = if (event.action == WireFormat.TOUCH_ACTION_MOVE) {
+                tryClaimSlot()
+            } else {
+                claimSlotBounded(DISCRETE_WAIT_NS)
+            }
             if (pos < 0L) return
             val idx = (pos and RING_MASK).toInt()
             slotKind[idx] = KIND_TOUCH
@@ -599,61 +679,49 @@ class AapSession(
         }
 
         fun enqueueAck(live: AapConnection, channel: Int, payload: ByteArray) {
-            if (stopped) return
+            if (stopped || stopping) return
             if (thread == null) ensureStarted() ?: return
-            val pos = claimSlot()
-            if (pos < 0L) return
-            val idx = (pos and RING_MASK).toInt()
-            slotKind[idx] = KIND_ACK
-            slotChannel[idx] = channel
-            slotLive[idx] = live
-            slotBytes[idx] = payload
-            slotLen[idx] = payload.size
-            slotSeq.set(idx, pos + 1L)
-            wakeConsumer()
+            val pos = tryClaimSlot()
+            if (pos >= 0L) {
+                val idx = (pos and RING_MASK).toInt()
+                slotKind[idx] = KIND_ACK
+                slotChannel[idx] = channel
+                slotLive[idx] = live
+                slotBytes[idx] = payload
+                slotLen[idx] = payload.size
+                slotSeq.set(idx, pos + 1L)
+                wakeConsumer()
+                return
+            }
+            // Ring saturated (stalled peer): coalesce wait-free so tesmaps-aap receive thread never blocks.
+            if (channel in 0 until OVERFLOW_ACK_CHANNELS) {
+                overflowAckLive = live
+                overflowAckPayloads.set(channel, payload)
+                overflowAckCounts.incrementAndGet(channel)
+                hasOverflowAcks = true
+                wakeConsumer()
+            }
         }
 
-        fun post(action: () -> Unit) {
-            if (stopped) return
-            if (thread == null) ensureStarted() ?: return
-            val pos = claimSlot()
-            if (pos < 0L) return
+        fun post(action: () -> Unit): Boolean {
+            if (stopped || stopping) return false
+            if (thread == null) ensureStarted() ?: return false
+            val pos = claimSlotBounded(DISCRETE_WAIT_NS)
+            if (pos < 0L) return false
             val idx = (pos and RING_MASK).toInt()
             slotKind[idx] = KIND_ACTION
             slotAction[idx] = action
             slotSeq.set(idx, pos + 1L)
             wakeConsumer()
-        }
-
-        /** Non-blocking best-effort post (used by [stop] so goodbye never blocks on a stalled socket). */
-        fun tryPost(action: () -> Unit): Boolean {
-            if (stopped) return false
-            if (thread == null) ensureStarted() ?: return false
-            while (true) {
-                if (stopped) return false
-                val pos = producerPos.get()
-                val idx = (pos and RING_MASK).toInt()
-                val diff = slotSeq.get(idx) - pos
-                if (diff == 0L) {
-                    if (producerPos.compareAndSet(pos, pos + 1L)) {
-                        slotKind[idx] = KIND_ACTION
-                        slotAction[idx] = action
-                        slotSeq.set(idx, pos + 1L)
-                        wakeConsumer()
-                        return true
-                    }
-                } else if (diff < 0L) {
-                    return false
-                }
-            }
+            return true
         }
 
         fun postDelayed(delayMs: Long, action: () -> Unit) {
-            if (stopped) return
+            if (stopped || stopping) return
             if (thread == null) ensureStarted() ?: return
             val dueNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMs)
             synchronized(delayedLock) {
-                if (stopped) return
+                if (stopped || stopping) return
                 delayed.add(DelayedTask(dueNs, action))
                 hasDelayed = true
             }
@@ -661,7 +729,12 @@ class AapSession(
         }
 
         fun shutdownNow() {
+            stopping = true
             stopped = true
+            goodbyePending.set(false)
+            goodbyeLive = null
+            hasOverflowAcks = false
+            overflowAckLive = null
             synchronized(delayedLock) {
                 delayed.clear()
                 hasDelayed = false
@@ -713,9 +786,54 @@ class AapSession(
             }
         }
 
+        private fun drainOverflowAcks() {
+            hasOverflowAcks = false
+            val live = overflowAckLive ?: return
+            for (ch in 0 until OVERFLOW_ACK_CHANNELS) {
+                if (stopped || goodbyePending.get()) return
+                val pending = overflowAckCounts.getAndSet(ch, 0)
+                if (pending <= 0) continue
+                val payload = overflowAckPayloads.get(ch) ?: continue
+                var remaining = pending
+                while (remaining > 0 && !stopped && !goodbyePending.get()) {
+                    val chunk = minOf(remaining, BATCH_LIMIT)
+                    var failed = false
+                    synchronized(live.sendLock) {
+                        for (i in 0 until chunk) {
+                            try {
+                                live.sendNoFlushLocked(ch, AapId.MEDIA_ACK, payload, 0, payload.size)
+                            } catch (_: Throwable) {
+                                failed = true
+                                break
+                            }
+                        }
+                        if (!failed) {
+                            try {
+                                live.flushLocked()
+                            } catch (_: Throwable) {
+                                failed = true
+                            }
+                        }
+                    }
+                    if (failed) return
+                    remaining -= chunk
+                }
+            }
+        }
+
         private fun workerLoop() {
             var cPos = 0L
             while (!stopped) {
+                // 0. Priority out-of-band BYEBYE_REQUEST preempts all delayed and queued ring traffic.
+                if (goodbyePending.compareAndSet(true, false)) {
+                    val gl = goodbyeLive
+                    goodbyeLive = null
+                    if (gl != null) {
+                        runCatching { gl.send(0, AapId.BYEBYE_REQUEST, BYEBYE_PAYLOAD) }
+                    }
+                    continue
+                }
+
                 // 1. Run any due delayed task.
                 val due = pollDueDelayed()
                 if (due != null) {
@@ -743,7 +861,7 @@ class AapSession(
                     var failed = false
                     if (live != null) {
                         synchronized(live.sendLock) {
-                            while (batchItems < BATCH_LIMIT) {
+                            while (batchItems < BATCH_LIMIT && !goodbyePending.get()) {
                                 val idx = (cPos and RING_MASK).toInt()
                                 if (slotSeq.get(idx) != cPos + 1L) break
                                 val kind = slotKind[idx]
@@ -795,10 +913,16 @@ class AapSession(
                     continue
                 }
 
-                // 3. Ring is empty: brief spin before parking to avoid futex overhead on back-to-back events.
+                // 3. Drain any overflow ACKs coalesced while the ring was saturated.
+                if (hasOverflowAcks) {
+                    drainOverflowAcks()
+                    continue
+                }
+
+                // 4. Ring is empty: brief spin before parking to avoid futex overhead on back-to-back events.
                 var spun = false
                 for (s in 0 until IDLE_SPINS) {
-                    if (stopped || slotSeq.get(firstIdx) == cPos + 1L) {
+                    if (stopped || goodbyePending.get() || hasOverflowAcks || slotSeq.get(firstIdx) == cPos + 1L) {
                         spun = true
                         break
                     }
@@ -806,9 +930,9 @@ class AapSession(
                 }
                 if (spun) continue
 
-                // 4. Dekker publish-and-recheck before parking (zero lost wakeups).
+                // 5. Dekker publish-and-recheck before parking (zero lost wakeups).
                 consumerParked.set(true)
-                if (stopped || slotSeq.get(firstIdx) == cPos + 1L) {
+                if (stopped || goodbyePending.get() || hasOverflowAcks || slotSeq.get(firstIdx) == cPos + 1L) {
                     consumerParked.set(false)
                     continue
                 }
@@ -837,6 +961,8 @@ class AapSession(
             const val TOUCH_SLOT_STRIDE = 64
             const val BATCH_LIMIT = 64
             const val IDLE_SPINS = 64
+            const val OVERFLOW_ACK_CHANNELS = 16
+            const val DISCRETE_WAIT_NS = 5_000_000L // 5 ms bounded wait for discrete touches/control posts
         }
     }
 
