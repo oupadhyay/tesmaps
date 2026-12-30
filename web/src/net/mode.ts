@@ -7,19 +7,27 @@ export type TransportMode = "wt" | "ws";
 
 const FETCH_TIMEOUT_MS = 2000;
 
+export interface PhoneSetup {
+  readonly mode: TransportMode;
+  /** Version of the page that the phone serves, see `pageBuild`. Null from an older app. */
+  readonly page: string | null;
+}
+
 /**
- * Ask the phone which transport is selected in its app. Returns null when the page does not come from
- * the phone (GitHub Pages, dev server) or the phone does not answer.
+ * Ask the phone which transport is selected in its app, and which page it serves. Returns null when the page does
+ * not come from the phone (GitHub Pages, dev server) or the phone does not answer.
  */
-export async function fetchTransportMode(fetchImpl: typeof fetch = fetch): Promise<TransportMode | null> {
+export async function fetchPhoneSetup(fetchImpl: typeof fetch = fetch): Promise<PhoneSetup | null> {
   try {
     const resp = await fetchImpl("./transport.json", {
       cache: "no-store",
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
     });
     if (!resp.ok) return null;
-    const mode = ((await resp.json()) as { transport?: unknown } | null)?.transport;
-    return mode === "ws" || mode === "wt" ? mode : null;
+    const setup = (await resp.json()) as { transport?: unknown; page?: unknown } | null;
+    const mode = setup?.transport;
+    if (mode !== "ws" && mode !== "wt") return null;
+    return { mode, page: typeof setup?.page === "string" ? setup.page : null };
   } catch {
     return null;
   }

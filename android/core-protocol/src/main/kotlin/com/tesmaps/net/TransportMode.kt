@@ -5,10 +5,21 @@ enum class TransportMode(val id: String, val label: String, val linkName: String
     WEBTRANSPORT("wt", "UDP (WebTransport)", "udp"),
     WEBSOCKET("ws", "TCP (wss)", "tcp");
 
-    fun configJson(): ByteArray = """{"transport":"$id"}""".toByteArray()
+    /** [pageBuild] lets a page that was open since before an update of the app reload itself. */
+    fun configJson(pageBuild: String?): ByteArray =
+        (if (pageBuild == null) """{"transport":"$id"}""" else """{"transport":"$id","page":"$pageBuild"}""").toByteArray()
 
     companion object {
         const val CONFIG_PATH = "transport.json"
+        private val BUILT_FILE = Regex("assets/(index-[\\w-]+\\.(?:js|css))")
+
+        /**
+         * The version of a built page: the names of its script and style, which contain a hash of their content.
+         * Must match `pageBuild` in web/src/net/update.ts.
+         */
+        fun pageBuild(indexHtml: String): String? =
+            BUILT_FILE.findAll(indexHtml).map { it.groupValues[1] }.toSortedSet().joinToString(" ").ifEmpty { null }
+
         fun fromId(id: String?): TransportMode = entries.firstOrNull { it.id == id } ?: WEBTRANSPORT
     }
 }

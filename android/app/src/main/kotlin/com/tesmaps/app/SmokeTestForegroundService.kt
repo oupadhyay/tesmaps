@@ -43,7 +43,9 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
@@ -79,11 +81,16 @@ class SmokeTestForegroundService : Service() {
     ) { WebSocketHub.authToken(activePairingCode) }
     private val webServer = LocalWebServer(log = { Log.d(TAG, it) }, webSockets = webSockets) { path ->
         if (path == TransportMode.CONFIG_PATH) {
-            TesmapsRuntime.store(this).getTransportMode().configJson()
+            TesmapsRuntime.store(this).getTransportMode().configJson(pageBuild)
         } else {
-            runCatching { assets.open("web/$path").use { it.readBytes() } }.getOrNull()
+            webAsset(path)
         }
     }
+
+    /** Version of the page in this app. */
+    private val pageBuild by lazy { webAsset("index.html")?.let { TransportMode.pageBuild(it.decodeToString()) } }
+
+    private fun webAsset(path: String): ByteArray? = runCatching { assets.open("web/$path").use { it.readBytes() } }.getOrNull()
 
     private lateinit var telemetry: TelemetryRecorder
     private lateinit var hfpScoManager: HfpScoAudioManager
@@ -250,6 +257,8 @@ class SmokeTestForegroundService : Service() {
                 }
                 is WireFormat.ControlMessage.Hello -> {
                     telemetry.recordEvent("client_hello", "${msg.role}/${msg.version}", msg.extra)
+                    val open = (msg.extra["pageBuild"] as? JsonPrimitive)?.contentOrNull
+                    telemetry.recordEvent("page_build", if (open == pageBuild) "current" else "old: ${open ?: "no version"}")
                 }
                 is WireFormat.ControlMessage.Config -> {
                     val changes = listOfNotNull(

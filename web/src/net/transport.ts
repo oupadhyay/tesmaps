@@ -19,7 +19,7 @@ import {
   type VideoPacket
 } from "../protocol/wire.ts";
 import { LinkWatch, TransportChooser } from "./fallback.ts";
-import { fetchCodeAccepted, fetchTransportMode, webSocketAuthToken, webSocketUrl, type TransportMode } from "./mode.ts";
+import { fetchCodeAccepted, fetchPhoneSetup, webSocketAuthToken, webSocketUrl, type TransportMode } from "./mode.ts";
 import { buildWebTransportUrl } from "./storage.ts";
 
 export type TransportState =
@@ -53,6 +53,8 @@ export interface TransportStatusInfo {
 }
 
 export interface TransportCallbacks {
+  /** Called before each connection with the version of the phone's page. True stops the attempt: the page reloads. */
+  onPageBuild: (phoneBuild: string | null) => Promise<boolean>;
   onStatusChange: (status: TransportStatusInfo) => void;
   onConnected: () => void;
   onDisconnected: (reason: string) => void;
@@ -216,8 +218,11 @@ export class TesmapsTransport {
     }
 
     // Asked before every attempt, so a switch in the phone app also reaches a client that lost its link.
-    const selected = await fetchTransportMode();
+    const setup = await fetchPhoneSetup();
     if (gen !== this.generation) return;
+    if (await this.callbacks.onPageBuild(setup?.page ?? null)) return;
+    if (gen !== this.generation) return;
+    const selected = setup?.mode ?? null;
     this.mode = this.chooser.next(selected);
     this.status = { ...this.status, phoneAnswered: selected !== null, leftUdp: this.chooser.fallbackReason };
 

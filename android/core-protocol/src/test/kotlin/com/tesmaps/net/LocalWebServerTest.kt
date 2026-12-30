@@ -55,6 +55,16 @@ class LocalWebServerTest {
     }
 
     @Test
+    fun tellsThePageItsVersion() {
+        val html = """<link href="./assets/overpass-C9.woff2"><script src="./assets/index-Ab_-1.js"></script><link href="./assets/index-D2.css">"""
+        val build = TransportMode.pageBuild(html)
+        assertEquals("index-Ab_-1.js index-D2.css", build)
+        assertNull(TransportMode.pageBuild("<script src=\"/src/main.ts\"></script>"))
+        assertEquals("""{"transport":"ws","page":"$build"}""", TransportMode.WEBSOCKET.configJson(build).decodeToString())
+        assertEquals("""{"transport":"wt"}""", TransportMode.WEBTRANSPORT.configJson(null).decodeToString())
+    }
+
+    @Test
     fun parsesPkcs8KeyOnly() {
         val key = KeyPairGenerator.getInstance("EC").apply { initialize(256) }.generateKeyPair().private
         val body = Base64.getMimeEncoder().encodeToString(key.encoded)

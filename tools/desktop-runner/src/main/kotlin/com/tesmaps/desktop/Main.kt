@@ -115,7 +115,7 @@ fun main(args: Array<String>) {
 
     val server = LocalWebServer(log = {}, webSockets = hub) { path ->
         if (path == TransportMode.CONFIG_PATH) {
-            TransportMode.WEBSOCKET.configJson()
+            TransportMode.WEBSOCKET.configJson(TransportMode.pageBuild(File(web, "index.html").readText()))
         } else {
             File(web, path).takeIf { it.isFile }?.readBytes()
         }

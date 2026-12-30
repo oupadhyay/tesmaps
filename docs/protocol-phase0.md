@@ -155,7 +155,7 @@ Repeated length-prefixed frames:
 
 For networks that block UDP. It uses the page's own origin, port and CA-issued certificate, so section 1 does not apply.
 
-- **Selection**: the page fetches `./transport.json` (`{"transport":"wt"}` or `{"transport":"ws"}`) before every connection attempt. When the app setting changes, a connected client also receives a `config` message with `transport`, and reconnects.
+- **Selection**: the page fetches `./transport.json` (`{"transport":"wt"}` or `{"transport":"ws"}`) before every connection attempt. The answer also has `page`, the version of the page in the app (the names of its built script and style). When it differs from the open page, the page checks that it can load the new one and reloads itself, at most once for each version. When the app setting changes, a connected client also receives a `config` message with `transport`, and reconnects.
 - **Authentication**: `/ws?auth=<hex SHA-256 of "tesmaps-ws-auth-v1|" + secretNorm>`. A wrong value gets HTTP 403.
 - **Framing**: each binary message is one payload from section 2.1 or 2.2 without the outer envelope or length prefix. The first byte selects the type: `0x01` video, `0x02` audio, `0x10` touch, `{` JSON.
 - **Backpressure**: the phone queues at most 4 video frames. After a dropped frame it sends nothing until the next keyframe. The WebTransport queue follows the same rule.

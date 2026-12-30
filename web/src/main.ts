@@ -4,6 +4,7 @@ import { TouchController } from "./input/touch.ts";
 import { HeatOffer } from "./net/heat.ts";
 import { loadSettings, saveSettings, withoutCode, type ClientSettings } from "./net/storage.ts";
 import { isWebTransportSupported, TesmapsTransport } from "./net/transport.ts";
+import { pageBuild, PageUpdate } from "./net/update.ts";
 import {
   videoPresetDimensions,
   type AudioMode,
@@ -17,6 +18,9 @@ import { TelemetryCollector } from "./telemetry/collector.ts";
 import { CarPage } from "./ui/page.ts";
 import { ViewportWatch } from "./ui/viewport.ts";
 import { isWebCodecsSupported, VideoPipeline } from "./video/decoder.ts";
+
+/** More than the service worker waits for the phone before it answers with its own copy. */
+const PAGE_FETCH_TIMEOUT_MS = 4000;
 
 function registerServiceWorker(): void {
   if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
@@ -91,7 +95,22 @@ function bootstrap(): void {
   );
   new ResizeObserver(() => viewport.onResize()).observe(canvas);
 
+  const ownBuild = pageBuild(document.head.innerHTML);
+  const update = new PageUpdate({
+    own: ownBuild,
+    storage,
+    fetchPage: async () => {
+      const resp = await fetch(window.location.pathname + window.location.search, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(PAGE_FETCH_TIMEOUT_MS)
+      });
+      return resp.text();
+    },
+    reload: () => window.location.reload()
+  });
+
   const activeTransport = new TesmapsTransport({
+    onPageBuild: (phoneBuild) => update.check(phoneBuild),
     onStatusChange: () => refreshPage(),
     onConnected: () => {
       const dims = videoPresetDimensions(settings.videoPreset);
@@ -99,6 +118,7 @@ function bootstrap(): void {
         type: "hello",
         version: 1,
         client: "tesmaps-web",
+        pageBuild: ownBuild,
         userAgent: navigator.userAgent,
         width: dims.width,
         height: dims.height,

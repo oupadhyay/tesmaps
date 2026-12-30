@@ -1,19 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { fetchCodeAccepted, fetchTransportMode, webSocketAuthToken, webSocketUrl } from "./mode.ts";
+import { fetchCodeAccepted, fetchPhoneSetup, webSocketAuthToken, webSocketUrl } from "./mode.ts";
 
 const reply = (body: string, status = 200): typeof fetch => async () => new Response(body, { status });
 
 describe("transport mode", () => {
   it("reads the mode selected on the phone", async () => {
-    expect(await fetchTransportMode(reply('{"transport":"ws"}'))).toBe("ws");
-    expect(await fetchTransportMode(reply('{"transport":"wt"}'))).toBe("wt");
+    expect(await fetchPhoneSetup(reply('{"transport":"ws"}'))).toEqual({ mode: "ws", page: null });
+    expect(await fetchPhoneSetup(reply('{"transport":"wt","page":"index-a.js"}'))).toEqual({ mode: "wt", page: "index-a.js" });
   });
 
   it("returns null when the page is not served by the phone", async () => {
-    expect(await fetchTransportMode(reply("<html>", 200))).toBeNull();
-    expect(await fetchTransportMode(reply("null"))).toBeNull();
-    expect(await fetchTransportMode(reply('{"transport":"ws"}', 404))).toBeNull();
-    expect(await fetchTransportMode(async () => Promise.reject(new TypeError("offline")))).toBeNull();
+    expect(await fetchPhoneSetup(reply("<html>", 200))).toBeNull();
+    expect(await fetchPhoneSetup(reply("null"))).toBeNull();
+    expect(await fetchPhoneSetup(reply('{"transport":"ws"}', 404))).toBeNull();
+    expect(await fetchPhoneSetup(async () => Promise.reject(new TypeError("offline")))).toBeNull();
   });
 
   it("asks the phone about the code without sending it", async () => {
