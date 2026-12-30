@@ -298,6 +298,7 @@ function bootstrap(): void {
         link: sample.link,
         leftUdp: tStatus.leftUdp,
         rttMs: sample.rttMs,
+        heartbeatMs: activeTransport.heartbeatMs,
         rxFps: sample.rxFps,
         renderFps: sample.renderFps,
         rxTotal: vStats.totalRxFrames,

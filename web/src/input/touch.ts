@@ -12,6 +12,9 @@ import {
 import { DurationWindow } from "../telemetry/window.ts";
 import type { DisplayRect } from "../video/decoder.ts";
 
+/** Two moves for each picture of a 60 Hz screen are enough, however fast the screen reports the finger. */
+const MOVE_INTERVAL_MS = 8;
+
 interface ActiveTouch {
   readonly domPointerId: number;
   readonly slotId: number;
@@ -49,7 +52,10 @@ export class TouchController {
   private readonly usedSlots = new Set<number>();
   private readonly dotElements = new Map<number, HTMLDivElement>();
   private moveDirty = false;
-  private moveRafId: number | null = null;
+  private moveTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastMoveSentAt = Number.NEGATIVE_INFINITY;
+  /** Where the picture was when the first finger came down. Reading it for every move would force a layout. */
+  private displayRect: DisplayRect | null = null;
   private showDots = false;
   private eventsSent = 0;
   /** From the browser's touch event until it is handed to the network. */
@@ -74,6 +80,7 @@ export class TouchController {
 
     this.flushPendingMove();
 
+    if (this.active.size === 0) this.displayRect = null;
     const slotId = this.allocateSlot();
     const coords = this.normalize(ev.clientX, ev.clientY);
     this.active.set(ev.pointerId, {
@@ -96,6 +103,8 @@ export class TouchController {
     const entry = this.active.get(ev.pointerId);
     if (!entry) return;
     ev.preventDefault();
+    // The same movement comes twice: at once as a raw update, and as a move just before the next refresh.
+    if (ev.clientX === entry.clientX && ev.clientY === entry.clientY) return;
     this.oldestEventAt ??= ev.timeStamp;
 
     const coords = this.normalize(ev.clientX, ev.clientY);
@@ -105,12 +114,9 @@ export class TouchController {
     entry.clientY = ev.clientY;
 
     this.moveDirty = true;
-    if (this.moveRafId === null) {
-      this.moveRafId = window.requestAnimationFrame(() => {
-        this.moveRafId = null;
-        this.flushPendingMove();
-      });
-    }
+    const waitMs = this.lastMoveSentAt + MOVE_INTERVAL_MS - performance.now();
+    if (waitMs <= 0) this.flushPendingMove();
+    else this.moveTimer ??= setTimeout(() => this.flushPendingMove(), waitMs);
     this.renderDots();
   };
 
@@ -141,7 +147,7 @@ export class TouchController {
   private readonly onPointerCancel = (ev: PointerEvent) => {
     if (this.active.size === 0) return;
     ev.preventDefault();
-    this.cancelMoveRaf();
+    this.cancelMoveTimer();
     const list = this.orderedPointers();
     this.emit(TOUCH_ACTION_CANCEL, 0, list);
     this.active.clear();
@@ -157,6 +163,7 @@ export class TouchController {
     this.onUserActivity = options.onUserActivity;
 
     this.surface.addEventListener("pointerdown", this.onPointerDown);
+    this.surface.addEventListener("pointerrawupdate", this.onPointerMove as EventListener);
     this.surface.addEventListener("pointermove", this.onPointerMove);
     this.surface.addEventListener("pointerup", this.onPointerUp);
     this.surface.addEventListener("pointercancel", this.onPointerCancel);
@@ -174,8 +181,9 @@ export class TouchController {
   }
 
   destroy(): void {
-    this.cancelMoveRaf();
+    this.cancelMoveTimer();
     this.surface.removeEventListener("pointerdown", this.onPointerDown);
+    this.surface.removeEventListener("pointerrawupdate", this.onPointerMove as EventListener);
     this.surface.removeEventListener("pointermove", this.onPointerMove);
     this.surface.removeEventListener("pointerup", this.onPointerUp);
     this.surface.removeEventListener("pointercancel", this.onPointerCancel);
@@ -196,7 +204,7 @@ export class TouchController {
   }
 
   private normalize(clientX: number, clientY: number): { xNorm: number; yNorm: number } {
-    const rect = this.getDisplayRect();
+    const rect = (this.displayRect ??= this.getDisplayRect());
     const w = Math.max(1, rect.width);
     const h = Math.max(1, rect.height);
     const x = clamp01((clientX - rect.left) / w);
@@ -212,20 +220,19 @@ export class TouchController {
   }
 
   private flushPendingMove(): void {
-    this.cancelMoveRaf();
+    this.cancelMoveTimer();
     if (!this.moveDirty || this.active.size === 0) {
       this.moveDirty = false;
       return;
     }
     this.moveDirty = false;
+    this.lastMoveSentAt = performance.now();
     this.emit(TOUCH_ACTION_MOVE, 0, this.orderedPointers());
   }
 
-  private cancelMoveRaf(): void {
-    if (this.moveRafId !== null) {
-      window.cancelAnimationFrame(this.moveRafId);
-      this.moveRafId = null;
-    }
+  private cancelMoveTimer(): void {
+    if (this.moveTimer !== null) clearTimeout(this.moveTimer);
+    this.moveTimer = null;
   }
 
   private emit(action: TouchAction, actionIndex: number, list: readonly ActiveTouch[]): void {

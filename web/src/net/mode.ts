@@ -6,6 +6,8 @@ import { normalizeSecret } from "../crypto/cert.ts";
 export type TransportMode = "wt" | "ws";
 
 const FETCH_TIMEOUT_MS = 2000;
+/** A lost first packet is repeated by TCP only after 1 s, so a new request finds a link that is back sooner. */
+const ASK_EVERY_MS = 300;
 
 export interface PhoneSetup {
   readonly mode: TransportMode;
@@ -31,6 +33,33 @@ export async function fetchPhoneSetup(fetchImpl: typeof fetch = fetch): Promise<
   } catch {
     return null;
   }
+}
+
+/**
+ * Asks the phone again and again for up to [giveUpMs], without waiting for the earlier questions. Returns the first
+ * answer, or null if none comes.
+ */
+export async function waitForPhone(giveUpMs: number, ask = () => fetchPhoneSetup()): Promise<PhoneSetup | null> {
+  return new Promise((resolve) => {
+    let asked = 0;
+    const finish = (setup: PhoneSetup | null) => {
+      clearInterval(timer);
+      clearTimeout(end);
+      resolve(setup);
+    };
+    const askOnce = () => {
+      asked++;
+      void ask().then((setup) => {
+        if (setup) finish(setup);
+        // A server that answers at once, but not as the phone does, gets no second question.
+        else if (asked === 1 && performance.now() - startedAt < ASK_EVERY_MS) finish(null);
+      });
+    };
+    const startedAt = performance.now();
+    const timer = setInterval(askOnce, ASK_EVERY_MS);
+    const end = setTimeout(() => finish(null), giveUpMs);
+    askOnce();
+  });
 }
 
 /**

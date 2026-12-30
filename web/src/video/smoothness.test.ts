@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { SmoothnessMeter } from "./smoothness.ts";
 
-function run(frames: { ts: number; arrives?: number; draws?: number | null; seq?: number }[]): SmoothnessMeter {
+function run(frames: { ts: number; arrives?: number; draws?: number | null; seq?: number; afterHold?: boolean }[]): SmoothnessMeter {
   const meter = new SmoothnessMeter();
   frames.forEach((f, i) => {
     const arrives = f.arrives ?? f.ts + 10;
-    meter.onArrival(f.seq ?? i, f.ts, arrives);
+    meter.onArrival(f.seq ?? i, f.ts, arrives, f.afterHold);
     if (f.draws !== null) meter.onDraw(f.ts, f.draws ?? arrives + 20);
   });
   return meter;
@@ -19,6 +19,11 @@ describe("SmoothnessMeter", () => {
   it("does not count a picture that stands still at the source", () => {
     expect(run([{ ts: 0 }, { ts: 17 }, { ts: 3000 }, { ts: 3017 }]).freezes).toBe(0);
     expect(run([{ ts: 0 }, { ts: 3000, arrives: 3060 }]).freezes).toBe(0);
+  });
+
+  it("counts a stall that made the source wait too", () => {
+    expect(run([{ ts: 0 }, { ts: 17 }, { ts: 900, afterHold: true }, { ts: 917 }]).freezes).toBe(1);
+    expect(run([{ ts: 0 }, { ts: 17 }, { ts: 60, afterHold: true }, { ts: 77 }]).freezes).toBe(0);
   });
 
   it("counts a wait for a keyframe after lost frames", () => {

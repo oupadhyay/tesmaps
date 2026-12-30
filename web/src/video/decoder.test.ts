@@ -25,7 +25,7 @@ function packet(isKeyframe: boolean): VideoPacket {
     isSpsPpsOnly: false,
     width: 1920,
     height: 1080,
-    timestampUs: 0n,
+    timestampUs: 0,
     data: new Uint8Array([0, 0, 0, 1, isKeyframe ? 0x65 : 0x41])
   } as unknown as VideoPacket;
 }
