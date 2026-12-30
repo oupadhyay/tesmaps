@@ -133,8 +133,8 @@ class VideoCredits(
     }
 
     companion object {
-        /** More than the send queues hold. Without flow control the oldest frames then only lose their measurement. */
-        const val CAPACITY = 128
+        /** More than the send queues hold (180 frames), or a long outage would give frames back too early. Without flow control the oldest frames then only lose their measurement. */
+        const val CAPACITY = 256
         const val STALL_MS = 3_000L
     }
 }
