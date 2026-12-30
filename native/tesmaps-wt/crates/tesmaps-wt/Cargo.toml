@@ -10,6 +10,7 @@ name = "tesmaps_wt"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+bytes = "1.9"
 jni = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -17,7 +18,11 @@ tesmaps-cert = { path = "../tesmaps-cert" }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 tracing = "0.1"
-wtransport = { version = "0.7", default-features = false, features = ["ring"] }
+# "quinn": the transport configuration and zero-copy writes below WebTransport.
+wtransport = { version = "0.7", default-features = false, features = ["quinn", "ring"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "rt-multi-thread", "test-util"] }

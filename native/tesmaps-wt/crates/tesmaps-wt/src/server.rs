@@ -1,8 +1,10 @@
+use crate::link::{transport_config, Probes, PROBE};
 use crate::video_queue::{VideoQueue, VIDEO_QUEUE_CAPACITY};
 use crate::wire::{
     read_control_frame, write_control_frame, write_video_frame, MSG_TYPE_AUDIO_PCM,
     MSG_TYPE_CONTROL_JSON, MSG_TYPE_TOUCH_BINARY,
 };
+use std::future::poll_fn;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -14,9 +16,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 use wtransport::endpoint::endpoint_side;
 use wtransport::{Connection, Endpoint, Identity, ServerConfig, VarInt};
 
+pub const THREAD_NAME: &str = "tesmaps-wt";
 const CONTROL_CHANNEL_CAP: usize = 64;
 const AUDIO_CHANNEL_CAP: usize = 32;
-const DEFAULT_ROLLOVER_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// Each check wakes the phone, also without a client. The certificate changes every 13 days, and a connection attempt
+/// checks too, so the first page of a new epoch gets in at its second attempt.
+const DEFAULT_ROLLOVER_CHECK_INTERVAL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Error)]
 pub enum ServerError {
@@ -117,15 +122,16 @@ pub struct TesmapsServer {
 }
 
 impl TesmapsServer {
-    /// Starts the server with its own dedicated multi-threaded Tokio runtime.
+    /// Starts the server with its own Tokio runtime and one network thread.
     /// Intended for Android JNI and synchronous callers.
     pub fn start_owned(
         params: ServerParams,
         callbacks: Arc<dyn ServerCallbacks>,
     ) -> Result<Self, ServerError> {
         let runtime = RuntimeBuilder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("tesmaps-wt")
+            // A second thread only adds wake-ups: each packet and each frame touches the same connection.
+            .worker_threads(1)
+            .thread_name(THREAD_NAME)
             .enable_all()
             .on_thread_start(raise_thread_priority)
             .build()
@@ -345,13 +351,14 @@ fn identity_from_cert(cert: &GeneratedCert) -> Result<Identity, ServerError> {
 }
 
 fn build_wt_server_config(bind_addr: SocketAddr, identity: Identity) -> ServerConfig {
-    ServerConfig::builder()
+    let mut config = ServerConfig::builder()
         .with_bind_address(bind_addr)
         .with_identity(identity)
-        .keep_alive_interval(Some(Duration::from_secs(5)))
-        .max_idle_timeout(Some(Duration::from_secs(20)))
-        .expect("20s is a valid QUIC idle timeout")
-        .build()
+        .build();
+    config
+        .quic_config_mut()
+        .transport_config(Arc::new(transport_config()));
+    config
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -366,7 +373,6 @@ async fn run_accept_loop(
     callbacks: Arc<dyn ServerCallbacks>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut loaded_epoch = shared.active_epoch.load(Ordering::Relaxed);
     let mut rollover_tick = tokio::time::interval(rollover_interval);
     rollover_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Consume the immediate first tick so we wait one full interval before checking again.
@@ -381,40 +387,10 @@ async fn run_accept_loop(
                 }
             }
             _ = rollover_tick.tick() => {
-                let now_epoch = epoch_provider();
-                if now_epoch != loaded_epoch {
-                    match generate_cert(&secret, now_epoch, virtual_ip)
-                        .map_err(ServerError::from)
-                        .and_then(|c| identity_from_cert(&c))
-                    {
-                        Ok(identity) => {
-                            let new_cfg = build_wt_server_config(bind_addr, identity);
-                            match endpoint.reload_config(new_cfg, false) {
-                                Ok(()) => {
-                                    loaded_epoch = now_epoch;
-                                    shared.active_epoch.store(now_epoch, Ordering::Relaxed);
-                                    tracing::info!(
-                                        epoch = now_epoch,
-                                        virtual_ip = %virtual_ip,
-                                        "rotated deterministic WebTransport certificate for new 13-day epoch"
-                                    );
-                                }
-                                Err(e) => {
-                                    let msg = format!("failed to reload TLS config on epoch rollover: {e}");
-                                    tracing::error!("{msg}");
-                                    callbacks.on_server_error(&msg);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let msg = format!("failed to generate rotated cert for epoch {now_epoch}: {e}");
-                            tracing::error!("{msg}");
-                            callbacks.on_server_error(&msg);
-                        }
-                    }
-                }
+                rotate_certificate(&endpoint, bind_addr, &secret, virtual_ip, epoch_provider(), &shared, &*callbacks);
             }
             incoming = endpoint.accept() => {
+                rotate_certificate(&endpoint, bind_addr, &secret, virtual_ip, epoch_provider(), &shared, &*callbacks);
                 let sess_shared = Arc::clone(&shared);
                 let sess_callbacks = Arc::clone(&callbacks);
                 let sess_shutdown = shutdown_rx.clone();
@@ -448,6 +424,41 @@ async fn run_accept_loop(
 
     endpoint.close(VarInt::from_u32(0), b"server_stop");
     let _ = tokio::time::timeout(Duration::from_millis(250), endpoint.wait_idle()).await;
+}
+
+/// Loads the certificate of `epoch` if the server still uses that of another one. Open connections stay.
+fn rotate_certificate(
+    endpoint: &Endpoint<endpoint_side::Server>,
+    bind_addr: SocketAddr,
+    secret: &str,
+    virtual_ip: Ipv4Addr,
+    epoch: u64,
+    shared: &SharedState,
+    callbacks: &dyn ServerCallbacks,
+) {
+    if epoch == shared.active_epoch.load(Ordering::Relaxed) {
+        return;
+    }
+    let loaded = generate_cert(secret, epoch, virtual_ip)
+        .map_err(ServerError::from)
+        .and_then(|cert| identity_from_cert(&cert))
+        .map_err(|e| e.to_string())
+        .and_then(|identity| {
+            endpoint
+                .reload_config(build_wt_server_config(bind_addr, identity), false)
+                .map_err(|e| e.to_string())
+        });
+    match loaded {
+        Ok(()) => {
+            shared.active_epoch.store(epoch, Ordering::Relaxed);
+            tracing::info!(epoch, virtual_ip = %virtual_ip, "loaded the WebTransport certificate of a new 13-day epoch");
+        }
+        Err(e) => {
+            let msg = format!("cannot load the certificate of epoch {epoch}: {e}");
+            tracing::error!("{msg}");
+            callbacks.on_server_error(&msg);
+        }
+    }
 }
 
 async fn handle_incoming_session(
@@ -523,50 +534,11 @@ async fn handle_incoming_session(
     callbacks.on_client_connected(&remote_addr);
 
     // Task A: Server -> Client Video Unidirectional Stream.
-    let video_conn = Arc::clone(&connection);
-    let video_q = Arc::clone(&video_queue);
-    let mut video_cancel_rx = cancel_rx.clone();
-    let video_task = tokio::spawn(async move {
-        let opening = match video_conn.open_uni().await {
-            Ok(op) => op,
-            Err(e) => {
-                tracing::debug!("video open_uni failed: {e}");
-                return;
-            }
-        };
-        let mut video_send = match opening.await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::debug!("video uni stream init failed: {e}");
-                return;
-            }
-        };
-        // Lower priority than Control+Audio stream so touch/ping/audio never stall behind IDR frames.
-        video_send.set_priority(0);
-
-        loop {
-            tokio::select! {
-                biased;
-                res = video_cancel_rx.changed() => {
-                    if res.is_err() || *video_cancel_rx.borrow() {
-                        break;
-                    }
-                }
-                pkt = video_q.pop() => {
-                    match pkt {
-                        Some(packet) => {
-                            if let Err(e) = write_video_frame(&mut video_send, &packet.data).await {
-                                tracing::debug!("video stream write ended: {e}");
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-        let _ = video_send.finish().await;
-    });
+    let video_task = tokio::spawn(run_video_stream(
+        Arc::clone(&connection),
+        Arc::clone(&video_queue),
+        Arc::clone(&callbacks),
+    ));
 
     // Task B: Client-opened Control Bidirectional Stream (JSON 0x01, Audio 0x02, Touch 0x10).
     let ctrl_conn = Arc::clone(&connection);
@@ -621,6 +593,58 @@ async fn handle_incoming_session(
 
     if was_active {
         callbacks.on_client_disconnected(&disconnect_reason);
+    }
+}
+
+/// Sends the queued frames, reports those that the car has, and asks for a sign of life while it owes us one.
+async fn run_video_stream(
+    connection: Arc<Connection>,
+    queue: Arc<VideoQueue>,
+    callbacks: Arc<dyn ServerCallbacks>,
+) {
+    let stream = match connection.open_uni().await {
+        Ok(opening) => opening.await.map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    let mut stream = match stream {
+        Ok(stream) => stream,
+        Err(e) => {
+            tracing::debug!("cannot open the video stream: {e}");
+            return;
+        }
+    };
+    // Lower priority than Control+Audio stream so touch/ping/audio never stall behind IDR frames.
+    stream.set_priority(0);
+
+    let deliveries = queue.deliveries();
+    let write = async {
+        while let Some(packet) = queue.pop().await {
+            if let Err(e) = write_video_frame(&mut stream, packet.data).await {
+                tracing::debug!("video stream write ended: {e}");
+                break;
+            }
+        }
+        let _ = stream.finish().await;
+    };
+    let mut probes = Probes::new();
+    let watch = async {
+        loop {
+            tokio::select! {
+                biased;
+                () = deliveries.wait() => {
+                    probes.answered();
+                    deliveries.report(|frames| callbacks.on_video_delivered(frames));
+                }
+                // Every frame wakes this task, so the first wait starts with the frame.
+                () = poll_fn(|cx| probes.poll_due(deliveries.any_open(), cx)) => {
+                    let _ = connection.send_datagram(PROBE);
+                }
+            }
+        }
+    };
+    tokio::select! {
+        () = write => {}
+        () = watch => {}
     }
 }
 
@@ -918,6 +942,34 @@ mod tests {
         assert_eq!(cb.disconnected.load(Ordering::SeqCst), 2);
 
         conn3.close(VarInt::from_u32(0), b"done");
+        server.stop_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_attempt_in_a_new_epoch_loads_its_certificate() {
+        let epoch = tesmaps_cert::current_epoch();
+        let clock = Arc::new(AtomicU64::new(epoch));
+        let server_clock = Arc::clone(&clock);
+        let params = ServerParams {
+            epoch_provider: Some(Arc::new(move || server_clock.load(Ordering::SeqCst))),
+            ..ServerParams::from_strings("127.0.0.1", 0, "TESMAPS1".into(), "127.0.0.1").unwrap()
+        };
+        let handle = tokio::runtime::Handle::current();
+        let server = TesmapsServer::start_on_handle(handle, params, Arc::new(TestCallbacks::new())).unwrap();
+
+        clock.store(epoch + 1, Ordering::SeqCst);
+        let next = generate_cert("TESMAPS1", epoch + 1, Ipv4Addr::LOCALHOST).unwrap();
+        let config = ClientConfig::builder()
+            .with_bind_default()
+            .with_server_certificate_hashes([Sha256Digest::new(next.sha256_hash)])
+            .build();
+        let url = format!("https://127.0.0.1:{}/wt", server.local_addr().port());
+        let page = Endpoint::client(config).unwrap();
+        page.connect(&url).await.unwrap_err();
+        let error = page.connect(&url).await.unwrap_err();
+
+        // The right certificate, which is refused only because its epoch has not really begun.
+        assert!(format!("{error:?}").contains("NotValidYet"), "{error:?}");
         server.stop_async().await;
     }
 

@@ -1,15 +1,19 @@
+use crate::delivery::{track, Deliveries};
+use bytes::Bytes;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
-/// One second at 60 fps. A dropped frame costs a restart of Android Auto's video, about 0.9 s without a picture, so
-/// waiting out a shorter Wi-Fi pause is better. The page catches up afterwards.
-pub const VIDEO_QUEUE_CAPACITY: usize = 60;
+/// Three seconds at 60 fps. A refused frame costs a restart of Android Auto's video, about 0.9 s without a picture, so
+/// waiting out a Wi-Fi pause is better. With flow control Android Auto still sends about 8 fps while the car is silent,
+/// and the connection ends after 20 s of that: 168 frames with its window, so none is refused.
+pub const VIDEO_QUEUE_CAPACITY: usize = 180;
 
 #[derive(Debug, Clone)]
 pub struct VideoPacket {
-    pub data: Vec<u8>,
+    /// Dropping the last piece of it reports the frame to `VideoQueue::deliveries`.
+    pub data: Bytes,
     pub is_keyframe: bool,
 }
 
@@ -34,6 +38,7 @@ pub struct VideoQueue {
     state: Mutex<QueueState>,
     notify: Notify,
     dropped_frames: AtomicU64,
+    deliveries: Arc<Deliveries>,
 }
 
 impl VideoQueue {
@@ -48,7 +53,13 @@ impl VideoQueue {
             }),
             notify: Notify::new(),
             dropped_frames: AtomicU64::new(0),
+            deliveries: Arc::default(),
         }
+    }
+
+    /// The accepted frames that are done: acknowledged by the car, or evicted here.
+    pub fn deliveries(&self) -> &Arc<Deliveries> {
+        &self.deliveries
     }
 
     pub fn push(&self, data: Vec<u8>, is_keyframe: bool) -> bool {
@@ -98,6 +109,7 @@ impl VideoQueue {
             }
         }
 
+        let data = track(data, self.deliveries.receipt());
         guard.packets.push_back(VideoPacket { data, is_keyframe });
         drop(guard);
         self.notify.notify_one();
@@ -123,7 +135,9 @@ impl VideoQueue {
         }
     }
 
+    /// The client is gone: no more frames, and no more reports.
     pub fn close(&self) {
+        self.deliveries.close();
         let mut guard = match self.state.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -213,5 +227,20 @@ mod tests {
         q.close();
         assert!(!q.push(vec![1], true));
         assert!(q.pop().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn evicted_and_sent_frames_are_both_reported_and_refused_ones_are_not() {
+        let q = VideoQueue::new(2);
+        assert!(q.push(vec![1], false));
+        assert!(q.push(vec![2], false));
+        assert!(!q.push(vec![3], false));
+        // The keyframe takes the place of frames 1 and 2.
+        assert!(q.push(vec![4], true));
+        drop(q.pop().await);
+
+        let mut reported = 0;
+        q.deliveries().report(|frames| reported = frames);
+        assert_eq!(reported, 3);
     }
 }

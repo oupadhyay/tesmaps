@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use wtransport::error::{StreamReadError, StreamWriteError};
 use wtransport::{RecvStream, SendStream};
 
@@ -91,17 +92,17 @@ pub async fn read_control_frame(
     Ok(Some((msg_type, payload)))
 }
 
-/// Writes one Video Uni frame: `[len: u32 LE][videoFrameBytes]`.
+/// Writes one Video Uni frame: `[len: u32 LE][videoFrameBytes]`, without a copy of the frame.
 pub async fn write_video_frame(
     send: &mut SendStream,
-    video_frame: &[u8],
-) -> Result<(), StreamWriteError> {
+    video_frame: Bytes,
+) -> Result<(), wtransport::quinn::WriteError> {
     let len = u32::try_from(video_frame.len()).unwrap_or(u32::MAX);
-    send.write_all(&len.to_le_bytes()).await?;
-    if !video_frame.is_empty() {
-        send.write_all(video_frame).await?;
-    }
-    Ok(())
+    let header = Bytes::copy_from_slice(&len.to_le_bytes());
+    // Together, so that the length does not leave in a packet of its own.
+    send.quic_stream_mut()
+        .write_all_chunks(&mut [header, video_frame])
+        .await
 }
 
 /// Helper to build a 16-byte aligned Audio PCM payload (`0x02`) per Phase 0 wire contract:
