@@ -4,15 +4,14 @@ import com.tesmaps.net.AnnexBHelper
 import com.tesmaps.net.WireFormat
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.ArrayDeque
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicIntegerArray
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicLongArray
-import java.util.concurrent.atomic.AtomicReferenceArray
 import java.util.concurrent.locks.LockSupport
 
 /**
@@ -508,10 +507,16 @@ class AapSession(
         private val goodbyePending = AtomicBoolean(false)
         @Volatile private var goodbyeLive: AapConnection? = null
 
-        // Wait-free per-channel overflow ACK coalescing when a stalled peer fills the ring.
-        private val overflowAckCounts = AtomicIntegerArray(OVERFLOW_ACK_CHANNELS)
-        private val overflowAckPayloads = AtomicReferenceArray<ByteArray?>(OVERFLOW_ACK_CHANNELS)
-        @Volatile private var overflowAckLive: AapConnection? = null
+        // Strict-FIFO coalesced overflow ACK queue used only when a stalled peer saturates the ring.
+        // Coalesces consecutive runs only for identical (live, channel, payload) so session IDs never merge or reorder.
+        private class OverflowAckRun(
+            val live: AapConnection,
+            val channel: Int,
+            val payload: ByteArray,
+            var count: Int,
+        )
+        private val overflowAckLock = Any()
+        private val overflowAcks = ArrayDeque<OverflowAckRun>(4)
         @Volatile private var hasOverflowAcks = false
 
         // Lock-free Vyukov bounded MPSC ring buffer (power of 2 capacity).
@@ -681,26 +686,33 @@ class AapSession(
         fun enqueueAck(live: AapConnection, channel: Int, payload: ByteArray) {
             if (stopped || stopping) return
             if (thread == null) ensureStarted() ?: return
-            val pos = tryClaimSlot()
-            if (pos >= 0L) {
-                val idx = (pos and RING_MASK).toInt()
-                slotKind[idx] = KIND_ACK
-                slotChannel[idx] = channel
-                slotLive[idx] = live
-                slotBytes[idx] = payload
-                slotLen[idx] = payload.size
-                slotSeq.set(idx, pos + 1L)
-                wakeConsumer()
-                return
+            // Fast path: ring has room and no earlier overflow ACKs are pending behind it.
+            if (!hasOverflowAcks) {
+                val pos = tryClaimSlot()
+                if (pos >= 0L) {
+                    val idx = (pos and RING_MASK).toInt()
+                    slotKind[idx] = KIND_ACK
+                    slotChannel[idx] = channel
+                    slotLive[idx] = live
+                    slotBytes[idx] = payload
+                    slotLen[idx] = payload.size
+                    slotSeq.set(idx, pos + 1L)
+                    wakeConsumer()
+                    return
+                }
             }
-            // Ring saturated (stalled peer): coalesce wait-free so tesmaps-aap receive thread never blocks.
-            if (channel in 0 until OVERFLOW_ACK_CHANNELS) {
-                overflowAckLive = live
-                overflowAckPayloads.set(channel, payload)
-                overflowAckCounts.incrementAndGet(channel)
+            // Ring saturated (or earlier overflow ACKs still draining): preserve strict FIFO & session-ID isolation.
+            synchronized(overflowAckLock) {
+                if (stopped || stopping) return
+                val tail = overflowAcks.peekLast()
+                if (tail != null && tail.live === live && tail.channel == channel && tail.payload === payload) {
+                    tail.count++
+                } else {
+                    overflowAcks.addLast(OverflowAckRun(live, channel, payload, 1))
+                }
                 hasOverflowAcks = true
-                wakeConsumer()
             }
+            wakeConsumer()
         }
 
         fun post(action: () -> Unit): Boolean {
@@ -733,8 +745,10 @@ class AapSession(
             stopped = true
             goodbyePending.set(false)
             goodbyeLive = null
-            hasOverflowAcks = false
-            overflowAckLive = null
+            synchronized(overflowAckLock) {
+                overflowAcks.clear()
+                hasOverflowAcks = false
+            }
             synchronized(delayedLock) {
                 delayed.clear()
                 hasDelayed = false
@@ -787,14 +801,18 @@ class AapSession(
         }
 
         private fun drainOverflowAcks() {
-            hasOverflowAcks = false
-            val live = overflowAckLive ?: return
-            for (ch in 0 until OVERFLOW_ACK_CHANNELS) {
-                if (stopped || goodbyePending.get()) return
-                val pending = overflowAckCounts.getAndSet(ch, 0)
-                if (pending <= 0) continue
-                val payload = overflowAckPayloads.get(ch) ?: continue
-                var remaining = pending
+            while (!stopped && !goodbyePending.get()) {
+                val run = synchronized(overflowAckLock) {
+                    val head = overflowAcks.pollFirst()
+                    if (head == null) {
+                        hasOverflowAcks = false
+                    }
+                    head
+                } ?: return
+                val live = run.live
+                val ch = run.channel
+                val payload = run.payload
+                var remaining = run.count
                 while (remaining > 0 && !stopped && !goodbyePending.get()) {
                     val chunk = minOf(remaining, BATCH_LIMIT)
                     var failed = false
