@@ -237,6 +237,19 @@ object WireFormat {
     /** Reads the sequence number from a frame made by [encodeVideoFrame]. */
     fun videoSeq(frame: ByteArray): Int = (frame[2].toInt() and 0xFF) or ((frame[3].toInt() and 0xFF) shl 8)
 
+    /** Numbers a frame that [writeVideoHeader] made. */
+    fun setVideoSeq(frame: ByteArray, seq: Int) = writeU16Le(frame, 2, seq)
+
+    /** Writes the header into the first [VIDEO_HEADER_SIZE] bytes of [frame], in front of a picture that is there already. */
+    fun writeVideoHeader(frame: ByteArray, flags: Int, seq: Int, timestampUs: Long, width: Int, height: Int) {
+        frame[0] = TYPE_VIDEO.toByte()
+        frame[1] = (flags and 0xFF).toByte()
+        writeU16Le(frame, 2, seq)
+        writeU64Le(frame, 4, timestampUs)
+        writeU16Le(frame, 12, width)
+        writeU16Le(frame, 14, height)
+    }
+
     /**
      * Encodes a 16-byte video frame header + Annex-B H.264 NALU payload.
      * Layout:
@@ -262,12 +275,7 @@ object WireFormat {
             "Invalid payload slice offset=$payloadOffset length=$payloadLength size=${payload.size}"
         }
         val out = ByteArray(VIDEO_HEADER_SIZE + payloadLength)
-        out[0] = TYPE_VIDEO.toByte()
-        out[1] = (flags and 0xFF).toByte()
-        writeU16Le(out, 2, seq)
-        writeU64Le(out, 4, timestampUs)
-        writeU16Le(out, 12, width)
-        writeU16Le(out, 14, height)
+        writeVideoHeader(out, flags, seq, timestampUs, width, height)
         if (payloadLength > 0) {
             System.arraycopy(payload, payloadOffset, out, VIDEO_HEADER_SIZE, payloadLength)
         }
