@@ -34,6 +34,8 @@ class WebSocketHub(
     private var active: Session? = null
 
     fun sendVideo(frame: ByteArray, isKeyframe: Boolean): Boolean = current()?.offerVideo(frame, isKeyframe) ?: false
+    fun sendVideoSlice(buffer: ByteArray, offset: Int, length: Int, isKeyframe: Boolean): Boolean =
+        sendVideo(buffer.copyOfRange(offset, offset + length), isKeyframe)
     fun sendAudio(frame: ByteArray): Boolean = current()?.offer(frame, isAudio = true) ?: false
     fun sendControl(jsonUtf8: ByteArray): Boolean = current()?.offer(jsonUtf8, isAudio = false) ?: false
 

@@ -29,6 +29,13 @@ class WebTransportBridge(
 
         fun stop(handle: Long)
         fun sendVideo(handle: Long, frameBytes: ByteArray, isKeyframe: Boolean): Boolean
+        fun sendVideoSlice(
+            handle: Long,
+            buffer: ByteArray,
+            offset: Int,
+            length: Int,
+            isKeyframe: Boolean,
+        ): Boolean = sendVideo(handle, buffer.copyOfRange(offset, offset + length), isKeyframe)
         fun sendAudio(handle: Long, frameBytes: ByteArray): Boolean
         fun sendControl(handle: Long, jsonUtf8: ByteArray): Boolean
         fun getCertInfoJson(secret: String, virtualIp: String): String
@@ -45,6 +52,13 @@ class WebTransportBridge(
 
     external fun nativeStop(handle: Long)
     external fun nativeSendVideo(handle: Long, frameBytes: ByteArray, isKeyframe: Boolean): Boolean
+    external fun nativeSendVideoSlice(
+        handle: Long,
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+        isKeyframe: Boolean,
+    ): Boolean
     external fun nativeSendAudio(handle: Long, frameBytes: ByteArray): Boolean
     external fun nativeSendControl(handle: Long, jsonUtf8: ByteArray): Boolean
     external fun nativeGetCertInfoJson(secret: String, virtualIp: String): String
@@ -103,6 +117,32 @@ class WebTransportBridge(
         }
     }
 
+    /**
+     * Zero-copy slice send: passes a reusable [buffer] slice directly to JNI without allocating a frame ByteArray.
+     * Gracefully falls back to [sendVideo] if an older native library without `nativeSendVideoSlice` is loaded.
+     */
+    fun sendVideoSlice(
+        handle: Long,
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+        isKeyframe: Boolean,
+    ): Boolean {
+        if (handle == 0L) return false
+        if (backend != null) {
+            return backend.sendVideoSlice(handle, buffer, offset, length, isKeyframe)
+        }
+        if (!isNativeLoaded) return false
+        if (sliceEntryAvailable) {
+            try {
+                return nativeSendVideoSlice(handle, buffer, offset, length, isKeyframe)
+            } catch (_: UnsatisfiedLinkError) {
+                sliceEntryAvailable = false
+            }
+        }
+        return sendVideo(handle, buffer.copyOfRange(offset, offset + length), isKeyframe)
+    }
+
     fun sendAudio(handle: Long, frameBytes: ByteArray): Boolean {
         if (handle == 0L) return false
         if (backend != null) {
@@ -159,6 +199,9 @@ class WebTransportBridge(
         @Volatile
         var nativeLoadError: String? = null
             private set
+
+        @Volatile
+        private var sliceEntryAvailable: Boolean = true
 
         init {
             try {

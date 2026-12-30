@@ -234,8 +234,30 @@ object WireFormat {
         data class Unknown(val type: String, val raw: JsonObject) : ControlMessage()
     }
 
-    /** Reads the sequence number from a frame made by [encodeVideoFrame]. */
-    fun videoSeq(frame: ByteArray): Int = (frame[2].toInt() and 0xFF) or ((frame[3].toInt() and 0xFF) shl 8)
+    /** Reads the sequence number from a frame made by [encodeVideoFrame] or [writeVideoHeader]. */
+    fun videoSeq(frame: ByteArray, offset: Int = 0): Int =
+        (frame[offset + 2].toInt() and 0xFF) or ((frame[offset + 3].toInt() and 0xFF) shl 8)
+
+    /**
+     * Writes the 16-byte video frame header directly into [out] at [offset] with zero allocations.
+     * Callers with pre-reserved headroom before an Annex-B payload can frame in-place.
+     */
+    fun writeVideoHeader(
+        out: ByteArray,
+        offset: Int,
+        flags: Int,
+        seq: Int,
+        timestampUs: Long,
+        width: Int,
+        height: Int,
+    ) {
+        out[offset] = TYPE_VIDEO.toByte()
+        out[offset + 1] = (flags and 0xFF).toByte()
+        writeU16Le(out, offset + 2, seq)
+        writeU64Le(out, offset + 4, timestampUs)
+        writeU16Le(out, offset + 12, width)
+        writeU16Le(out, offset + 14, height)
+    }
 
     /**
      * Encodes a 16-byte video frame header + Annex-B H.264 NALU payload.

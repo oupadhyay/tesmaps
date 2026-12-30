@@ -34,6 +34,20 @@ class AapSession(
         /** One Annex-B access unit. A keyframe always starts with SPS and PPS. */
         fun onVideo(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean)
 
+        /**
+         * Zero-copy video delivery with at least [WireFormat.VIDEO_HEADER_SIZE] bytes of writable headroom
+         * immediately before [payloadOffset]. The buffer is only valid during this call; default delegates to [onVideo].
+         */
+        fun onVideoBuffer(
+            buffer: ByteArray,
+            payloadOffset: Int,
+            payloadLength: Int,
+            timestampUs: Long,
+            isKeyframe: Boolean,
+        ) {
+            onVideo(buffer.copyOfRange(payloadOffset, payloadOffset + payloadLength), timestampUs, isKeyframe)
+        }
+
         /** Called on the send thread with the time since [sendTouch]. */
         fun onTouchSent(delayMs: Double) {}
 
