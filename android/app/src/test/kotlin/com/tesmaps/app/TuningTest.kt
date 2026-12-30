@@ -18,4 +18,9 @@ class TuningTest {
         assertEquals(30, Tuning(heatCap = true).maxFps(heatRuleFps = 30))
         assertEquals(20, Tuning(heatCap = true, fpsLimit = 20).maxFps(heatRuleFps = 30))
     }
+
+    @Test
+    fun androidAutoIsTriedAgainSoonAndThenLessOften() {
+        assertEquals(listOf(1_000L, 1_000L, 2_000L, 5_000L, 5_000L), (0..4).map(AndroidAutoSource::retryDelayMs))
+    }
 }

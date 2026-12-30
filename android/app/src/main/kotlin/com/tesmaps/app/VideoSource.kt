@@ -71,15 +71,17 @@ class AndroidAutoSource(
     private fun run(identity: HeadUnitIdentity) {
         // Android Auto serves one head unit at a time, so let an earlier source say goodbye first.
         synchronized(turn) {
+            var failures = 0
             while (stopped.count > 0) {
-                if (!runSession(identity)) return
-                stopped.await(RETRY_MS, TimeUnit.MILLISECONDS)
+                val worked = runSession(identity) ?: return
+                failures = if (worked) 0 else failures + 1
+                stopped.await(retryDelayMs(failures), TimeUnit.MILLISECONDS)
             }
         }
     }
 
-    /** Returns false if the session must not be retried. */
-    private fun runSession(identity: HeadUnitIdentity): Boolean {
+    /** Returns whether the session brought video, or null if it must not be retried. */
+    private fun runSession(identity: HeadUnitIdentity): Boolean? {
         val ended = CountDownLatch(1)
         var retry = true
         var videoSeen = false
@@ -134,7 +136,7 @@ class AndroidAutoSource(
         if (stopped.count == 0L) current.stop() // stop() came before the session was published.
         ended.await()
         session = null
-        return retry
+        return if (retry) videoSeen else null
     }
 
     override fun stop() {
@@ -160,8 +162,17 @@ class AndroidAutoSource(
         session?.setNightMode(night)
     }
 
-    private companion object {
-        const val RETRY_MS = 5_000L
-        val turn = Any()
+    internal companion object {
+        private val turn = Any()
+
+        /**
+         * Android Auto often refuses the first session after another one for about a second. Later tries mean that its
+         * head unit server is off, which only the user can change.
+         */
+        fun retryDelayMs(failures: Int): Long = when (failures) {
+            0, 1 -> 1_000L
+            2 -> 2_000L
+            else -> 5_000L
+        }
     }
 }

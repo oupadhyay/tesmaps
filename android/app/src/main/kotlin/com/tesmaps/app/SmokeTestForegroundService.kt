@@ -622,9 +622,15 @@ class SmokeTestForegroundService : Service() {
         stopSelf()
     }
 
-    /** Runs apart from the caller, which is the thread that reads the car's messages. */
+    /**
+     * Runs apart from the caller, which is the thread that reads the car's messages.
+     *
+     * The page sends its resolution and shape within 0.1 s, and that starts the stream. Starting before it with other
+     * values cost a restart, which Android Auto answered with a refusal and 5 s more without a picture.
+     */
     private fun startStreamForCar() {
         serviceScope.launch {
+            if (encoder == null) delay(PAGE_CONFIG_WAIT_MS)
             synchronized(encoderLock) {
                 if (!serverRunning.get() || !clientConnected.get()) return@launch
                 acquireWifiLock()
@@ -827,7 +833,9 @@ class SmokeTestForegroundService : Service() {
                     encoder?.requestIdr()
                     return@synchronized
                 }
+                val firstStart = encoder == null
                 startVideoEncoderLocked(preset)
+                if (firstStart) return@synchronized // With the page's own choice, so there is nothing to tell it.
                 sendControlMessage(
                     WireFormat.ControlMessage.Config(
                         width = preset.width,
@@ -1363,6 +1371,8 @@ class SmokeTestForegroundService : Service() {
         private const val CHANNEL_ID = "tesmaps_smoke_channel"
         private const val NOTIFICATION_ID = 4433
         private const val DROP_IDR_INTERVAL_MS = 500L
+        /** A page that is too old to send its choice gets the last one after this. */
+        private const val PAGE_CONFIG_WAIT_MS = 500L
         private const val WT_BIND_IP = "0.0.0.0"
         const val WT_PORT = 4433
 
