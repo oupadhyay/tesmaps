@@ -39,6 +39,7 @@ data class SmokeTestUiState(
     val videoPreset: VideoPreset = VideoPreset.DEFAULT,
     val transportMode: TransportMode = TransportMode.WEBTRANSPORT,
     val videoSource: VideoSourceKind = VideoSourceKind.TEST_PATTERN,
+    val flowControl: Boolean = true,
     val hfpPaddingMs: Int = HfpScoAudioManager.DEFAULT_PADDING_MS,
     val isServerRunning: Boolean = false,
     val isNativeLibraryLoaded: Boolean = WebTransportBridge.isNativeLoaded,
@@ -86,6 +87,9 @@ object TesmapsRuntime {
     @Volatile
     private var telemetryRecorder: TelemetryRecorder? = null
 
+    private val _tuning = MutableStateFlow(Tuning())
+    val tuning: StateFlow<Tuning> = _tuning.asStateFlow()
+
     private val initLock = Any()
 
     const val WEB_PORT = 8443
@@ -104,6 +108,7 @@ object TesmapsRuntime {
             if (pairingStore == null) {
                 val store = PairingStore(context)
                 pairingStore = store
+                _tuning.value = store.getTuning()
                 val code = store.getOrCreatePairingCode()
                 val ip = store.getVirtualIpPreset()
                 val video = store.getVideoPreset()
@@ -120,6 +125,7 @@ object TesmapsRuntime {
                         videoPreset = video,
                         transportMode = store.getTransportMode(),
                         videoSource = store.getVideoSource(),
+                        flowControl = _tuning.value.flowControl,
                         hfpPaddingMs = pad,
                         isNativeLibraryLoaded = WebTransportBridge.isNativeLoaded,
                         certSummary = queryCertSummary(code, resolvedIp),
@@ -144,6 +150,13 @@ object TesmapsRuntime {
     fun telemetry(context: Context): TelemetryRecorder {
         ensureInitialized(context)
         return telemetryRecorder!!
+    }
+
+    fun setTuning(context: Context, tuning: Tuning) {
+        store(context).setTuning(tuning)
+        _tuning.value = tuning
+        updateState { it.copy(flowControl = tuning.flowControl) }
+        telemetry(context).recordEvent("tuning", tuning.toString())
     }
 
     fun updateState(transform: (SmokeTestUiState) -> SmokeTestUiState) {

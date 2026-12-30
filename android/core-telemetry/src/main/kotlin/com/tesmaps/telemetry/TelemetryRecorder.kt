@@ -2,11 +2,15 @@ package com.tesmaps.telemetry
 
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Debug
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineScope
@@ -25,7 +29,7 @@ import kotlinx.serialization.json.put
 import java.io.File
 
 /**
- * Samples [TelemetryCounters] and Android OS health metrics every 5 s, and memory once a minute, into a
+ * Samples [TelemetryCounters] and Android OS health metrics every 5 s, and the costly ones less often, into a
  * [SessionLog] in `getExternalFilesDir("telemetry")`. Nothing leaves the phone unless the user shares the file.
  */
 class TelemetryRecorder(
@@ -54,6 +58,18 @@ class TelemetryRecorder(
     @Volatile
     private var sessionStartElapsedMs: Long = SystemClock.elapsedRealtime()
 
+    init {
+        val next = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            // The lines before a crash say the most. The time limit keeps a stuck disk from hiding the crash itself.
+            runCatching {
+                recordEvent("crash", "${error.javaClass.simpleName} in ${thread.name}")
+                log.flush(CRASH_FLUSH_MS)
+            }
+            next?.uncaughtException(thread, error)
+        }
+    }
+
     fun start() {
         if (samplerJob?.isActive == true) return
         sessionStartElapsedMs = SystemClock.elapsedRealtime()
@@ -65,6 +81,11 @@ class TelemetryRecorder(
             var prevSent = counters.videoFramesSent.get()
             var prevVideoBytes = counters.videoBytesSent.get()
             var prevSampleTimeMs = SystemClock.elapsedRealtime()
+            var prevCpuMs = Process.getElapsedCpuTime()
+            var prevAllocated = javaAllocatedBytes()
+            val threads = ThreadCpu(msPerTick = 1000.0 / Os.sysconf(OsConstants._SC_CLK_TCK).coerceAtLeast(1))
+            threads.sinceLastCall()
+            var threadsAtMs = prevSampleTimeMs
 
             while (isActive) {
                 delay(SAMPLE_INTERVAL_MS)
@@ -86,14 +107,30 @@ class TelemetryRecorder(
                 prevSent = curSent
                 prevVideoBytes = curVideoBytes
 
+                val cpuMs = Process.getElapsedCpuTime()
+                val allocated = javaAllocatedBytes()
+
                 val sample = collectSample(
                     encFps = encFps,
                     sentFps = sentFps,
                     bitrateKbps = bitrateKbps,
                     uptimeSec = (nowElapsed - sessionStartElapsedMs) / 1000L,
+                    cpuMsPerSec = (cpuMs - prevCpuMs) / elapsedSec,
+                    allocKbPerSec = ((allocated - prevAllocated) / 1024 / elapsedSec).toInt(),
                 )
+                prevCpuMs = cpuMs
+                prevAllocated = allocated
                 _latestSample.value = sample
                 log.append(sample.toJson())
+
+                if (nowElapsed - threadsAtMs >= THREADS_INTERVAL_MS) {
+                    val seconds = (nowElapsed - threadsAtMs) / 1000.0
+                    threadsAtMs = nowElapsed
+                    val used = threads.sinceLastCall()
+                    log.append(TelemetryJson.event("cpu_threads", data = buildJsonObject {
+                        used.forEach { (name, ms) -> put(name, round2(ms / seconds)) }
+                    }))
+                }
             }
         }
     }
@@ -109,11 +146,12 @@ class TelemetryRecorder(
         if (rttMs != null) {
             counters.setBrowserRttMs(rttMs)
         }
-        recordEvent("browser_telemetry", data = snapshot)
+        log.append(TelemetryJson.event("browser_telemetry", data = snapshot))
     }
 
+    /** For things that happen now and then. Goes to the disk at once, together with the routine lines before it. */
     fun recordEvent(event: String, detail: String? = null, data: JsonObject? = null) {
-        log.append(TelemetryJson.event(event, detail, data))
+        log.append(TelemetryJson.event(event, detail, data), urgent = true)
     }
 
     /**
@@ -138,17 +176,21 @@ class TelemetryRecorder(
         sentFps: Int,
         bitrateKbps: Int,
         uptimeSec: Long,
+        cpuMsPerSec: Double,
+        allocKbPerSec: Int,
     ): TelemetrySample {
         val rt = Runtime.getRuntime()
         val jvmUsedMb = (rt.totalMemory() - rt.freeMemory()) / BYTES_PER_MB
         val jvmMaxMb = rt.maxMemory() / BYTES_PER_MB
-        val memory = currentMemory()
+        val slow = slowValues()
 
-        val batteryPct = batteryManager
-            ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-            ?.takeIf { it in 0..100 }
-            ?: -1
-        val batteryCharging = batteryManager?.isCharging ?: false
+        // Android keeps the last battery report, so this one question answers four.
+        val battery = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val batteryScale = battery?.getIntExtra(BatteryManager.EXTRA_SCALE, 100)?.coerceAtLeast(1) ?: 100
+        val batteryPct = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)?.takeIf { it >= 0 }?.let { it * 100 / batteryScale } ?: -1
+        val batteryCharging = battery?.getIntExtra(BatteryManager.EXTRA_STATUS, 0) == BatteryManager.BATTERY_STATUS_CHARGING
+        val batteryCurrentUa = batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+            ?.takeIf { it != Int.MIN_VALUE && it != 0 }
         val screenOn = powerManager?.isInteractive ?: true
         val dozeMode = powerManager?.isDeviceIdleMode ?: false
 
@@ -157,9 +199,9 @@ class TelemetryRecorder(
             uptimeSec = uptimeSec,
             jvmHeapUsedMb = round2(jvmUsedMb),
             jvmHeapMaxMb = round2(jvmMaxMb),
-            nativeHeapMb = round2(memory.nativeHeapMb),
-            pssMb = round2(memory.pssMb),
-            rssMb = round2(memory.rssMb),
+            nativeHeapMb = round2(slow.nativeHeapMb),
+            pssMb = round2(slow.pssMb),
+            rssMb = round2(slow.rssMb),
             videoEncodedFps = encFps,
             videoSentFps = sentFps,
             videoFramesDroppedTotal = counters.videoFramesDropped.get(),
@@ -190,28 +232,50 @@ class TelemetryRecorder(
             touchDelayMs = counters.touchDelays.drain(),
             thermalStatus = counters.thermalStatus.get().toInt(),
             link = counters.link.get(),
-            phoneWifiBand = phoneWifiBand(),
+            phoneWifiBand = slow.phoneWifiBand,
+            thermalHeadroom = counters.thermalHeadroom.get().takeUnless { it.isNaN() }?.let { round2(it.toDouble()) },
+            batteryCurrentMa = batteryCurrentUa?.let { it / 1000 },
+            batteryVoltageMv = battery?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)?.takeIf { it > 0 },
+            batteryTempC = battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)?.takeIf { it != 0 }?.let { it / 10.0 },
+            cpuMsPerSec = round2(cpuMsPerSec),
+            javaAllocKbPerSec = allocKbPerSec,
+            flowControl = counters.flowControl.get() != 0L,
+            videoInFlight = counters.videoInFlight.get().toInt(),
+            videoDeliveryMs = counters.videoDelivery.drain(),
+            flowStallsTotal = counters.flowStalls.get(),
+            videoRestartsTotal = counters.videoRestarts.get(),
+            maxFps = counters.maxFps.get().toInt(),
+            heatRuleFps = counters.heatRuleFps.get().toInt(),
         )
     }
 
-    private class Memory(val atElapsedMs: Long, val nativeHeapMb: Double, val pssMb: Double, val rssMb: Double)
+    private fun javaAllocatedBytes(): Long = Debug.getRuntimeStat("art.gc.bytes-allocated")?.toLongOrNull() ?: 0L
+
+    private class SlowValues(
+        val atElapsedMs: Long,
+        val nativeHeapMb: Double,
+        val pssMb: Double,
+        val rssMb: Double,
+        val phoneWifiBand: String?,
+    )
 
     @Volatile
-    private var lastMemory: Memory? = null
+    private var lastSlowValues: SlowValues? = null
 
     /** Android walks every memory mapping of the process to count this, so repeat the last value for a while. */
-    private fun currentMemory(): Memory {
+    private fun slowValues(): SlowValues {
         val now = SystemClock.elapsedRealtime()
-        lastMemory?.takeIf { now - it.atElapsedMs < MEMORY_INTERVAL_MS }?.let { return it }
+        lastSlowValues?.takeIf { now - it.atElapsedMs < SLOW_INTERVAL_MS }?.let { return it }
         val memInfo = Debug.MemoryInfo()
         Debug.getMemoryInfo(memInfo)
         val pssMb = memInfo.totalPss / 1024.0
-        return Memory(
+        return SlowValues(
             atElapsedMs = now,
             nativeHeapMb = Debug.getNativeHeapAllocatedSize() / BYTES_PER_MB,
             pssMb = pssMb,
             rssMb = readProcessRssMb(fallbackMb = pssMb),
-        ).also { lastMemory = it }
+            phoneWifiBand = phoneWifiBand(),
+        ).also { lastSlowValues = it }
     }
 
     private fun readProcessRssMb(fallbackMb: Double): Double {
@@ -251,7 +315,9 @@ class TelemetryRecorder(
     companion object {
         private const val TAG = "TelemetryRecorder"
         private const val SAMPLE_INTERVAL_MS = 5_000L
-        private const val MEMORY_INTERVAL_MS = 60_000L
+        private const val SLOW_INTERVAL_MS = 300_000L
+        private const val THREADS_INTERVAL_MS = 60_000L
+        private const val CRASH_FLUSH_MS = 1_000L
         private const val BYTES_PER_MB = 1024.0 * 1024.0
     }
 }

@@ -19,6 +19,9 @@ enum class VideoSourceKind(val id: String, val label: String) {
     }
 }
 
+/** Takes each new wire frame, on the producer's thread. The producer gets every frame back through [VideoCredits]. */
+typealias WireFrameSink = (wireFrame: ByteArray, isKeyframe: Boolean, producer: VideoProducer) -> Unit
+
 /** Produces encoded wire frames for the browser and takes its touches. */
 interface VideoSource {
     fun start(): Boolean
@@ -26,9 +29,6 @@ interface VideoSource {
     fun requestIdr()
     fun onTouch(event: WireFormat.TouchEvent)
     fun setNightMode(night: Boolean) {}
-
-    /** [frames] frames from this source left the phone, or never will. The source may hold back new ones until then. */
-    fun onVideoDelivered(frames: Int) {}
 
     /** The most frames per second worth making now. Takes effect without a restart of the stream. */
     fun setMaxFps(fps: Int) {}
@@ -42,7 +42,7 @@ class AndroidAutoSource(
     private val identityDir: File,
     private val config: AapVideoConfig,
     private val microphone: AapMicrophone,
-    private val onEncodedWireFrame: (wireFrame: ByteArray, isKeyframe: Boolean) -> Unit,
+    private val onEncodedWireFrame: WireFrameSink,
     private val onStatus: (message: String, health: StageHealth) -> Unit,
     private val onTouchSent: (delayMs: Double) -> Unit,
     @Volatile private var night: Boolean,
@@ -71,18 +71,21 @@ class AndroidAutoSource(
     private fun run(identity: HeadUnitIdentity) {
         // Android Auto serves one head unit at a time, so let an earlier source say goodbye first.
         synchronized(turn) {
+            var failures = 0
             while (stopped.count > 0) {
-                if (!runSession(identity)) return
-                stopped.await(RETRY_MS, TimeUnit.MILLISECONDS)
+                val worked = runSession(identity) ?: return
+                failures = if (worked) 0 else failures + 1
+                stopped.await(retryDelayMs(failures), TimeUnit.MILLISECONDS)
             }
         }
     }
 
-    /** Returns false if the session must not be retried. */
-    private fun runSession(identity: HeadUnitIdentity): Boolean {
+    /** Returns whether the session brought video, or null if it must not be retried. */
+    private fun runSession(identity: HeadUnitIdentity): Boolean? {
         val ended = CountDownLatch(1)
         var retry = true
         var videoSeen = false
+        lateinit var producer: VideoProducer
         val current = AapSession(
             identity,
             config,
@@ -92,6 +95,8 @@ class AndroidAutoSource(
                 }
 
                 override fun onVideo(annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean) {
+                    // The goodbye takes a moment. The page may already get frames from the next source.
+                    if (stopped.count == 0L) return producer.onVideoDelivered(1)
                     if (!videoSeen) {
                         videoSeen = true
                         onStatus("Android Auto is streaming", StageHealth.OK)
@@ -105,7 +110,7 @@ class AndroidAutoSource(
                         height = config.height,
                         payload = annexB,
                     )
-                    onEncodedWireFrame(frame, isKeyframe)
+                    onEncodedWireFrame(frame, isKeyframe, producer)
                 }
 
                 override fun onTouchSent(delayMs: Double) = this@AndroidAutoSource.onTouchSent(delayMs)
@@ -122,6 +127,8 @@ class AndroidAutoSource(
             microphone = microphone,
             nightMode = night,
         )
+        // For each session, so that a restarted one gets no credit for frames of the last.
+        producer = VideoProducer(current::onVideoDelivered)
         session = current
         current.setMaxFps(maxFps)
         current.setNightMode(night) // It may have changed before the session was published.
@@ -129,7 +136,7 @@ class AndroidAutoSource(
         if (stopped.count == 0L) current.stop() // stop() came before the session was published.
         ended.await()
         session = null
-        return retry
+        return if (retry) videoSeen else null
     }
 
     override fun stop() {
@@ -145,10 +152,6 @@ class AndroidAutoSource(
         session?.sendTouch(event)
     }
 
-    override fun onVideoDelivered(frames: Int) {
-        session?.onVideoDelivered(frames)
-    }
-
     override fun setMaxFps(fps: Int) {
         maxFps = fps
         session?.setMaxFps(fps)
@@ -159,8 +162,17 @@ class AndroidAutoSource(
         session?.setNightMode(night)
     }
 
-    private companion object {
-        const val RETRY_MS = 5_000L
-        val turn = Any()
+    internal companion object {
+        private val turn = Any()
+
+        /**
+         * Android Auto often refuses the first session after another one for about a second. Later tries mean that its
+         * head unit server is off, which only the user can change.
+         */
+        fun retryDelayMs(failures: Int): Long = when (failures) {
+            0, 1 -> 1_000L
+            2 -> 2_000L
+            else -> 5_000L
+        }
     }
 }
