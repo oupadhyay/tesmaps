@@ -231,6 +231,23 @@ def describe(unit, name, begin, end):
             f"{sum(f[2] for f in got) * 8 / 1e6 / (end - begin):.1f}"]
 
 
+def by_size(unit):
+    """
+    Android Auto writes a frame above 16 KB in several pieces. If it waits for TCP's acknowledgement before the last one,
+    large frames come late and small ones do not. Over adb, that acknowledgement is adbd's on the phone, so this shows
+    the stall. It cannot switch it off: only the app sets TCP_QUICKACK.
+    """
+    # Against the quickest frame of the same two seconds, because the clocks of phone and Mac drift apart.
+    quickest = {}
+    for at, ts, _, _ in unit.normal:
+        quickest[int(at / 2)] = min(quickest.get(int(at / 2), 1e18), at - ts)
+    rows = []
+    for name, low, high in (("up to 15 KB", 0, 15_000), ("above 17 KB", 17_000, 10**9)):
+        late = [(at - ts - quickest[int(at / 2)]) * 1000 for at, ts, size, _ in unit.normal if low <= size < high]
+        rows.append([name, len(late), *(f"{percentile(late, p):.1f}" for p in (.5, .95, .99))])
+    phone.table(rows, ["frames, normal ACKs", "count", "late p50", "late p95", "late p99"])
+
+
 HEAD = ["step", "fps", "gap p50", "gap p95", "gap max", "jump in its clock", "age p50", "age max", "keyframes", "Mbit/s"]
 
 
@@ -259,7 +276,9 @@ def run(unit, args):
     time.sleep(5)  # Android Auto starts slowly.
     calm = unit.frames[-120:]
     unit.offset = min((at - ts for at, ts, _, _ in calm), default=0)
+    first = len(unit.frames)
     rows = [step(unit, "calm", 5)]
+    unit.normal = unit.frames[first:]
     if args.plan == "hold":
         for seconds in args.seconds or [1, 5, 15]:
             unit.set_mode("hold")
@@ -285,7 +304,9 @@ def run(unit, args):
             time.sleep(2)
             rows.append(step(unit, f"ACK at {fps:g} per s", (args.seconds or [60 if args.power else 20])[0], args.power))
     else:
+        first = len(unit.frames)
         rows.append(step(unit, "steady", (args.seconds or [60])[0], args.power))
+        unit.normal += unit.frames[first:]
     return rows
 
 
@@ -320,6 +341,8 @@ def main():
         if rows:
             print("\nTimes in ms. 'Age' is against the fastest frame of the calm time: 0 means fresh.")
             phone.table(rows, HEAD)
+            print()
+            by_size(unit)
         print(f"saved {path}")
 
 

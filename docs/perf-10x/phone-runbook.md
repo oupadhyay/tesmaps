@@ -16,6 +16,26 @@ ended without a goodbye. To free it, stop and start the server in Android Auto.
 | Android Auto | 18.3.665024 |
 | Idle, screen in screensaver, charging | 1.2 W over all rails, 0.3 W of it Wi-Fi, in one window of 7.5 s |
 
+## All of it with one command
+
+```bash
+bash tools/perf/all.sh                       # the build that is on the phone: about 45 min
+bash tools/perf/all.sh <signed APK>          # the same, then installs this build and measures it: about 85 min more
+```
+
+It runs the steps below in this order, goes on after an error, and writes `.perf/all/<time>/summary.md` as it goes.
+Giving the APK is the go-ahead to install it. The script refuses an APK with another key and first keeps a copy of the
+installed one. Where a person is needed it prints a line that starts with `>>> PERSON NEEDED` and looks every 5 s whether
+it is done. If Android names something in another way than expected, press Enter or `touch .perf/go` to go on.
+
+**What the person does:**
+
+1. Plug the phone in, unlock it, and right away: Android Auto settings > ⋮ > **Start head unit server**. tesmaps stays stopped.
+2. When asked (after about 25 min): open tesmaps, tap **Start streaming**.
+3. When asked, after the install: open tesmaps, tap **Start streaming** again.
+
+Perhaps also one `sudo route` command on the Mac, if it does not reach the app. The script prints it.
+
 ## Steps
 
 | # | Command | Time | Needs a person |
@@ -23,23 +43,47 @@ ended without a goodbye. To free it, stop and start the server in Android Auto.
 | 1 | `python3 tools/perf/phone.py` | 5 s | Accept USB debugging once |
 | 2 | `adb -d pull "$(adb -d shell pm path com.tesmaps.app \| tr -d '\r' \| sed 's/package://')" .perf/apk/installed.apk` | 5 s | No. This is the way back after an update |
 | 3 | `bash tools/perf/phone-logs.sh` | 10 s | No. Also shows drives since the last copy |
-| 4 | `python3 tools/perf/ab.py run idle idle` | 5 min | tesmaps stopped |
-| 5 | `python3 tools/perf/aa-window.py hold` | 1 min | **Android Auto > ⋮ > Start head unit server**; tesmaps stopped |
-| 6 | `python3 tools/perf/aa-window.py late` | 2 min | Same |
-| 7 | `python3 tools/perf/aa-window.py pace --power` | 6 min | Same. Leave the cable in |
-| 8 | `python3 tools/perf/aa-window.py steady --seconds 30 --version 6.1` | 1 min | Same. Then once more with `hold --seconds 1 --version 6.1` |
-| 9 | `python3 tools/perf/ab.py run wait` | 3 min | Tap **Start streaming** in tesmaps, source Android Auto |
-| 10 | `python3 tools/perf/ab.py run move still still move` | 12 min | Same. Base of all comparisons |
-| 11 | `bash tools/perf/native-bench.sh <old> <new> 5` | 6 min | No. Needs the arm64 benches of @native |
-| 12 | Install the new build, see [install.md](install.md) | 1 min | Go-ahead of the coordinator. Stop streaming first |
-| 13 | `python3 tools/perf/ab.py run move still still move` | 12 min | Tap **Start streaming**. Compare with step 10 |
-| 14 | `python3 tools/perf/ab.py run flow-off flow-on flow-on flow-off` | 12 min | No |
-| 15 | `python3 tools/perf/ab.py outage flow-off flow-on` | 4 min | No |
-| 16 | `python3 tools/perf/ab.py run fps60 fps30 fps30 fps60` | 12 min | No |
-| 17 | `python3 tools/perf/ab.py run hint-off hint-on hint-efficient hint-efficient hint-on hint-off` | 18 min | No |
-| 18 | `adb -d shell am broadcast -n com.tesmaps.app/.DebugTuningReceiver --es flow on --es cap off --es hint on --ei fps 0` | 1 s | No. **Puts the switches back**: they outlive a restart. Check the defaults with @service |
+| 4 | `sh android/core-aap/quickack/build.sh`, push `android/core-aap/build/ackdelay` to `/data/local/tmp`, run `ackdelay 300` | 3 min | No. Does this phone's own network code hold back frames above 16 KB, and do quick ACKs end it? |
+| 5 | `bash tools/perf/native-bench.sh ../px-native/native/out/bench/bench-base ../px-native/native/out/bench/bench-new 5 --radio clean --seconds 20` | 5 min | No |
+| 6 | `python3 tools/perf/ab.py run idle` | 3 min | tesmaps stopped |
+| 7 | `python3 tools/perf/aa-window.py hold` | 1 min | Head unit server started, tesmaps stopped |
+| 8 | `python3 tools/perf/aa-window.py late` | 2 min | Same |
+| 9 | `python3 tools/perf/aa-window.py steady --seconds 60` | 1 min | Same. Do frames above 16 KB come late from Android Auto itself? |
+| 10 | `python3 tools/perf/aa-window.py pace --power` | 6 min | Same. Leave the cable in |
+| 11 | `python3 tools/perf/aa-window.py hold --seconds 1 3 --version 6.1` | 1 min | Same |
+| 12 | `python3 tools/perf/ab.py run wait move still still move` | 15 min | **Start streaming**, source Android Auto. Base of all comparisons |
+| 13 | Install the new build, see [install.md](install.md) | 1 min | Go-ahead of the coordinator |
+| 14 | `python3 tools/perf/ab.py run quickack-off quickack-on quickack-on quickack-off` | 12 min | **Start streaming**. The first thing to know about the new build |
+| 15 | `python3 tools/perf/ab.py run move still still move` | 12 min | No. Compare with step 12 |
+| 16 | `python3 tools/perf/ab.py run flow-off flow-on flow-on flow-off` | 12 min | No |
+| 17 | `python3 tools/perf/ab.py outage flow-off flow-on` | 4 min | No |
+| 18 | `python3 tools/perf/ab.py run fps60 fps30 fps30 fps60` | 12 min | No |
+| 19 | `python3 tools/perf/ab.py run hint-off hint-on hint-efficient hint-efficient hint-on hint-off` | 18 min | No |
+| 20 | `python3 tools/perf/ab.py reset` | 1 s | No. Puts back flow on, cap off, hint on, fps 0, quickack on |
 
-With little time: 1, 2, 5, 10, 12, 13, 14, 15. Step 5 decides the design, 10 and 13 are before and after.
+With little time: 1, 2, 4, 7, 12, 13, 14, 15, 17, 20. Step 7 decides about flow control, 12 and 15 are before and after.
+
+The app stores the switches, so they outlive a restart. Each `ab.py` run puts them back at its end, also after an error,
+unless the cable is out. So after an interrupted run: `ab.py reset`.
+
+## Quick ACKs: what each result means
+
+Android Auto writes a frame above 16 KB in several pieces. If its Nagle algorithm is on, the last piece waits until the
+phone's own network code has acknowledged the ones before, which it does up to 45 ms late. Look at `source gap p95 ms`
+and `source gap max ms` in step 14. They come from the app's own samples, before any radio.
+
+| Step 4 | Step 9: frames above 17 KB | Step 14: source gap p95 | Then |
+|---|---|---|---|
+| Slow without quick ACKs | Late, the small ones not | About 57 -> 20 ms | Android Auto waits for ACKs. Quick ACKs stay on |
+| Slow without quick ACKs | Not late | No change | Android Auto has switched Nagle off. Quick ACKs only cost: switch them off |
+| Not slow | - | - | This phone's network code differs from the emulator's |
+
+The picture must be large enough: with 1080p and a moving map, `Mbit/s` should be above 8, which is 17 KB per frame.
+
+**aa-window.py can show this wait, but not end it.** Over `adb forward`, Android Auto's TCP partner is not the Mac but
+`adbd` on the phone. So its data takes the same way through the phone's network code as to the app, and `adbd` sets no quick
+ACKs, as the app before 0.5.0. Its last table compares small and large frames. That tells about Android Auto before anything is
+installed. Only the app can show the cure.
 
 ## Reading power
 
@@ -57,14 +101,16 @@ With little time: 1, 2, 5, 10, 12, 13, 14, 15. Step 5 decides the design, 10 and
 
 ## A fair comparison
 
+- `ab.py` sets one switch and all others to their defaults, so two states never differ by more than one thing.
 - Order ABBA, so that slow warming hits both sides. `±` in the table is half the distance between two runs of the same
   state. A smaller change than that is noise.
-- Each step waits until the skin is within 1 °C of the first step's start and the thermal status is 0, at most 8 minutes.
+- Each step waits until the skin is within 1 °C of the first step's start and the thermal status is 0, at most 6 minutes: tesmaps stops
+  by itself after 10 minutes without a car.
 - 45 s to warm up, then 90 s of measuring. At 4 samples a second the ends of the window are off by at most 0.3%.
 - On the cable the phone never sleeps deeply, so `idle` here is more than in a pocket. It is only there to subtract.
 - Screen off, as on most of a drive (5 to 18% of the time on in three of the four drives).
-- Old against new build cannot be ABBA without installing four times. Use steps 10 and 13 on the same evening, and
-  repeat 10 with the old APK if the result is close.
+- Old against new build cannot be ABBA without installing four times. Use steps 12 and 15 on the same evening, and
+  repeat 12 with the old APK if the result is close.
 
 ## How the map moves without driving
 

@@ -22,11 +22,14 @@ adb -d shell "$pin true" </dev/null >/dev/null 2>&1 || { pin=""; echo "! cannot 
 out="$(cd "$(dirname "$0")/../.." && pwd)/.perf/native"
 mkdir -p "$out"
 file="$out/$(date +%Y%m%d-%H%M%S).jsonl"
+# UDP send calls of the whole phone so far. One call that Android splits into many packets (GSO) counts once.
+sends() { adb -d shell "awk '/^Udp:/ && \$2 ~ /[0-9]/ { print \$5 }' /proc/net/snmp" </dev/null 2>/dev/null | tr -dc '0-9' | sed 's/^$/0/' | grep . || echo 0; }
 for round in $(seq "$rounds"); do
   [ $((round % 2)) = 1 ] && order="old new" || order="new old"
   for which in $order; do
+    sends="$(sends)"
     line="$(adb -d shell "cd $place && $pin ./$which run $* --seed $round" </dev/null | tail -1)"
-    echo "{\"which\":\"$which\",\"round\":$round,\"r\":$line}" >> "$file"
+    echo "{\"which\":\"$which\",\"round\":$round,\"sends\":$(($(sends) - sends)),\"r\":$line}" >> "$file"
     printf .
   done
 done
@@ -35,8 +38,13 @@ adb -d shell rm -r $place
 python3 - "$file" <<'PY'
 import json, statistics, sys
 runs = [json.loads(line) for line in open(sys.argv[1])]
+for run in runs:
+    # Relay and client run on the phone too and send each packet by itself, so take theirs off.
+    r = run["r"]
+    if run["sends"] and r.get("made"):
+        r["sendsPerFrame"] = (run["sends"] - r["downPackets"] - 2 * r["upPackets"]) / r["made"]
 print(f"{'':16}{'old':>22}{'new':>22}  change")
-for key in ("cpuUsPerFrame", "ageP50", "ageP99", "staleP99", "restarts", "upPackets"):
+for key in ("cpuUsPerFrame", "sendsPerFrame", "ageP50", "ageP99", "staleP99", "restarts", "upPackets"):
     cells = []
     for which in ("old", "new"):
         cells.append([r["r"][key] for r in runs if r["which"] == which and r["r"].get(key) is not None])
