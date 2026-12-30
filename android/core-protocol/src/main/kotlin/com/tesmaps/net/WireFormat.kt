@@ -284,12 +284,7 @@ object WireFormat {
             "Invalid payload slice offset=$payloadOffset length=$payloadLength size=${payload.size}"
         }
         val out = ByteArray(VIDEO_HEADER_SIZE + payloadLength)
-        out[0] = TYPE_VIDEO.toByte()
-        out[1] = (flags and 0xFF).toByte()
-        writeU16Le(out, 2, seq)
-        writeU64Le(out, 4, timestampUs)
-        writeU16Le(out, 12, width)
-        writeU16Le(out, 14, height)
+        writeVideoHeader(out, 0, flags, seq, timestampUs, width, height)
         if (payloadLength > 0) {
             System.arraycopy(payload, payloadOffset, out, VIDEO_HEADER_SIZE, payloadLength)
         }
@@ -672,16 +667,24 @@ object WireFormat {
     }
 
     internal fun writeU64Le(buf: ByteArray, offset: Int, value: Long) {
-        for (i in 0 until 8) {
-            buf[offset + i] = ((value ushr (i * 8)) and 0xFFL).toByte()
-        }
+        buf[offset] = (value and 0xFFL).toByte()
+        buf[offset + 1] = ((value ushr 8) and 0xFFL).toByte()
+        buf[offset + 2] = ((value ushr 16) and 0xFFL).toByte()
+        buf[offset + 3] = ((value ushr 24) and 0xFFL).toByte()
+        buf[offset + 4] = ((value ushr 32) and 0xFFL).toByte()
+        buf[offset + 5] = ((value ushr 40) and 0xFFL).toByte()
+        buf[offset + 6] = ((value ushr 48) and 0xFFL).toByte()
+        buf[offset + 7] = ((value ushr 56) and 0xFFL).toByte()
     }
 
     internal fun readU64Le(buf: ByteArray, offset: Int): Long {
-        var result = 0L
-        for (i in 0 until 8) {
-            result = result or ((buf[offset + i].toLong() and 0xFFL) shl (i * 8))
-        }
-        return result
+        return (buf[offset].toLong() and 0xFFL) or
+            ((buf[offset + 1].toLong() and 0xFFL) shl 8) or
+            ((buf[offset + 2].toLong() and 0xFFL) shl 16) or
+            ((buf[offset + 3].toLong() and 0xFFL) shl 24) or
+            ((buf[offset + 4].toLong() and 0xFFL) shl 32) or
+            ((buf[offset + 5].toLong() and 0xFFL) shl 40) or
+            ((buf[offset + 6].toLong() and 0xFFL) shl 48) or
+            ((buf[offset + 7].toLong() and 0xFFL) shl 56)
     }
 }

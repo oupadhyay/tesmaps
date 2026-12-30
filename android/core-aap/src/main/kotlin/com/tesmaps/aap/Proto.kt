@@ -2,6 +2,22 @@ package com.tesmaps.aap
 
 import java.io.ByteArrayOutputStream
 
+/** Exact encoded byte length of an unsigned 64-bit protobuf varint (1..10). */
+internal fun varintSize(value: Long): Int =
+    if (value == 0L) 1 else (70 - value.countLeadingZeroBits()) / 7
+
+/** Writes an unsigned 64-bit protobuf varint into [buf] at [offset] and returns the next offset. */
+internal fun writeVarint(buf: ByteArray, offset: Int, value: Long): Int {
+    var pos = offset
+    var rest = value
+    while ((rest and 0x7FL.inv()) != 0L) {
+        buf[pos++] = ((rest and 0x7FL) or 0x80L).toByte()
+        rest = rest ushr 7
+    }
+    buf[pos++] = rest.toByte()
+    return pos
+}
+
 /** The small part of protobuf that the AAP messages need. */
 internal class ProtoWriter {
     private val out = ByteArrayOutputStream()
@@ -46,21 +62,25 @@ internal class ProtoMessage(private val fields: List<ProtoField>) {
         fields.filter { it.number == number }.mapNotNull { f -> f.bytes?.let(::parse) }
 
     companion object {
-        fun parse(data: ByteArray): ProtoMessage {
+        fun parse(data: ByteArray): ProtoMessage = parse(data, 0, data.size)
+
+        fun parse(data: ByteArray, offset: Int, length: Int): ProtoMessage {
+            val end = offset + length
+            require(offset >= 0 && length >= 0 && end <= data.size) { "invalid slice" }
             val fields = ArrayList<ProtoField>()
-            var at = 0
+            var at = offset
             fun varint(): Long {
                 var result = 0L
                 var shift = 0
                 while (true) {
-                    require(at < data.size && shift < 64) { "bad varint" }
+                    require(at < end && shift < 64) { "bad varint" }
                     val b = data[at++].toInt()
                     result = result or ((b and 0x7F).toLong() shl shift)
                     if (b and 0x80 == 0) return result
                     shift += 7
                 }
             }
-            while (at < data.size) {
+            while (at < end) {
                 val tag = varint()
                 val number = (tag ushr 3).toInt()
                 val size = when ((tag and 7).toInt()) {
@@ -73,7 +93,7 @@ internal class ProtoMessage(private val fields: List<ProtoField>) {
                     5 -> 4L
                     else -> throw IllegalArgumentException("bad wire type")
                 }
-                require(size in 0..(data.size - at).toLong()) { "truncated field" }
+                require(size in 0..(end - at).toLong()) { "truncated field" }
                 fields.add(ProtoField(number, 0L, data.copyOfRange(at, at + size.toInt())))
                 at += size.toInt()
             }

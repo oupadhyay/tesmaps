@@ -7,7 +7,11 @@ import java.net.Socket
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicLongArray
+import java.util.concurrent.locks.LockSupport
 
 /**
  * Head unit side of one Android Auto session, against Android Auto's own developer "head unit server".
@@ -55,7 +59,7 @@ class AapSession(
         fun onEnded(reason: String, byUser: Boolean)
     }
 
-    private val sender = Executors.newSingleThreadScheduledExecutor { Thread(it, "tesmaps-aap-send").apply { isDaemon = true } }
+    private val sendDispatcher = SendDispatcher(listener)
     /** Opening and closing a recorder can take hundreds of ms, which would hold up the video on the session thread. */
     private val microphoneRunner = Executors.newSingleThreadExecutor { Thread(it, "tesmaps-aap-mic").apply { isDaemon = true } }
 
@@ -69,8 +73,11 @@ class AapSession(
     @Volatile private var night = nightMode
     @Volatile private var nightSensorOpen = false
     private var codecConfig = ByteArray(0)
+    private var keyframeBuf = ByteArray(0)
     private var videoSeen = false
-    private val mediaSessions = HashMap<Int, Int>()
+    private val mediaAckPayloads = arrayOfNulls<ByteArray>(16)
+    private val defaultMediaAck = proto { int(1, 0).int(2, 1) }
+    private val receiveMsg = ReusableAapMessage()
     private val microphoneLock = Any()
     /** Counts up for each voice input. Used only on [microphoneRunner]. */
     private var microphoneSession = 0
@@ -90,10 +97,12 @@ class AapSession(
         if (stopReason != null) return
         stopReason = reason
         val live = connection
-        runCatching {
-            if (live != null) sender.execute { runCatching { live.send(0, AapId.BYEBYE_REQUEST, proto { int(1, 1) }) } }
-            // The phone's answer normally ends the read loop before this.
-            sender.schedule({ closeSocket() }, if (live != null) GOODBYE_TIMEOUT_MS else 0, TimeUnit.MILLISECONDS)
+        if (live != null) {
+            // Schedule the fallback socket close before enqueueing goodbye so a full ring can never block stop().
+            sendDispatcher.postDelayed(GOODBYE_TIMEOUT_MS) { closeSocket() }
+            sendDispatcher.tryPost { runCatching { live.send(0, AapId.BYEBYE_REQUEST, BYEBYE_PAYLOAD) } }
+        } else {
+            closeSocket()
         }
     }
 
@@ -107,25 +116,9 @@ class AapSession(
             WireFormat.TOUCH_ACTION_POINTER_UP -> 6
             else -> return
         }
+        val live = connection ?: return
         val timestampNs = System.nanoTime()
-        val report = proto {
-            int(1, timestampNs)
-            message(3) {
-                for (pointer in event.pointers) {
-                    message(1) {
-                        int(1, scale(pointer.xNorm, video.width))
-                        int(2, scale(pointer.yNorm, video.height))
-                        int(3, pointer.pointerId)
-                    }
-                }
-                int(2, event.actionIndex)
-                int(3, action)
-            }
-        }
-        runLater {
-            it.send(AapChannel.INPUT, AapId.INPUT_REPORT, report)
-            listener.onTouchSent((System.nanoTime() - timestampNs) / 1_000_000.0)
-        }
+        sendDispatcher.enqueueTouch(live, timestampNs, action, event, video.width, video.height)
     }
 
     /** Switches Android Auto between its dark and its light look. */
@@ -155,7 +148,6 @@ class AapSession(
         sendLater(AapChannel.VIDEO, AapId.VIDEO_FOCUS_NOTIFICATION, FOCUS_CYCLE_GAP_MS) { int(1, 1).bool(2, true) }
     }
 
-    private fun scale(norm: Int, size: Int): Int = (norm.coerceIn(0, 65535).toLong() * (size - 1) / 65535).toInt()
     private fun nowMs() = System.nanoTime() / 1_000_000
 
     private fun sendLater(channel: Int, id: Int, delayMs: Long = 0, build: ProtoWriter.() -> Unit) =
@@ -164,10 +156,10 @@ class AapSession(
     /** Tasks without a delay run in the order of the calls. */
     private fun runLater(delayMs: Long = 0, send: (AapConnection) -> Unit) {
         val live = connection ?: return
-        try {
-            sender.schedule({ runCatching { send(live) } }, delayMs, TimeUnit.MILLISECONDS)
-        } catch (_: RejectedExecutionException) {
-            // The session just ended.
+        if (delayMs <= 0L) {
+            sendDispatcher.post { runCatching { send(live) } }
+        } else {
+            sendDispatcher.postDelayed(delayMs) { runCatching { send(live) } }
         }
     }
 
@@ -184,7 +176,7 @@ class AapSession(
         }
         connection = null
         closeSocket()
-        sender.shutdownNow()
+        sendDispatcher.shutdownNow()
         microphoneRunner.execute { closeMicrophone("the session ended") }
         microphoneRunner.shutdown()
         microphoneRunner.awaitTermination(MICROPHONE_CLOSE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -194,6 +186,10 @@ class AapSession(
     private fun serve(): String {
         val tcp = Socket().also { socket = it }
         tcp.tcpNoDelay = true
+        runCatching {
+            tcp.receiveBufferSize = SOCKET_RECV_BUFFER_BYTES
+            tcp.sendBufferSize = SOCKET_SEND_BUFFER_BYTES
+        }
         listener.onStatus("Connecting to Android Auto")
         try {
             tcp.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
@@ -204,7 +200,7 @@ class AapSession(
         tcp.soTimeout = READ_TIMEOUT_MS
 
         val live = AapConnection(identity.engine(), tcp.getInputStream(), tcp.getOutputStream())
-        live.sendPlain(AapId.VERSION_REQUEST, AapConnection.u16(1) + AapConnection.u16(6))
+        live.sendPlain(AapId.VERSION_REQUEST, VERSION_REQUEST_PAYLOAD)
         val version = try {
             live.receive()
         } catch (_: java.net.SocketTimeoutException) {
@@ -219,22 +215,24 @@ class AapSession(
         listener.onStatus("Android Auto protocol ${u16(0)}.${u16(2)}")
 
         live.handshake()
-        live.sendPlain(AapId.AUTH_COMPLETE, proto { int(1, 0) })
+        live.sendPlain(AapId.AUTH_COMPLETE, AUTH_COMPLETE_PAYLOAD)
         listener.onStatus("Secure link ready")
+        sendDispatcher.start()
         connection = live
 
+        val msg = receiveMsg
         while (true) {
-            val message = live.receive()
-            val end = if (message.id == AapId.CHANNEL_OPEN_REQUEST && message.channel != 0) {
-                live.send(message.channel, AapId.CHANNEL_OPEN_RESPONSE, proto { int(1, 0) }, control = true)
+            live.receiveInto(msg)
+            val end = if (msg.id == AapId.CHANNEL_OPEN_REQUEST && msg.channel != 0) {
+                live.send(msg.channel, AapId.CHANNEL_OPEN_RESPONSE, STATUS_OK_PAYLOAD, control = true)
                 null
             } else {
-                when (message.channel) {
-                    AapConnection.CONTROL_CHANNEL -> onControl(live, message)
-                    AapChannel.VIDEO, AapChannel.SYSTEM_AUDIO -> onMedia(live, message)
-                    AapChannel.MICROPHONE -> onMicrophone(live, message)
-                    AapChannel.SENSOR -> onSensor(live, message)
-                    AapChannel.INPUT -> onInput(live, message)
+                when (msg.channel) {
+                    AapConnection.CONTROL_CHANNEL -> onControl(live, msg)
+                    AapChannel.VIDEO, AapChannel.SYSTEM_AUDIO -> onMedia(live, msg)
+                    AapChannel.MICROPHONE -> onMicrophone(live, msg)
+                    AapChannel.SENSOR -> onSensor(live, msg)
+                    AapChannel.INPUT -> onInput(live, msg)
                     else -> null
                 }
             }
@@ -243,18 +241,19 @@ class AapSession(
     }
 
     /** Returns the reason if the session is over. */
-    private fun onControl(live: AapConnection, message: AapMessage): String? {
-        val body = message.body
-        when (message.id) {
+    private fun onControl(live: AapConnection, msg: ReusableAapMessage): String? {
+        when (msg.id) {
             AapId.SERVICE_DISCOVERY_REQUEST -> {
                 listener.onStatus("Android Auto is starting")
                 live.send(0, AapId.SERVICE_DISCOVERY_RESPONSE, serviceDiscoveryResponse(video))
             }
-            AapId.PING_REQUEST ->
-                live.send(0, AapId.PING_RESPONSE, proto { int(1, ProtoMessage.parse(body).long(1) ?: 0L) })
+            AapId.PING_REQUEST -> {
+                val ts = ProtoMessage.parse(msg.buffer, msg.bodyOffset, msg.bodyLength).long(1) ?: 0L
+                live.send(0, AapId.PING_RESPONSE, proto { int(1, ts) })
+            }
             AapId.NAV_FOCUS_REQUEST -> live.send(0, AapId.NAV_FOCUS_NOTIFICATION, proto { int(1, 2) })
             AapId.AUDIO_FOCUS_REQUEST -> {
-                val state = when (ProtoMessage.parse(body).int(1)) {
+                val state = when (ProtoMessage.parse(msg.buffer, msg.bodyOffset, msg.bodyLength).int(1)) {
                     2 -> 2 // transient
                     3 -> 7 // transient, guidance only
                     4 -> 3 // release: loss
@@ -263,7 +262,7 @@ class AapSession(
                 live.send(0, AapId.AUDIO_FOCUS_NOTIFICATION, proto { int(1, state) })
             }
             AapId.BYEBYE_REQUEST -> {
-                live.send(0, AapId.BYEBYE_RESPONSE, ByteArray(0))
+                live.send(0, AapId.BYEBYE_RESPONSE, EMPTY_BYTES)
                 closedByUser = true
                 return "Android Auto ended the session"
             }
@@ -272,65 +271,101 @@ class AapSession(
         return null
     }
 
-    private fun onMedia(live: AapConnection, message: AapMessage): String? {
-        val isVideo = message.channel == AapChannel.VIDEO
-        when (message.id) {
+    private fun onMedia(live: AapConnection, msg: ReusableAapMessage): String? {
+        val isVideo = msg.channel == AapChannel.VIDEO
+        when (msg.id) {
             AapId.MEDIA_SETUP -> {
-                live.send(message.channel, AapId.MEDIA_CONFIG, proto {
+                live.send(msg.channel, AapId.MEDIA_CONFIG, proto {
                     int(1, 2) // ready
                     int(2, if (isVideo) VIDEO_WINDOW else AUDIO_WINDOW)
                     int(3, 0)
                 })
-                if (isVideo) live.send(message.channel, AapId.VIDEO_FOCUS_NOTIFICATION, proto { int(1, 1).bool(2, true) })
+                if (isVideo) live.send(msg.channel, AapId.VIDEO_FOCUS_NOTIFICATION, proto { int(1, 1).bool(2, true) })
             }
-            AapId.MEDIA_START -> mediaSessions[message.channel] = ProtoMessage.parse(message.body).int(1) ?: 0
+            AapId.MEDIA_START -> {
+                val sessionId = ProtoMessage.parse(msg.buffer, msg.bodyOffset, msg.bodyLength).int(1) ?: 0
+                if (msg.channel in mediaAckPayloads.indices) {
+                    mediaAckPayloads[msg.channel] = proto { int(1, sessionId).int(2, 1) }
+                }
+            }
             AapId.MEDIA_CODEC_CONFIG -> {
-                if (isVideo) codecConfig = message.body
-                acknowledge(live, message.channel)
+                if (isVideo) codecConfig = msg.copyBody()
+                acknowledgeSync(live, msg.channel)
             }
             AapId.MEDIA_DATA -> {
-                if (isVideo && message.body.size > 8) onVideoFrame(message.body)
-                acknowledge(live, message.channel)
+                if (isVideo && msg.bodyLength > 8) {
+                    onVideoFrame(msg.buffer, msg.bodyOffset, msg.bodyLength)
+                }
+                acknowledgeAsync(live, msg.channel)
             }
             AapId.VIDEO_FOCUS_REQUEST -> {
-                val request = ProtoMessage.parse(message.body)
+                val request = ProtoMessage.parse(msg.buffer, msg.bodyOffset, msg.bodyLength)
                 val userLeft = request.int(2) == 2 && request.int(3) != 1 // native screen, not "phone screen off"
                 // The phone also sends this at startup and in answer to our own focus cycle.
                 if (userLeft && videoSeen && nowMs() > ignoreNativeRequestsUntil) {
                     closedByUser = true
                     stop("closed from the Android Auto screen")
                 } else {
-                    live.send(message.channel, AapId.VIDEO_FOCUS_NOTIFICATION, proto { int(1, 1).bool(2, false) })
+                    live.send(msg.channel, AapId.VIDEO_FOCUS_NOTIFICATION, proto { int(1, 1).bool(2, false) })
                 }
             }
         }
         return null
     }
 
-    private fun onVideoFrame(body: ByteArray) {
-        var timestampUs = 0L
-        for (i in 0 until 8) timestampUs = (timestampUs shl 8) or (body[i].toLong() and 0xFF)
-        val frame = body.copyOfRange(8, body.size)
-        val types = AnnexBHelper.findNalus(frame).map { it.naluType }
-        val isKeyframe = AnnexBHelper.NALU_TYPE_IDR in types
+    private fun onVideoFrame(buf: ByteArray, bodyOffset: Int, bodyLength: Int) {
+        val timestampUs =
+            ((buf[bodyOffset].toLong() and 0xFF) shl 56) or
+                ((buf[bodyOffset + 1].toLong() and 0xFF) shl 48) or
+                ((buf[bodyOffset + 2].toLong() and 0xFF) shl 40) or
+                ((buf[bodyOffset + 3].toLong() and 0xFF) shl 32) or
+                ((buf[bodyOffset + 4].toLong() and 0xFF) shl 24) or
+                ((buf[bodyOffset + 5].toLong() and 0xFF) shl 16) or
+                ((buf[bodyOffset + 6].toLong() and 0xFF) shl 8) or
+                (buf[bodyOffset + 7].toLong() and 0xFF)
+
+        val payloadOffset = bodyOffset + 8
+        val payloadLength = bodyLength - 8
+        val naluFlags = AnnexBHelper.inspectFrame(buf, payloadOffset, payloadLength)
+        val isKeyframe = (naluFlags and AnnexBHelper.FLAG_IDR) != 0
         if (isKeyframe) awaitingKeyframe = false
         if (!videoSeen) {
             videoSeen = true
             listener.onStatus("Android Auto is on screen")
         }
         // The phone sends SPS and PPS once per stream; a browser that joins later needs them again.
-        val complete = if (isKeyframe && AnnexBHelper.NALU_TYPE_SPS !in types) codecConfig + frame else frame
-        listener.onVideo(complete, timestampUs, isKeyframe)
+        val config = codecConfig
+        if (isKeyframe && (naluFlags and AnnexBHelper.FLAG_SPS) == 0 && config.isNotEmpty()) {
+            val totalPayload = config.size + payloadLength
+            val needed = WireFormat.VIDEO_HEADER_SIZE + totalPayload
+            if (keyframeBuf.size < needed) {
+                keyframeBuf = ByteArray(maxOf(needed, keyframeBuf.size * 2))
+            }
+            System.arraycopy(config, 0, keyframeBuf, WireFormat.VIDEO_HEADER_SIZE, config.size)
+            System.arraycopy(buf, payloadOffset, keyframeBuf, WireFormat.VIDEO_HEADER_SIZE + config.size, payloadLength)
+            listener.onVideoBuffer(keyframeBuf, WireFormat.VIDEO_HEADER_SIZE, totalPayload, timestampUs, true)
+        } else {
+            listener.onVideoBuffer(buf, payloadOffset, payloadLength, timestampUs, isKeyframe)
+        }
     }
 
-    private fun acknowledge(live: AapConnection, channel: Int) =
-        live.send(channel, AapId.MEDIA_ACK, proto { int(1, mediaSessions[channel] ?: 0).int(2, 1) })
+    private fun cachedAckPayload(channel: Int): ByteArray =
+        if (channel in mediaAckPayloads.indices) mediaAckPayloads[channel] ?: defaultMediaAck else defaultMediaAck
 
-    private fun onMicrophone(live: AapConnection, message: AapMessage): String? {
-        when (message.id) {
-            AapId.MEDIA_SETUP -> live.send(message.channel, AapId.MEDIA_CONFIG, proto { int(1, 2).int(2, 1).int(3, 0) })
+    private fun acknowledgeSync(live: AapConnection, channel: Int) {
+        val ack = cachedAckPayload(channel)
+        live.send(channel, AapId.MEDIA_ACK, ack, 0, ack.size)
+    }
+
+    private fun acknowledgeAsync(live: AapConnection, channel: Int) {
+        sendDispatcher.enqueueAck(live, channel, cachedAckPayload(channel))
+    }
+
+    private fun onMicrophone(live: AapConnection, msg: ReusableAapMessage): String? {
+        when (msg.id) {
+            AapId.MEDIA_SETUP -> live.send(msg.channel, AapId.MEDIA_CONFIG, proto { int(1, 2).int(2, 1).int(3, 0) })
             AapId.MICROPHONE_REQUEST -> {
-                val open = ProtoMessage.parse(message.body).int(1) == 1
+                val open = ProtoMessage.parse(msg.buffer, msg.bodyOffset, msg.bodyLength).int(1) == 1
                 microphoneRunner.execute {
                     if (open) openMicrophone() else {
                         closeMicrophone("Android Auto closed it")
@@ -405,14 +440,14 @@ class AapSession(
         }
     }
 
-    private fun onSensor(live: AapConnection, message: AapMessage): String? {
-        if (message.id != AapId.SENSOR_REQUEST) return null
-        live.send(message.channel, AapId.SENSOR_RESPONSE, proto { int(1, 0) })
-        when (ProtoMessage.parse(message.body).int(1)) {
-            SENSOR_DRIVING_STATUS -> live.send(message.channel, AapId.SENSOR_BATCH, proto { message(13) { int(1, 0) } })
+    private fun onSensor(live: AapConnection, msg: ReusableAapMessage): String? {
+        if (msg.id != AapId.SENSOR_REQUEST) return null
+        live.send(msg.channel, AapId.SENSOR_RESPONSE, STATUS_OK_PAYLOAD)
+        when (ProtoMessage.parse(msg.buffer, msg.bodyOffset, msg.bodyLength).int(1)) {
+            SENSOR_DRIVING_STATUS -> live.send(msg.channel, AapId.SENSOR_BATCH, proto { message(13) { int(1, 0) } })
             SENSOR_NIGHT_MODE -> {
                 nightSensorOpen = true
-                live.send(message.channel, AapId.SENSOR_BATCH, nightReport())
+                live.send(msg.channel, AapId.SENSOR_BATCH, nightReport())
             }
         }
         return null
@@ -420,12 +455,392 @@ class AapSession(
 
     private fun nightReport() = proto { message(10) { bool(1, night) } }
 
-    private fun onInput(live: AapConnection, message: AapMessage): String? {
-        if (message.id == AapId.KEY_BINDING_REQUEST) live.send(message.channel, AapId.KEY_BINDING_RESPONSE, proto { int(1, 0) })
+    private fun onInput(live: AapConnection, msg: ReusableAapMessage): String? {
+        if (msg.id == AapId.KEY_BINDING_REQUEST) live.send(msg.channel, AapId.KEY_BINDING_RESPONSE, STATUS_OK_PAYLOAD)
         return null
     }
 
-    private companion object {
+    /**
+     * Single-threaded high-priority outbound dispatcher (`tesmaps-aap-send`) backed by a lock-free
+     * Vyukov MPSC ring buffer for zero-allocation, zero-contention touch & media ACK enqueueing,
+     * immediate single-item flush, and automatic write coalescing when multiple frames are queued.
+     */
+    private class SendDispatcher(private val listener: Listener) {
+        private val startLock = Any()
+        @Volatile private var thread: Thread? = null
+        @Volatile private var stopped = false
+        private val consumerParked = AtomicBoolean(false)
+
+        // Lock-free Vyukov bounded MPSC ring buffer (power of 2 capacity).
+        private val producerPos = AtomicLong(0L)
+        private val slotSeq = AtomicLongArray(RING_CAPACITY).apply {
+            for (i in 0 until RING_CAPACITY) set(i, i.toLong())
+        }
+        private val slotKind = ByteArray(RING_CAPACITY)
+        private val slotChannel = IntArray(RING_CAPACITY)
+        private val slotLen = IntArray(RING_CAPACITY)
+        private val slotTs = LongArray(RING_CAPACITY)
+        private val slotLive = arrayOfNulls<AapConnection>(RING_CAPACITY)
+        private val slotBytes = arrayOfNulls<ByteArray>(RING_CAPACITY)
+        private val slotAction = arrayOfNulls<() -> Unit>(RING_CAPACITY)
+        private val touchSlab = ByteArray(RING_CAPACITY * TOUCH_SLOT_STRIDE)
+
+        // Rare delayed tasks (requestKeyframe 400ms, stop goodbye 1000ms).
+        private class DelayedTask(val dueNs: Long, val action: () -> Unit)
+        private val delayedLock = Any()
+        private val delayed = ArrayList<DelayedTask>(4)
+        @Volatile private var hasDelayed = false
+
+        // Worker-thread local touch timestamps for current unflushed batch.
+        private val batchTouchTs = LongArray(BATCH_LIMIT)
+
+        fun start() {
+            if (!stopped && thread == null) ensureStarted()
+        }
+
+        private fun ensureStarted(): Thread? {
+            thread?.let { return it }
+            synchronized(startLock) {
+                if (stopped) return null
+                thread?.let { return it }
+                return Thread(::workerLoop, "tesmaps-aap-send").apply {
+                    isDaemon = true
+                    priority = Thread.MAX_PRIORITY
+                    thread = this
+                    start()
+                }
+            }
+        }
+
+        private fun wakeConsumer() {
+            if (consumerParked.get() && consumerParked.compareAndSet(true, false)) {
+                LockSupport.unpark(thread)
+            }
+        }
+
+        private fun claimSlot(): Long {
+            var spins = 0
+            while (true) {
+                if (stopped) return -1L
+                val pos = producerPos.get()
+                val idx = (pos and RING_MASK).toInt()
+                val diff = slotSeq.get(idx) - pos
+                if (diff == 0L) {
+                    if (producerPos.compareAndSet(pos, pos + 1L)) return pos
+                } else if (diff < 0L) {
+                    // Ring momentarily full: wake consumer and wait briefly without starving it.
+                    wakeConsumer()
+                    if (++spins < 64) {
+                        Thread.onSpinWait()
+                    } else if (spins < 1024) {
+                        Thread.yield()
+                    } else {
+                        LockSupport.parkNanos(50_000L)
+                    }
+                }
+            }
+        }
+
+        fun enqueueTouch(
+            live: AapConnection,
+            timestampNs: Long,
+            action: Int,
+            event: WireFormat.TouchEvent,
+            videoWidth: Int,
+            videoHeight: Int,
+        ) {
+            if (stopped) return
+            if (thread == null) ensureStarted() ?: return
+            val pos = claimSlot()
+            if (pos < 0L) return
+            val idx = (pos and RING_MASK).toInt()
+            slotKind[idx] = KIND_TOUCH
+            slotChannel[idx] = AapChannel.INPUT
+            slotLive[idx] = live
+            slotTs[idx] = timestampNs
+
+            val pointers = event.pointers
+            if (pointers.size == 1) {
+                // Fast path: 1-pointer touch report is always <= 61 bytes (fits inside 64B slab slot).
+                slotBytes[idx] = null
+                slotLen[idx] = encodeSinglePointerTouchInto(
+                    touchSlab,
+                    idx * TOUCH_SLOT_STRIDE,
+                    timestampNs,
+                    action,
+                    event.actionIndex,
+                    pointers[0],
+                    videoWidth,
+                    videoHeight,
+                )
+            } else {
+                val encodedSize = touchReportSize(timestampNs, action, event, videoWidth, videoHeight)
+                slotLen[idx] = encodedSize
+                if (encodedSize <= TOUCH_SLOT_STRIDE) {
+                    slotBytes[idx] = null
+                    encodeTouchReportInto(
+                        touchSlab,
+                        idx * TOUCH_SLOT_STRIDE,
+                        timestampNs,
+                        action,
+                        event,
+                        videoWidth,
+                        videoHeight,
+                    )
+                } else {
+                    val overflow = ByteArray(encodedSize)
+                    encodeTouchReportInto(overflow, 0, timestampNs, action, event, videoWidth, videoHeight)
+                    slotBytes[idx] = overflow
+                }
+            }
+            // Sequential-consistent release pairs with consumerParked Dekker check.
+            slotSeq.set(idx, pos + 1L)
+            wakeConsumer()
+        }
+
+        fun enqueueAck(live: AapConnection, channel: Int, payload: ByteArray) {
+            if (stopped) return
+            if (thread == null) ensureStarted() ?: return
+            val pos = claimSlot()
+            if (pos < 0L) return
+            val idx = (pos and RING_MASK).toInt()
+            slotKind[idx] = KIND_ACK
+            slotChannel[idx] = channel
+            slotLive[idx] = live
+            slotBytes[idx] = payload
+            slotLen[idx] = payload.size
+            slotSeq.set(idx, pos + 1L)
+            wakeConsumer()
+        }
+
+        fun post(action: () -> Unit) {
+            if (stopped) return
+            if (thread == null) ensureStarted() ?: return
+            val pos = claimSlot()
+            if (pos < 0L) return
+            val idx = (pos and RING_MASK).toInt()
+            slotKind[idx] = KIND_ACTION
+            slotAction[idx] = action
+            slotSeq.set(idx, pos + 1L)
+            wakeConsumer()
+        }
+
+        /** Non-blocking best-effort post (used by [stop] so goodbye never blocks on a stalled socket). */
+        fun tryPost(action: () -> Unit): Boolean {
+            if (stopped) return false
+            if (thread == null) ensureStarted() ?: return false
+            while (true) {
+                if (stopped) return false
+                val pos = producerPos.get()
+                val idx = (pos and RING_MASK).toInt()
+                val diff = slotSeq.get(idx) - pos
+                if (diff == 0L) {
+                    if (producerPos.compareAndSet(pos, pos + 1L)) {
+                        slotKind[idx] = KIND_ACTION
+                        slotAction[idx] = action
+                        slotSeq.set(idx, pos + 1L)
+                        wakeConsumer()
+                        return true
+                    }
+                } else if (diff < 0L) {
+                    return false
+                }
+            }
+        }
+
+        fun postDelayed(delayMs: Long, action: () -> Unit) {
+            if (stopped) return
+            if (thread == null) ensureStarted() ?: return
+            val dueNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMs)
+            synchronized(delayedLock) {
+                if (stopped) return
+                delayed.add(DelayedTask(dueNs, action))
+                hasDelayed = true
+            }
+            wakeConsumer()
+        }
+
+        fun shutdownNow() {
+            stopped = true
+            synchronized(delayedLock) {
+                delayed.clear()
+                hasDelayed = false
+            }
+            val worker = synchronized(startLock) { thread }
+            if (worker != null) {
+                LockSupport.unpark(worker)
+                worker.interrupt()
+            }
+        }
+
+        private fun pollDueDelayed(): (() -> Unit)? {
+            if (!hasDelayed) return null
+            synchronized(delayedLock) {
+                if (delayed.isEmpty()) {
+                    hasDelayed = false
+                    return null
+                }
+                val now = System.nanoTime()
+                var bestIdx = -1
+                var bestDue = Long.MAX_VALUE
+                for (i in 0 until delayed.size) {
+                    val d = delayed[i].dueNs
+                    if (d <= now && d < bestDue) {
+                        bestDue = d
+                        bestIdx = i
+                    }
+                }
+                if (bestIdx < 0) return null
+                val action = delayed.removeAt(bestIdx).action
+                if (delayed.isEmpty()) hasDelayed = false
+                return action
+            }
+        }
+
+        private fun nextDelayedWaitNs(): Long {
+            if (!hasDelayed) return Long.MAX_VALUE
+            synchronized(delayedLock) {
+                if (delayed.isEmpty()) {
+                    hasDelayed = false
+                    return Long.MAX_VALUE
+                }
+                var earliest = Long.MAX_VALUE
+                for (i in 0 until delayed.size) {
+                    val d = delayed[i].dueNs
+                    if (d < earliest) earliest = d
+                }
+                return earliest - System.nanoTime()
+            }
+        }
+
+        private fun workerLoop() {
+            var cPos = 0L
+            while (!stopped) {
+                // 1. Run any due delayed task.
+                val due = pollDueDelayed()
+                if (due != null) {
+                    runCatching { due.invoke() }
+                    continue
+                }
+
+                // 2. Check next ring slot.
+                val firstIdx = (cPos and RING_MASK).toInt()
+                if (slotSeq.get(firstIdx) == cPos + 1L) {
+                    val firstKind = slotKind[firstIdx]
+                    if (firstKind == KIND_ACTION) {
+                        val action = slotAction[firstIdx]
+                        slotAction[firstIdx] = null
+                        slotSeq.set(firstIdx, cPos + RING_CAPACITY)
+                        cPos++
+                        if (action != null) runCatching { action.invoke() }
+                        continue
+                    }
+
+                    // Drain up to BATCH_LIMIT ready touch/ACK items directly under a single sendLock acquisition.
+                    val live = slotLive[firstIdx]
+                    var touchCount = 0
+                    var batchItems = 0
+                    var failed = false
+                    if (live != null) {
+                        synchronized(live.sendLock) {
+                            while (batchItems < BATCH_LIMIT) {
+                                val idx = (cPos and RING_MASK).toInt()
+                                if (slotSeq.get(idx) != cPos + 1L) break
+                                val kind = slotKind[idx]
+                                if (kind == KIND_ACTION || slotLive[idx] !== live) break
+                                val channel = slotChannel[idx]
+                                val len = slotLen[idx]
+                                val bytes = slotBytes[idx]
+                                val ts = slotTs[idx]
+                                if (!failed) {
+                                    val id = if (kind == KIND_TOUCH) AapId.INPUT_REPORT else AapId.MEDIA_ACK
+                                    try {
+                                        if (bytes != null) {
+                                            live.sendNoFlushLocked(channel, id, bytes, 0, len)
+                                        } else {
+                                            live.sendNoFlushLocked(channel, id, touchSlab, idx * TOUCH_SLOT_STRIDE, len)
+                                        }
+                                    } catch (_: Throwable) {
+                                        failed = true
+                                    }
+                                }
+                                slotLive[idx] = null
+                                slotBytes[idx] = null
+                                slotSeq.set(idx, cPos + RING_CAPACITY)
+                                cPos++
+                                batchItems++
+                                if (kind == KIND_TOUCH) {
+                                    batchTouchTs[touchCount++] = ts
+                                }
+                            }
+                            if (!failed) {
+                                try {
+                                    live.flushLocked()
+                                } catch (_: Throwable) {
+                                    failed = true
+                                }
+                            }
+                        }
+                        if (!failed && touchCount > 0) {
+                            val flushedNs = System.nanoTime()
+                            for (i in 0 until touchCount) {
+                                listener.onTouchSent((flushedNs - batchTouchTs[i]) / 1_000_000.0)
+                            }
+                        }
+                    } else {
+                        slotBytes[firstIdx] = null
+                        slotSeq.set(firstIdx, cPos + RING_CAPACITY)
+                        cPos++
+                    }
+                    continue
+                }
+
+                // 3. Ring is empty: brief spin before parking to avoid futex overhead on back-to-back events.
+                var spun = false
+                for (s in 0 until IDLE_SPINS) {
+                    if (stopped || slotSeq.get(firstIdx) == cPos + 1L) {
+                        spun = true
+                        break
+                    }
+                    Thread.onSpinWait()
+                }
+                if (spun) continue
+
+                // 4. Dekker publish-and-recheck before parking (zero lost wakeups).
+                consumerParked.set(true)
+                if (stopped || slotSeq.get(firstIdx) == cPos + 1L) {
+                    consumerParked.set(false)
+                    continue
+                }
+                val waitNs = nextDelayedWaitNs()
+                if (waitNs <= 0L) {
+                    consumerParked.set(false)
+                    continue
+                }
+                if (waitNs == Long.MAX_VALUE) {
+                    LockSupport.park()
+                } else {
+                    LockSupport.parkNanos(waitNs)
+                }
+                consumerParked.set(false)
+                // Clear interrupt flag if woken during shutdown check.
+                if (Thread.interrupted() && stopped) return
+            }
+        }
+
+        private companion object {
+            const val KIND_ACTION: Byte = 0
+            const val KIND_TOUCH: Byte = 1
+            const val KIND_ACK: Byte = 2
+            const val RING_CAPACITY = 2048
+            const val RING_MASK = (RING_CAPACITY - 1).toLong()
+            const val TOUCH_SLOT_STRIDE = 64
+            const val BATCH_LIMIT = 64
+            const val IDLE_SPINS = 64
+        }
+    }
+
+    internal companion object {
         const val CONNECT_TIMEOUT_MS = 5_000
         const val READ_TIMEOUT_MS = 15_000 // The phone pings about once a second.
         const val GOODBYE_TIMEOUT_MS = 1_000L
@@ -433,13 +848,141 @@ class AapSession(
         const val FOCUS_CYCLE_GAP_MS = 400L
         const val FOCUS_CYCLE_INTERVAL_MS = 1_000L
         const val KEYFRAME_TIMEOUT_MS = 5_000L
-        const val VIDEO_WINDOW = 10
+        const val VIDEO_WINDOW = 16
         const val AUDIO_WINDOW = 16
+        const val SOCKET_RECV_BUFFER_BYTES = 256 * 1024
+        const val SOCKET_SEND_BUFFER_BYTES = 64 * 1024
         /** Voice inputs in the car took 2 to 13 s. A long dictation still fits. */
         const val MICROPHONE_LIMIT_SECONDS = 120
         const val MICROPHONE_LIMIT_BYTES = MICROPHONE_LIMIT_SECONDS.toLong() * MicrophoneFramer.BYTES_PER_SECOND
         const val MAX_QUEUED_MICROPHONE_FRAMES = 8 // about 1 s
         const val STATUS_OK = 0L
         const val STATUS_INTERNAL_ERROR = -7L
+
+        private val EMPTY_BYTES = ByteArray(0)
+        private val VERSION_REQUEST_PAYLOAD = AapConnection.u16(1) + AapConnection.u16(6)
+        private val AUTH_COMPLETE_PAYLOAD = proto { int(1, 0) }
+        private val STATUS_OK_PAYLOAD = proto { int(1, 0) }
+        private val BYEBYE_PAYLOAD = proto { int(1, 1) }
+
+        internal fun scaleCoord(norm: Int, size: Int): Int =
+            (norm.coerceIn(0, 65535).toLong() * (size - 1) / 65535).toInt()
+
+        internal fun touchReportSize(
+            timestampNs: Long,
+            action: Int,
+            event: WireFormat.TouchEvent,
+            videoWidth: Int,
+            videoHeight: Int,
+        ): Int {
+            val touchEventLen = touchEventBodySize(action, event, videoWidth, videoHeight)
+            return 1 + varintSize(timestampNs) + 1 + varintSize(touchEventLen.toLong()) + touchEventLen
+        }
+
+        private fun touchEventBodySize(
+            action: Int,
+            event: WireFormat.TouchEvent,
+            videoWidth: Int,
+            videoHeight: Int,
+        ): Int {
+            val pointers = event.pointers
+            var len = 0
+            for (i in 0 until pointers.size) {
+                val p = pointers[i]
+                val x = scaleCoord(p.xNorm, videoWidth).toLong()
+                val y = scaleCoord(p.yNorm, videoHeight).toLong()
+                val id = p.pointerId.toLong()
+                val ptrLen = 3 + varintSize(x) + varintSize(y) + varintSize(id)
+                len += 1 + varintSize(ptrLen.toLong()) + ptrLen
+            }
+            len += 1 + varintSize(event.actionIndex.toLong())
+            len += 1 + varintSize(action.toLong())
+            return len
+        }
+
+        /**
+         * Single-pass zero-allocation encoder for 1-pointer touch reports (the 99% hot path).
+         */
+        internal fun encodeSinglePointerTouchInto(
+            out: ByteArray,
+            offset: Int,
+            timestampNs: Long,
+            action: Int,
+            actionIndex: Int,
+            pointer: WireFormat.TouchPointer,
+            videoWidth: Int,
+            videoHeight: Int,
+        ): Int {
+            val x = scaleCoord(pointer.xNorm, videoWidth).toLong()
+            val y = scaleCoord(pointer.yNorm, videoHeight).toLong()
+            val id = pointer.pointerId.toLong()
+            val ptrLen = 3 + varintSize(x) + varintSize(y) + varintSize(id)
+            val touchEventLen = 1 + varintSize(ptrLen.toLong()) + ptrLen +
+                1 + varintSize(actionIndex.toLong()) +
+                1 + varintSize(action.toLong())
+
+            var pos = offset
+            out[pos++] = 0x08
+            pos = writeVarint(out, pos, timestampNs)
+            out[pos++] = 0x1A
+            pos = writeVarint(out, pos, touchEventLen.toLong())
+            out[pos++] = 0x0A
+            pos = writeVarint(out, pos, ptrLen.toLong())
+            out[pos++] = 0x08
+            pos = writeVarint(out, pos, x)
+            out[pos++] = 0x10
+            pos = writeVarint(out, pos, y)
+            out[pos++] = 0x18
+            pos = writeVarint(out, pos, id)
+            out[pos++] = 0x10
+            pos = writeVarint(out, pos, actionIndex.toLong())
+            out[pos++] = 0x18
+            pos = writeVarint(out, pos, action.toLong())
+            return pos - offset
+        }
+
+        /**
+         * Encodes an AAP `INPUT_REPORT` protobuf directly into [out] at [offset] with zero allocations.
+         * Returns the exact number of bytes written (matches [proto] byte-for-byte).
+         */
+        internal fun encodeTouchReportInto(
+            out: ByteArray,
+            offset: Int,
+            timestampNs: Long,
+            action: Int,
+            event: WireFormat.TouchEvent,
+            videoWidth: Int,
+            videoHeight: Int,
+        ): Int {
+            val touchEventLen = touchEventBodySize(action, event, videoWidth, videoHeight)
+            var pos = offset
+            out[pos++] = 0x08 // field 1 (timestampNs), varint
+            pos = writeVarint(out, pos, timestampNs)
+            out[pos++] = 0x1A // field 3 (touch_event), length-delimited
+            pos = writeVarint(out, pos, touchEventLen.toLong())
+
+            val pointers = event.pointers
+            for (i in 0 until pointers.size) {
+                val p = pointers[i]
+                val x = scaleCoord(p.xNorm, videoWidth).toLong()
+                val y = scaleCoord(p.yNorm, videoHeight).toLong()
+                val id = p.pointerId.toLong()
+                val ptrLen = 3 + varintSize(x) + varintSize(y) + varintSize(id)
+                out[pos++] = 0x0A // field 1 (pointer_data), length-delimited
+                pos = writeVarint(out, pos, ptrLen.toLong())
+                out[pos++] = 0x08 // field 1 (x), varint
+                pos = writeVarint(out, pos, x)
+                out[pos++] = 0x10 // field 2 (y), varint
+                pos = writeVarint(out, pos, y)
+                out[pos++] = 0x18 // field 3 (pointer_id), varint
+                pos = writeVarint(out, pos, id)
+            }
+
+            out[pos++] = 0x10 // field 2 (action_index), varint
+            pos = writeVarint(out, pos, event.actionIndex.toLong())
+            out[pos++] = 0x18 // field 3 (action), varint
+            pos = writeVarint(out, pos, action.toLong())
+            return pos - offset
+        }
     }
 }

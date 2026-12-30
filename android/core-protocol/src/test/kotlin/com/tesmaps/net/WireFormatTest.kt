@@ -209,4 +209,47 @@ class WireFormatTest {
         assertEquals(3, uni[0].toInt() and 0xFF)
         assertEquals(1, uni[4].toInt() and 0xFF)
     }
+
+    @Test
+    fun writeVideoHeaderInPlaceMatchesEncodeVideoFrame() {
+        val payload = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x65, 0x88.toByte(), 0x84.toByte())
+        val headroom = 10
+        val buf = ByteArray(headroom + WireFormat.VIDEO_HEADER_SIZE + payload.size + 4) { 0x5A }
+        System.arraycopy(payload, 0, buf, headroom + WireFormat.VIDEO_HEADER_SIZE, payload.size)
+
+        val ts = 0x71020304050607F8L
+        WireFormat.writeVideoHeader(
+            out = buf,
+            offset = headroom,
+            flags = WireFormat.FLAG_VIDEO_KEYFRAME,
+            seq = 0xBEEF,
+            timestampUs = ts,
+            width = 1920,
+            height = 1080,
+        )
+
+        val expected = WireFormat.encodeVideoFrame(
+            flags = WireFormat.FLAG_VIDEO_KEYFRAME,
+            seq = 0xBEEF,
+            timestampUs = ts,
+            width = 1920,
+            height = 1080,
+            payload = payload,
+        )
+        assertEquals(0xBEEF, WireFormat.videoSeq(buf, headroom))
+        assertArrayEquals(expected, buf.copyOfRange(headroom, headroom + expected.size))
+        // Guard bytes before and after must remain untouched.
+        for (i in 0 until headroom) assertEquals(0x5A.toByte(), buf[i])
+        for (i in headroom + expected.size until buf.size) assertEquals(0x5A.toByte(), buf[i])
+    }
+
+    @Test
+    fun u64LeRoundTripsBoundaryValues() {
+        val buf = ByteArray(16)
+        val cases = longArrayOf(0L, 1L, -1L, Long.MIN_VALUE, Long.MAX_VALUE, 0x0102030405060708L, 0xFEDCBA9876543210UL.toLong())
+        for (v in cases) {
+            WireFormat.writeU64Le(buf, 4, v)
+            assertEquals(v, WireFormat.readU64Le(buf, 4))
+        }
+    }
 }
