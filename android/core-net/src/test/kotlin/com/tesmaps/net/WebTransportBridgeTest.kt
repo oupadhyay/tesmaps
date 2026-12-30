@@ -1,5 +1,6 @@
 package com.tesmaps.net
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -32,6 +33,8 @@ class WebTransportBridgeTest {
         assertEquals(0L, handle)
         assertTrue(errorMsg?.contains("libtesmaps_wt.so") == true)
         assertFalse(bridge.sendVideo(0L, byteArrayOf(1), true))
+        assertFalse(bridge.sendVideoSlice(0L, byteArrayOf(1, 2, 3), 0, 3, true))
+        assertFalse(bridge.sendVideoSlice(1L, byteArrayOf(1, 2, 3), 0, 3, true))
         assertFalse(bridge.sendAudio(0L, byteArrayOf(2)))
         assertFalse(bridge.sendControl(0L, byteArrayOf(3)))
         bridge.stop(0L)
@@ -45,6 +48,7 @@ class WebTransportBridgeTest {
     fun mockBackendDelegatesAllOperations() {
         var stoppedHandle = -1L
         var sentVideos = 0
+        var lastVideoBytes: ByteArray? = null
         var sentAudios = 0
         var sentControls = 0
         val mockBackend = object : WebTransportBridge.Backend {
@@ -65,6 +69,7 @@ class WebTransportBridgeTest {
 
             override fun sendVideo(handle: Long, frameBytes: ByteArray, isKeyframe: Boolean): Boolean {
                 sentVideos++
+                lastVideoBytes = frameBytes
                 return handle == 77L && isKeyframe
             }
 
@@ -105,13 +110,78 @@ class WebTransportBridgeTest {
         assertEquals(77L, handle)
         assertEquals("192.168.43.10:55555", connectedAddr)
         assertTrue(bridge.sendVideo(handle, byteArrayOf(1, 2), true))
+        // Default Backend.sendVideoSlice delegates sliced range to sendVideo.
+        assertTrue(bridge.sendVideoSlice(handle, byteArrayOf(9, 10, 11, 12, 13), 1, 3, true))
+        assertArrayEquals(byteArrayOf(10, 11, 12), lastVideoBytes)
         assertTrue(bridge.sendAudio(handle, byteArrayOf(3, 4)))
         assertTrue(bridge.sendControl(handle, byteArrayOf(5, 6)))
-        assertEquals(1, sentVideos)
+        assertEquals(2, sentVideos)
         assertEquals(1, sentAudios)
         assertEquals(1, sentControls)
 
         bridge.stop(handle)
         assertEquals(77L, stoppedHandle)
+    }
+
+    @Test
+    fun sendVideoSliceValidatesBoundsAndDelegatesDirectSliceToBackend() {
+        var directCalls = 0
+        var lastOffset = -1
+        var lastLength = -1
+        var lastKeyframe = false
+        val backend = object : WebTransportBridge.Backend {
+            override fun start(
+                bindIp: String,
+                port: Int,
+                secret: String,
+                virtualIp: String,
+                callback: WebTransportBridge.NativeCallback,
+            ): Long = 42L
+
+            override fun stop(handle: Long) = Unit
+            override fun sendVideo(handle: Long, frameBytes: ByteArray, isKeyframe: Boolean): Boolean = false
+            override fun sendVideoSlice(
+                handle: Long,
+                buffer: ByteArray,
+                offset: Int,
+                length: Int,
+                isKeyframe: Boolean,
+            ): Boolean {
+                directCalls++
+                lastOffset = offset
+                lastLength = length
+                lastKeyframe = isKeyframe
+                return handle == 42L
+            }
+
+            override fun sendAudio(handle: Long, frameBytes: ByteArray): Boolean = true
+            override fun sendControl(handle: Long, jsonUtf8: ByteArray): Boolean = true
+            override fun getCertInfoJson(secret: String, virtualIp: String): String = "{}"
+        }
+
+        val bridge = WebTransportBridge(backend = backend)
+        val buf = ByteArray(16) { it.toByte() }
+
+        // Valid slices
+        assertTrue(bridge.sendVideoSlice(42L, buf, 4, 12, true))
+        assertEquals(1, directCalls)
+        assertEquals(4, lastOffset)
+        assertEquals(12, lastLength)
+        assertTrue(lastKeyframe)
+
+        assertTrue(bridge.sendVideoSlice(42L, buf, 16, 0, false))
+        assertEquals(2, directCalls)
+        assertEquals(16, lastOffset)
+        assertEquals(0, lastLength)
+        assertFalse(lastKeyframe)
+
+        // Invalid slices must return false without invoking backend
+        assertFalse(bridge.sendVideoSlice(0L, buf, 0, 4, true))
+        assertFalse(bridge.sendVideoSlice(42L, buf, -1, 4, true))
+        assertFalse(bridge.sendVideoSlice(42L, buf, 0, -1, true))
+        assertFalse(bridge.sendVideoSlice(42L, buf, 17, 0, true))
+        assertFalse(bridge.sendVideoSlice(42L, buf, 10, 7, true))
+        assertFalse(bridge.sendVideoSlice(42L, buf, Int.MAX_VALUE, 1, true))
+        assertEquals(2, directCalls)
     }
 }

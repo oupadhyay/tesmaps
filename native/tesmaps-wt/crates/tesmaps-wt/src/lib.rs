@@ -1,3 +1,4 @@
+pub mod bbr;
 pub mod jni_bridge;
 pub mod server;
 pub mod video_queue;

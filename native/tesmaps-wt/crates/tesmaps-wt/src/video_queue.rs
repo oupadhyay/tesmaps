@@ -1,11 +1,25 @@
+//! Bounded low-latency video frame queue with IDR prioritization, fast-path pop,
+//! and pre-framed pooled buffers for zero-copy QUIC streaming.
+
+use bytes::{BufMut, Bytes, BytesMut};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 /// One second at 60 fps. A dropped frame costs a restart of Android Auto's video, about 0.9 s without a picture, so
 /// waiting out a shorter Wi-Fi pause is better. The page catches up afterwards.
 pub const VIDEO_QUEUE_CAPACITY: usize = 60;
+
+/// Length in bytes of the little-endian u32 video frame length prefix on the Video Uni stream.
+pub const VIDEO_FRAME_PREFIX_LEN: usize = 4;
+
+/// Maximum number of recycled video frame buffers retained per session pool.
+const MAX_POOLED_BUFFERS: usize = 32;
+
+/// Maximum capacity of an individual buffer eligible for recycling (256 KiB).
+/// Oversized outlier frames are freed rather than pinning RSS.
+const MAX_RETAINED_BUFFER_CAP: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct VideoPacket {
@@ -13,10 +27,129 @@ pub struct VideoPacket {
     pub is_keyframe: bool,
 }
 
+/// Ready-to-write QUIC stream chunk(s) representing `[len: u32 LE][videoFrameBytes]`.
+#[derive(Debug)]
+pub enum VideoFrameBytes {
+    /// Pre-framed contiguous `[len: u32 LE][payload]` buffer (e.g. pooled JNI slice).
+    Single(Bytes),
+    /// Un-prefixed owned payload paired with a 4-byte LE length prefix from a slab.
+    HeaderAndBody(Bytes, Bytes),
+}
+
+struct VideoBufferPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+}
+
+impl VideoBufferPool {
+    fn new() -> Self {
+        Self {
+            buffers: Mutex::new(Vec::with_capacity(MAX_POOLED_BUFFERS)),
+        }
+    }
+
+    fn checkout(self: &Arc<Self>, payload_len: usize) -> PooledVideoBuffer {
+        let total_len = VIDEO_FRAME_PREFIX_LEN + payload_len;
+        let mut buf = {
+            let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(idx) = guard.iter().position(|v| v.capacity() >= total_len) {
+                guard.swap_remove(idx)
+            } else {
+                guard.pop().unwrap_or_default()
+            }
+        };
+
+        // Keep previously initialized bytes intact to avoid re-zeroing 64 KiB on every frame.
+        // Only grow (zero-filling the new tail once) when exceeding the buffer's high-water mark.
+        if buf.len() < total_len {
+            buf.resize(total_len, 0);
+        }
+
+        let len_u32 = u32::try_from(payload_len).unwrap_or(u32::MAX);
+        buf[..VIDEO_FRAME_PREFIX_LEN].copy_from_slice(&len_u32.to_le_bytes());
+
+        PooledVideoBuffer {
+            buf,
+            len: total_len,
+            pool: Arc::clone(self),
+        }
+    }
+
+    fn recycle(&self, buf: Vec<u8>) {
+        let cap = buf.capacity();
+        if cap == 0 || cap > MAX_RETAINED_BUFFER_CAP {
+            return;
+        }
+        let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < MAX_POOLED_BUFFERS {
+            guard.push(buf);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+/// A pre-framed `[len: u32 LE][payload]` video buffer backed by a session-scoped [`VideoBufferPool`].
+///
+/// Implements [`AsRef<[u8]>`] so it can be handed directly to `bytes::Bytes::from_owner` with zero
+/// payload copy; when QUIC finishes retransmitting and drops the `Bytes` (or if the queue drops the
+/// frame), the underlying `Vec<u8>` is automatically recycled back to the pool.
+pub struct PooledVideoBuffer {
+    buf: Vec<u8>,
+    len: usize,
+    pool: Arc<VideoBufferPool>,
+}
+
+impl PooledVideoBuffer {
+    /// Mutable slice covering only the payload region (bytes `[4..4+payload_len]`).
+    #[inline]
+    pub fn payload_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[VIDEO_FRAME_PREFIX_LEN..self.len]
+    }
+
+    /// Read-only view of the full pre-framed packet (`[4B len LE][payload]`).
+    #[inline]
+    pub fn as_framed_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    /// Payload length in bytes (excluding the 4-byte length prefix).
+    #[inline]
+    pub fn payload_len(&self) -> usize {
+        self.len.saturating_sub(VIDEO_FRAME_PREFIX_LEN)
+    }
+}
+
+impl AsRef<[u8]> for PooledVideoBuffer {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Drop for PooledVideoBuffer {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        self.pool.recycle(buf);
+    }
+}
+
+enum VideoPayload {
+    Raw(Vec<u8>),
+    PreFramed(PooledVideoBuffer),
+}
+
+struct QueueEntry {
+    payload: VideoPayload,
+    is_keyframe: bool,
+}
+
 struct QueueState {
-    packets: VecDeque<VideoPacket>,
+    packets: VecDeque<QueueEntry>,
     closed: bool,
     waiting_for_keyframe: bool,
+    consumer_waiting: bool,
 }
 
 /// Bounded low-latency video frame queue with IDR (keyframe) prioritization.
@@ -34,6 +167,7 @@ pub struct VideoQueue {
     state: Mutex<QueueState>,
     notify: Notify,
     dropped_frames: AtomicU64,
+    pool: Arc<VideoBufferPool>,
 }
 
 impl VideoQueue {
@@ -45,13 +179,32 @@ impl VideoQueue {
                 packets: VecDeque::with_capacity(cap),
                 closed: false,
                 waiting_for_keyframe: false,
+                consumer_waiting: false,
             }),
             notify: Notify::new(),
             dropped_frames: AtomicU64::new(0),
+            pool: Arc::new(VideoBufferPool::new()),
         }
     }
 
+    /// Checks out a recycled pre-framed buffer sized for `payload_len` bytes, with the 4-byte LE
+    /// length prefix already written at `[0..4]`.
+    pub fn checkout_prefixed(&self, payload_len: usize) -> PooledVideoBuffer {
+        self.pool.checkout(payload_len)
+    }
+
+    /// Pushes an un-prefixed video frame payload into the queue.
     pub fn push(&self, data: Vec<u8>, is_keyframe: bool) -> bool {
+        self.push_entry(VideoPayload::Raw(data), is_keyframe)
+    }
+
+    /// Pushes a pre-framed `[len: u32 LE][payload]` buffer obtained from [`Self::checkout_prefixed`].
+    /// If the frame is dropped or later evicted, the buffer is automatically recycled into the pool.
+    pub fn push_prefixed(&self, framed: PooledVideoBuffer, is_keyframe: bool) -> bool {
+        self.push_entry(VideoPayload::PreFramed(framed), is_keyframe)
+    }
+
+    fn push_entry(&self, payload: VideoPayload, is_keyframe: bool) -> bool {
         let mut guard = match self.state.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -66,8 +219,10 @@ impl VideoQueue {
                 let before = guard.packets.len();
                 guard.packets.retain(|p| p.is_keyframe);
                 let removed = before - guard.packets.len();
-                self.dropped_frames
-                    .fetch_add(removed as u64, Ordering::Relaxed);
+                if removed > 0 {
+                    self.dropped_frames
+                        .fetch_add(removed as u64, Ordering::Relaxed);
+                }
             }
         } else if guard.waiting_for_keyframe {
             self.dropped_frames.fetch_add(1, Ordering::Relaxed);
@@ -98,15 +253,45 @@ impl VideoQueue {
             }
         }
 
-        guard.packets.push_back(VideoPacket { data, is_keyframe });
+        guard.packets.push_back(QueueEntry {
+            payload,
+            is_keyframe,
+        });
+        let should_wake = std::mem::replace(&mut guard.consumer_waiting, false);
         drop(guard);
-        self.notify.notify_one();
+        if should_wake {
+            self.notify.notify_one();
+        }
         true
     }
 
-    pub async fn pop(&self) -> Option<VideoPacket> {
+    #[inline]
+    fn try_pop_entry(&self) -> Result<QueueEntry, bool> {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(pkt) = guard.packets.pop_front() {
+            Ok(pkt)
+        } else {
+            Err(guard.closed)
+        }
+    }
+
+    #[cold]
+    async fn pop_entry_slow(&self) -> Option<QueueEntry> {
+        // Register into the Notify waitlist before re-checking queue state so no
+        // push/close wakeup can ever be lost between unlocking and awaiting.
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            if notified.as_mut().enable() {
+                match self.try_pop_entry() {
+                    Ok(pkt) => return Some(pkt),
+                    Err(true) => return None,
+                    Err(false) => continue,
+                }
+            }
             {
                 let mut guard = match self.state.lock() {
                     Ok(g) => g,
@@ -118,24 +303,80 @@ impl VideoQueue {
                 if guard.closed {
                     return None;
                 }
+                guard.consumer_waiting = true;
             }
             notified.await;
         }
     }
 
-    pub fn close(&self) {
-        let mut guard = match self.state.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
+    #[inline]
+    async fn pop_entry(&self) -> Option<QueueEntry> {
+        match self.try_pop_entry() {
+            Ok(pkt) => Some(pkt),
+            Err(true) => None,
+            Err(false) => self.pop_entry_slow().await,
+        }
+    }
+
+    pub async fn pop(&self) -> Option<VideoPacket> {
+        let entry = self.pop_entry().await?;
+        let data = match entry.payload {
+            VideoPayload::Raw(data) => data,
+            VideoPayload::PreFramed(framed) => {
+                framed.as_framed_slice()[VIDEO_FRAME_PREFIX_LEN..].to_vec()
+            }
         };
-        guard.closed = true;
-        guard.packets.clear();
-        drop(guard);
+        Some(VideoPacket {
+            data,
+            is_keyframe: entry.is_keyframe,
+        })
+    }
+
+    /// Pops the next frame ready for zero-copy QUIC `write_chunk` / `write_all_chunks`.
+    /// Uses `header_slab` to amortize 4-byte length prefixes for un-prefixed `Raw` frames.
+    pub async fn pop_bytes(&self, header_slab: &mut BytesMut) -> Option<VideoFrameBytes> {
+        let entry = self.pop_entry().await?;
+        match entry.payload {
+            VideoPayload::PreFramed(framed) => Some(VideoFrameBytes::Single(Bytes::from_owner(
+                framed,
+            ))),
+            VideoPayload::Raw(data) => {
+                let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+                if header_slab.capacity() < VIDEO_FRAME_PREFIX_LEN {
+                    *header_slab = BytesMut::with_capacity(4096);
+                }
+                header_slab.put_u32_le(len);
+                let header = header_slab.split().freeze();
+                if data.is_empty() {
+                    Some(VideoFrameBytes::Single(header))
+                } else {
+                    Some(VideoFrameBytes::HeaderAndBody(header, Bytes::from(data)))
+                }
+            }
+        }
+    }
+
+    pub fn close(&self) {
+        let drained = {
+            let mut guard = match self.state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.closed = true;
+            guard.consumer_waiting = false;
+            std::mem::take(&mut guard.packets)
+        };
+        drop(drained);
         self.notify.notify_waiters();
     }
 
     pub fn dropped_count(&self) -> u64 {
         self.dropped_frames.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of buffers currently cached in the session buffer pool.
+    pub fn pooled_buffer_count(&self) -> usize {
+        self.pool.len()
     }
 }
 
@@ -213,5 +454,78 @@ mod tests {
         q.close();
         assert!(!q.push(vec![1], true));
         assert!(q.pop().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn pooled_prefixed_buffers_recycle_across_frames_and_drops() {
+        let q = VideoQueue::new(2);
+        let mut slab = BytesMut::with_capacity(64);
+
+        // Checkout, fill payload, enqueue, pop as Bytes, then drop Bytes -> buffer returns to pool.
+        let mut b1 = q.checkout_prefixed(6);
+        b1.payload_mut().copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        let ptr1 = b1.as_framed_slice().as_ptr();
+        assert!(q.push_prefixed(b1, true));
+
+        let framed = q.pop_bytes(&mut slab).await.expect("frame");
+        match framed {
+            VideoFrameBytes::Single(bytes) => {
+                assert_eq!(&bytes[..4], &6u32.to_le_bytes());
+                assert_eq!(&bytes[4..], &[1, 2, 3, 4, 5, 6]);
+                assert_eq!(q.pooled_buffer_count(), 0);
+                drop(bytes);
+            }
+            VideoFrameBytes::HeaderAndBody(..) => panic!("expected Single pre-framed chunk"),
+        }
+        assert_eq!(q.pooled_buffer_count(), 1);
+
+        // Next checkout reuses the exact same backing allocation without reallocating.
+        let mut b2 = q.checkout_prefixed(4);
+        b2.payload_mut().copy_from_slice(&[9, 8, 7, 6]);
+        assert_eq!(b2.as_framed_slice().as_ptr(), ptr1);
+        assert_eq!(q.pooled_buffer_count(), 0);
+        assert!(q.push_prefixed(b2, false));
+
+        // Fill queue and trigger a delta drop -> dropped buffer recycles immediately.
+        let b3 = q.checkout_prefixed(4);
+        assert!(q.push_prefixed(b3, false));
+        let b4 = q.checkout_prefixed(4);
+        assert!(!q.push_prefixed(b4, false));
+        assert_eq!(q.pooled_buffer_count(), 1);
+
+        // Closing drains queued buffers back to pool.
+        q.close();
+        assert_eq!(q.pooled_buffer_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn concurrent_push_pop_has_no_lost_wakeups() {
+        let q = Arc::new(VideoQueue::new(VIDEO_QUEUE_CAPACITY));
+        let qc = Arc::clone(&q);
+        let consumer = tokio::spawn(async move {
+            let mut got = 0usize;
+            while let Some(pkt) = qc.pop().await {
+                assert_eq!(pkt.data.len(), 4);
+                got += 1;
+                if got == 500 {
+                    break;
+                }
+            }
+            got
+        });
+
+        for i in 0u32..500 {
+            // Interleave yields so consumer frequently hits the empty slow path.
+            if i % 7 == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert!(q.push(i.to_le_bytes().to_vec(), i % 30 == 0));
+        }
+
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), consumer)
+            .await
+            .expect("no lost wakeup timeout")
+            .expect("consumer join");
+        assert_eq!(got, 500);
     }
 }

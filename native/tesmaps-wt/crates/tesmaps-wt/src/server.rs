@@ -1,8 +1,14 @@
+//! WebTransport (HTTP/3 + QUIC) server for tesmaps with BBR congestion control,
+//! low-latency UDP socket tuning, zero-copy pooled video streaming, and unreliable
+//! datagram touch reception alongside the reliable control bidirectional stream.
+
+use crate::bbr::TesmapsBbrConfig;
 use crate::video_queue::{VideoQueue, VIDEO_QUEUE_CAPACITY};
 use crate::wire::{
-    read_control_frame, write_control_frame, write_video_frame, MSG_TYPE_AUDIO_PCM,
-    MSG_TYPE_CONTROL_JSON, MSG_TYPE_TOUCH_BINARY,
+    is_valid_touch_datagram, write_control_frame_with_buf, write_video_frame_bytes,
+    ControlFrameReader, MSG_TYPE_AUDIO_PCM, MSG_TYPE_CONTROL_JSON, MSG_TYPE_TOUCH_BINARY,
 };
+use bytes::BytesMut;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -12,11 +18,27 @@ use thiserror::Error;
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
 use tokio::sync::{mpsc, oneshot, watch};
 use wtransport::endpoint::endpoint_side;
+use wtransport::quinn;
 use wtransport::{Connection, Endpoint, Identity, ServerConfig, VarInt};
 
 const CONTROL_CHANNEL_CAP: usize = 64;
 const AUDIO_CHANNEL_CAP: usize = 32;
 const DEFAULT_ROLLOVER_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// QUIC initial RTT estimate for Tesla cabin Wi-Fi (default 333ms is >20x too slow for loss/PTO).
+const QUIC_INITIAL_RTT: Duration = Duration::from_millis(15);
+const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const QUIC_SEND_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
+const QUIC_STREAM_RECV_WINDOW_BYTES: u32 = 256 * 1024;
+const QUIC_CONN_RECV_WINDOW_BYTES: u32 = 1024 * 1024;
+const QUIC_DATAGRAM_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Preferred UDP socket send buffer sizes (fallback gracefully on OS caps like macOS maxsockbuf).
+const UDP_SND_BUF_CANDIDATES: [usize; 3] = [1024 * 1024, 512 * 1024, 256 * 1024];
+const UDP_RCV_BUF_BYTES: usize = 256 * 1024;
+/// IP_TOS DSCP AF41 (34 << 2 = 0x88) maps to Wi-Fi WMM AC_VI (Video) priority.
+const DSCP_AF41_TOS: u32 = 0x88;
 
 #[derive(Debug, Error)]
 pub enum ServerError {
@@ -121,7 +143,7 @@ impl TesmapsServer {
             .worker_threads(2)
             .thread_name("tesmaps-wt")
             .enable_all()
-            .on_thread_start(raise_thread_priority)
+            .on_thread_start(configure_worker_thread)
             .build()
             .map_err(ServerError::Runtime)?;
 
@@ -155,7 +177,11 @@ impl TesmapsServer {
         let initial_cert = generate_cert(&params.secret, initial_epoch, params.virtual_ip)?;
         let identity = identity_from_cert(&initial_cert)?;
         let bind_addr = SocketAddr::new(params.bind_ip, params.port);
-        let wt_config = build_wt_server_config(bind_addr, identity);
+        let udp_socket = bind_tuned_udp_socket(bind_addr).map_err(|source| ServerError::Bind {
+            addr: bind_addr,
+            source,
+        })?;
+        let wt_config = build_wt_server_config_with_socket(udp_socket, identity);
 
         let endpoint = {
             let _enter = handle.enter();
@@ -214,6 +240,14 @@ impl TesmapsServer {
         self.shared.active_epoch.load(Ordering::Relaxed)
     }
 
+    /// Returns true if a WebTransport client session is currently active.
+    pub fn has_active_session(&self) -> bool {
+        match self.shared.active_session.read() {
+            Ok(g) => g.is_some(),
+            Err(poisoned) => poisoned.into_inner().is_some(),
+        }
+    }
+
     pub fn dropped_video_frames(&self) -> u64 {
         let base = self.shared.total_dropped_video.load(Ordering::Relaxed);
         let current = self
@@ -227,14 +261,42 @@ impl TesmapsServer {
     }
 
     pub fn send_video(&self, frame_bytes: Vec<u8>, is_keyframe: bool) -> bool {
-        let session = match self.shared.active_session.read() {
-            Ok(g) => g.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
+        let video_queue = {
+            let guard = match self.shared.active_session.read() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            match guard.as_ref() {
+                Some(s) => Arc::clone(&s.video_queue),
+                None => return false,
+            }
         };
-        match session {
-            Some(s) => s.video_queue.push(frame_bytes, is_keyframe),
-            None => false,
+        video_queue.push(frame_bytes, is_keyframe)
+    }
+
+    /// Zero-copy pooled pre-framed video send: checks out a recycled `[4B len LE][payload]` buffer
+    /// from the active session's [`VideoQueue`], invokes `fill` to populate the `payload_len`-byte
+    /// payload directly (e.g., via JNI `GetByteArrayRegion`), and enqueues it for single-write QUIC
+    /// delivery. If no client is connected, `fill` is never called.
+    pub fn send_video_with<F>(&self, payload_len: usize, is_keyframe: bool, fill: F) -> bool
+    where
+        F: FnOnce(&mut [u8]) -> bool,
+    {
+        let video_queue = {
+            let guard = match self.shared.active_session.read() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            match guard.as_ref() {
+                Some(s) => Arc::clone(&s.video_queue),
+                None => return false,
+            }
+        };
+        let mut framed = video_queue.checkout_prefixed(payload_len);
+        if !fill(framed.payload_mut()) {
+            return false;
         }
+        video_queue.push_prefixed(framed, is_keyframe)
     }
 
     pub fn send_audio(&self, frame_bytes: Vec<u8>) -> bool {
@@ -284,7 +346,7 @@ impl TesmapsServer {
 
         if let Some(rt) = maybe_rt {
             if let Some(done_rx) = maybe_done {
-                let _ = rt.block_on(async {
+                rt.block_on(async {
                     let _ = tokio::time::timeout(Duration::from_millis(750), done_rx).await;
                 });
             }
@@ -319,12 +381,23 @@ impl Drop for TesmapsServer {
     }
 }
 
-/// These threads send the video, so they go before other work. -8 is Android's "urgent display".
-fn raise_thread_priority() {
+/// Ensures Tokio worker threads show up as `tesmaps-wt` in `/proc/self/task/*/comm` on Android
+/// and run at urgent-display priority (-8) so video/touch scheduling stays ahead of background work.
+fn configure_worker_thread() {
     #[cfg(target_os = "android")]
-    // SAFETY: a plain system call. 0 means the calling thread.
-    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -8) } != 0 {
-        tracing::warn!("cannot raise the priority of a network thread");
+    unsafe {
+        // SAFETY: PR_SET_NAME copies up to 16 bytes (including NUL terminator) into task->comm.
+        let _ = libc::prctl(
+            libc::PR_SET_NAME,
+            b"tesmaps-wt\0".as_ptr() as libc::c_ulong,
+            0usize,
+            0usize,
+            0usize,
+        );
+        // SAFETY: 0 targets the calling thread; -8 is Android's THREAD_PRIORITY_URGENT_DISPLAY.
+        if libc::setpriority(libc::PRIO_PROCESS, 0, -8) != 0 {
+            tracing::warn!("cannot raise the priority of a network thread");
+        }
     }
 }
 
@@ -338,13 +411,82 @@ fn identity_from_cert(cert: &GeneratedCert) -> Result<Identity, ServerError> {
     ))
 }
 
-fn build_wt_server_config(bind_addr: SocketAddr, identity: Identity) -> ServerConfig {
+/// Builds the tuned QUIC transport config shared by initial startup and epoch-rollover reloads.
+fn build_transport_config() -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+
+    // Low-latency BBR (fixes quinn-proto's startup 200ms ProbeRtt stall and batched-ACK BW bug)
+    // avoids both CUBIC's 50% cwnd collapse on cabin Wi-Fi loss and megabyte bufferbloat.
+    transport.congestion_controller_factory(Arc::new(TesmapsBbrConfig::default()));
+    // Cabin Wi-Fi RTT is single-digit ms; 15ms gives >20x faster initial loss detection than 333ms.
+    transport.initial_rtt(QUIC_INITIAL_RTT);
+    // Bounded send window keeps video queuing tight while leaving headroom above client stream rwnd
+    // so the high-priority Control+Audio stream is never starved by connection flow control.
+    transport.send_window(QUIC_SEND_WINDOW_BYTES);
+    transport.send_fairness(false);
+    transport.stream_receive_window(quinn::VarInt::from_u32(QUIC_STREAM_RECV_WINDOW_BYTES));
+    transport.receive_window(quinn::VarInt::from_u32(QUIC_CONN_RECV_WINDOW_BYTES));
+    transport.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_BUFFER_BYTES));
+    transport.datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER_BYTES);
+    transport.max_idle_timeout(Some(
+        QUIC_IDLE_TIMEOUT
+            .try_into()
+            .expect("20s is a valid QUIC idle timeout"),
+    ));
+    transport.keep_alive_interval(Some(QUIC_KEEP_ALIVE_INTERVAL));
+
+    transport
+}
+
+/// Binds a UDP socket tuned for low-latency video streaming (large SO_SNDBUF/SO_RCVBUF and
+/// best-effort DSCP AF41 / WMM AC_VI Video QoS marking).
+fn bind_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let domain = match bind_addr {
+        SocketAddr::V4(_) => socket2::Domain::IPV4,
+        SocketAddr::V6(_) => socket2::Domain::IPV6,
+    };
+    let socket = socket2::Socket::new(
+        domain,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+
+    for &size in &UDP_SND_BUF_CANDIDATES {
+        if socket.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    let _ = socket.set_recv_buffer_size(UDP_RCV_BUF_BYTES);
+
+    match bind_addr {
+        SocketAddr::V4(_) => {
+            let _ = socket.set_tos_v4(DSCP_AF41_TOS);
+        }
+        SocketAddr::V6(_) => {
+            #[cfg(unix)]
+            let _ = socket.set_tclass_v6(DSCP_AF41_TOS);
+        }
+    }
+
+    socket.bind(&bind_addr.into())?;
+    Ok(std::net::UdpSocket::from(socket))
+}
+
+fn build_wt_server_config_with_socket(
+    udp_socket: std::net::UdpSocket,
+    identity: Identity,
+) -> ServerConfig {
+    ServerConfig::builder()
+        .with_bind_socket(udp_socket)
+        .with_custom_transport(identity, build_transport_config())
+        .build()
+}
+
+/// Builds a ServerConfig for `endpoint.reload_config(..., false)` without re-binding UDP.
+fn build_wt_server_config_for_reload(bind_addr: SocketAddr, identity: Identity) -> ServerConfig {
     ServerConfig::builder()
         .with_bind_address(bind_addr)
-        .with_identity(identity)
-        .keep_alive_interval(Some(Duration::from_secs(5)))
-        .max_idle_timeout(Some(Duration::from_secs(20)))
-        .expect("20s is a valid QUIC idle timeout")
+        .with_custom_transport(identity, build_transport_config())
         .build()
 }
 
@@ -382,7 +524,7 @@ async fn run_accept_loop(
                         .and_then(|c| identity_from_cert(&c))
                     {
                         Ok(identity) => {
-                            let new_cfg = build_wt_server_config(bind_addr, identity);
+                            let new_cfg = build_wt_server_config_for_reload(bind_addr, identity);
                             match endpoint.reload_config(new_cfg, false) {
                                 Ok(()) => {
                                     loaded_epoch = now_epoch;
@@ -538,6 +680,7 @@ async fn handle_incoming_session(
         // Lower priority than Control+Audio stream so touch/ping/audio never stall behind IDR frames.
         video_send.set_priority(0);
 
+        let mut header_slab = BytesMut::with_capacity(4096);
         loop {
             tokio::select! {
                 biased;
@@ -546,13 +689,15 @@ async fn handle_incoming_session(
                         break;
                     }
                 }
-                pkt = video_q.pop() => {
+                pkt = video_q.pop_bytes(&mut header_slab) => {
                     match pkt {
-                        Some(packet) => {
-                            if let Err(e) = write_video_frame(&mut video_send, &packet.data).await {
+                        Some(frame) => {
+                            if let Err(e) = write_video_frame_bytes(&mut video_send, frame).await {
                                 tracing::debug!("video stream write ended: {e}");
                                 break;
                             }
+                            // Yield cooperatively via Tokio budget so video bursts cannot starve Control+Audio.
+                            tokio::task::consume_budget().await;
                         }
                         None => break,
                     }
@@ -569,6 +714,37 @@ async fn handle_incoming_session(
     let ctrl_task = tokio::spawn(async move {
         run_control_bidi_stream(ctrl_conn, control_rx, audio_rx, ctrl_callbacks, ctrl_cancel_rx)
             .await;
+    });
+
+    // Task C: Unreliable WebTransport Datagram Touch Receiver (0x10 MOVE events with zero HOL).
+    let dgram_conn = Arc::clone(&connection);
+    let dgram_callbacks = Arc::clone(&callbacks);
+    let mut dgram_cancel_rx = cancel_rx.clone();
+    let dgram_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                res = dgram_cancel_rx.changed() => {
+                    if res.is_err() || *dgram_cancel_rx.borrow() {
+                        break;
+                    }
+                }
+                dgram = dgram_conn.receive_datagram() => {
+                    match dgram {
+                        Ok(d) => {
+                            let bytes: &[u8] = &d;
+                            if is_valid_touch_datagram(bytes) {
+                                dgram_callbacks.on_touch_event(bytes);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!("datagram receive loop ended: {e}");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     });
 
     // Wait for client disconnect, session replacement, or server shutdown.
@@ -594,6 +770,7 @@ async fn handle_incoming_session(
     video_queue.close();
     video_task.abort();
     ctrl_task.abort();
+    dgram_task.abort();
 
     // Only clear slot and fire on_client_disconnected if we are STILL the active session.
     let was_active = {
@@ -644,12 +821,13 @@ async fn run_control_bidi_stream(
         }
     };
 
-    // Prioritize Control + Audio above Video Uni stream.
+    // Prioritize Control + Audio strictly above Video Uni stream.
     ctrl_send.set_priority(10);
 
     let mut reader_cancel = cancel_rx.clone();
     let reader_callbacks = Arc::clone(&callbacks);
     let reader = tokio::spawn(async move {
+        let mut frame_reader = ControlFrameReader::new();
         loop {
             tokio::select! {
                 biased;
@@ -658,18 +836,18 @@ async fn run_control_bidi_stream(
                         break;
                     }
                 }
-                frame = read_control_frame(&mut ctrl_recv) => {
-                    match frame {
-                        Ok(Some((MSG_TYPE_CONTROL_JSON, payload))) => {
-                            reader_callbacks.on_control_message(&payload);
-                        }
-                        Ok(Some((MSG_TYPE_TOUCH_BINARY, payload))) => {
-                            reader_callbacks.on_touch_event(&payload);
-                        }
-                        Ok(Some((other, _))) => {
+                frame = frame_reader.next_frame(&mut ctrl_recv, |msg_type, payload| {
+                    match msg_type {
+                        MSG_TYPE_CONTROL_JSON => reader_callbacks.on_control_message(payload),
+                        MSG_TYPE_TOUCH_BINARY => reader_callbacks.on_touch_event(payload),
+                        other => {
                             tracing::warn!("ignoring unexpected inbound control msgType=0x{other:02x}");
                         }
-                        Ok(None) => break,
+                    }
+                }) => {
+                    match frame {
+                        Ok(true) => {}
+                        Ok(false) => break,
                         Err(e) => {
                             tracing::debug!("control stream read ended: {e}");
                             break;
@@ -681,6 +859,7 @@ async fn run_control_bidi_stream(
     });
 
     let writer = tokio::spawn(async move {
+        let mut scratch = Vec::with_capacity(4096);
         loop {
             tokio::select! {
                 biased;
@@ -692,7 +871,7 @@ async fn run_control_bidi_stream(
                 maybe_ctrl = control_rx.recv() => {
                     match maybe_ctrl {
                         Some(json) => {
-                            if let Err(e) = write_control_frame(&mut ctrl_send, MSG_TYPE_CONTROL_JSON, &json).await {
+                            if let Err(e) = write_control_frame_with_buf(&mut ctrl_send, MSG_TYPE_CONTROL_JSON, &json, &mut scratch).await {
                                 tracing::debug!("control json write ended: {e}");
                                 break;
                             }
@@ -703,7 +882,7 @@ async fn run_control_bidi_stream(
                 maybe_audio = audio_rx.recv() => {
                     match maybe_audio {
                         Some(pcm) => {
-                            if let Err(e) = write_control_frame(&mut ctrl_send, MSG_TYPE_AUDIO_PCM, &pcm).await {
+                            if let Err(e) = write_control_frame_with_buf(&mut ctrl_send, MSG_TYPE_AUDIO_PCM, &pcm, &mut scratch).await {
                                 tracing::debug!("audio pcm write ended: {e}");
                                 break;
                             }
@@ -722,8 +901,10 @@ async fn run_control_bidi_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::{read_control_frame, write_control_frame};
     use std::net::Ipv4Addr;
     use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
     use wtransport::tls::Sha256Digest;
     use wtransport::ClientConfig;
 
@@ -732,6 +913,7 @@ mod tests {
         disconnected: AtomicUsize,
         controls: Mutex<Vec<Vec<u8>>>,
         touches: Mutex<Vec<Vec<u8>>>,
+        touch_rx_times: Mutex<Vec<Instant>>,
         errors: Mutex<Vec<String>>,
     }
 
@@ -742,6 +924,7 @@ mod tests {
                 disconnected: AtomicUsize::new(0),
                 controls: Mutex::new(Vec::new()),
                 touches: Mutex::new(Vec::new()),
+                touch_rx_times: Mutex::new(Vec::new()),
                 errors: Mutex::new(Vec::new()),
             }
         }
@@ -758,6 +941,7 @@ mod tests {
             self.controls.lock().unwrap().push(json_utf8.to_vec());
         }
         fn on_touch_event(&self, touch_bytes: &[u8]) {
+            self.touch_rx_times.lock().unwrap().push(Instant::now());
             self.touches.lock().unwrap().push(touch_bytes.to_vec());
         }
         fn on_server_error(&self, message: &str) {
@@ -822,7 +1006,9 @@ mod tests {
         let audio = crate::wire::encode_audio_pcm_frame(1, 0x04, 48_000, 1000, &[1, 2, 3, 4]);
         assert!(server.send_audio(audio.clone()));
 
-        let video_frame = vec![0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x07, 0x38, 0x04, 0, 0, 0, 1, 0x67];
+        let video_frame = vec![
+            0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x07, 0x38, 0x04, 0, 0, 0, 1, 0x67,
+        ];
         assert!(server.send_video(video_frame.clone(), true));
 
         // Client reads Control JSON + Audio PCM back from Control Bidi Stream.
@@ -915,6 +1101,182 @@ mod tests {
         server.stop_async().await;
     }
 
+    #[tokio::test]
+    async fn datagram_touch_e2e_delivery_latency_and_filtering() {
+        let cb = Arc::new(TestCallbacks::new());
+        let params = ServerParams {
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            secret: "TESMAPS1".to_string(),
+            virtual_ip: Ipv4Addr::LOCALHOST,
+            epoch_provider: None,
+            rollover_check_interval: Duration::from_secs(30),
+        };
+        let server =
+            TesmapsServer::start_on_handle(tokio::runtime::Handle::current(), params, cb.clone())
+                .expect("start server");
+        let port = server.local_addr().port();
+
+        let certs = tesmaps_cert::generate_epoch_window(
+            "TESMAPS1",
+            server.active_epoch(),
+            Ipv4Addr::LOCALHOST,
+        )
+        .unwrap();
+        let hashes: Vec<Sha256Digest> = certs
+            .iter()
+            .map(|c| Sha256Digest::new(c.sha256_hash))
+            .collect();
+        let client_cfg = ClientConfig::builder()
+            .with_bind_default()
+            .with_server_certificate_hashes(hashes)
+            .build();
+        let client_ep = Endpoint::client(client_cfg).unwrap();
+        let conn = client_ep
+            .connect(format!("https://127.0.0.1:{port}/wt"))
+            .await
+            .unwrap();
+
+        // Open control bidi stream to prove reliable + datagram touches coexist cleanly.
+        let (mut c_send, _c_recv) = conn.open_bi().await.unwrap().await.unwrap();
+        let _v_recv = conn.accept_uni().await.unwrap();
+
+        // Send malformed / non-touch datagrams: server must silently ignore them.
+        conn.send_datagram([0x10, 0x02, 0x00, 0x01, 0, 0]).unwrap(); // too short
+        conn.send_datagram([0x01, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap(); // wrong magic
+        conn.send_datagram([0x10, 0x02, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap(); // 0 pointers
+
+        // Reliable DOWN over control bidi.
+        let down = vec![0x10, 0x00, 0x00, 0x01, 1, 0, 100, 0, 200, 0, 0, 0];
+        write_control_frame(&mut c_send, MSG_TYPE_TOUCH_BINARY, &down)
+            .await
+            .unwrap();
+
+        // 20 unreliable MOVE datagrams while measuring loopback latency.
+        let move_count = 20usize;
+        let mut tx_times = Vec::with_capacity(move_count);
+        for i in 0..move_count {
+            let x = (1000 + i as u16 * 100).to_le_bytes();
+            let y = (2000 + i as u16 * 50).to_le_bytes();
+            let dgram = [0x10, 0x02, 0x00, 0x01, 1, 0, x[0], x[1], y[0], y[1], 0, 0];
+            tx_times.push(Instant::now());
+            conn.send_datagram(dgram).unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        // Wait briefly for all 1 + 20 valid touch events.
+        let expected_total = 1 + move_count;
+        for _ in 0..100 {
+            if cb.touches.lock().unwrap().len() >= expected_total {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        let touches = cb.touches.lock().unwrap().clone();
+        assert_eq!(
+            touches.len(),
+            expected_total,
+            "expected 1 reliable + {move_count} datagram touches (malformed filtered)"
+        );
+        assert!(touches.iter().any(|t| t == &down));
+        let dgram_moves: Vec<&Vec<u8>> = touches.iter().filter(|t| t[1] == 0x02).collect();
+        assert_eq!(dgram_moves.len(), move_count);
+
+        let rx_times = cb.touch_rx_times.lock().unwrap().clone();
+        let mut latencies_us: Vec<u128> = tx_times
+            .iter()
+            .zip(rx_times.iter().skip(1))
+            .map(|(tx, rx)| rx.saturating_duration_since(*tx).as_micros())
+            .collect();
+        latencies_us.sort_unstable();
+        let p50_us = latencies_us[latencies_us.len() / 2];
+        assert!(
+            p50_us < 20_000,
+            "datagram touch loopback p50 latency too high: {p50_us} us"
+        );
+
+        conn.close(VarInt::from_u32(0), b"done");
+        server.stop_async().await;
+    }
+
+    #[tokio::test]
+    async fn send_video_with_pooled_prefixed_matches_wire_contract() {
+        let cb = Arc::new(TestCallbacks::new());
+        let params = ServerParams {
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            secret: "TESMAPS1".to_string(),
+            virtual_ip: Ipv4Addr::LOCALHOST,
+            epoch_provider: None,
+            rollover_check_interval: Duration::from_secs(30),
+        };
+        let server =
+            TesmapsServer::start_on_handle(tokio::runtime::Handle::current(), params, cb.clone())
+                .expect("start server");
+
+        // Disconnected call must skip `fill` entirely and return false.
+        let mut fill_called = false;
+        assert!(!server.send_video_with(16, true, |_| {
+            fill_called = true;
+            true
+        }));
+        assert!(!fill_called);
+
+        let port = server.local_addr().port();
+        let certs = tesmaps_cert::generate_epoch_window(
+            "TESMAPS1",
+            server.active_epoch(),
+            Ipv4Addr::LOCALHOST,
+        )
+        .unwrap();
+        let hashes: Vec<Sha256Digest> = certs
+            .iter()
+            .map(|c| Sha256Digest::new(c.sha256_hash))
+            .collect();
+        let client_cfg = ClientConfig::builder()
+            .with_bind_default()
+            .with_server_certificate_hashes(hashes)
+            .build();
+        let client_ep = Endpoint::client(client_cfg).unwrap();
+        let conn = client_ep
+            .connect(format!("https://127.0.0.1:{port}/wt"))
+            .await
+            .unwrap();
+        let mut v_recv = conn.accept_uni().await.unwrap();
+
+        let frames: Vec<Vec<u8>> = (0..5u8)
+            .map(|i| {
+                let mut f = vec![0x01, u8::from(i == 0), i, 0];
+                f.extend(std::iter::repeat_n(0xA0 + i, 1024 + (i as usize) * 128));
+                f
+            })
+            .collect();
+
+        for (i, frame) in frames.iter().enumerate() {
+            assert!(server.send_video_with(frame.len(), i == 0, |dst| {
+                dst.copy_from_slice(frame);
+                true
+            }));
+        }
+
+        for expected in &frames {
+            let mut len_buf = [0u8; 4];
+            v_recv.read_exact(&mut len_buf).await.unwrap();
+            let vlen = u32::from_le_bytes(len_buf) as usize;
+            assert_eq!(vlen, expected.len());
+            let mut got = vec![0u8; vlen];
+            v_recv.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, expected);
+        }
+
+        assert_eq!(server.dropped_video_frames(), 0);
+        conn.close(VarInt::from_u32(0), b"done");
+        server.stop_async().await;
+    }
+
     #[test]
     fn owned_runtime_start_stop_immediate_restart_same_port() {
         let cb1 = Arc::new(TestCallbacks::new());
@@ -936,5 +1298,165 @@ mod tests {
         let server2 = TesmapsServer::start_owned(params2, cb2).expect("restart same port");
         assert_eq!(server2.local_addr().port(), bound_port);
         server2.stop();
+    }
+
+    #[test]
+    fn tuned_udp_socket_and_transport_config_build_cleanly() {
+        let sock = bind_tuned_udp_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .expect("tuned UDP socket binds on localhost");
+        assert!(sock.local_addr().unwrap().port() > 0);
+        let _transport = build_transport_config();
+    }
+
+    #[tokio::test]
+    async fn sustained_video_load_keeps_ping_and_datagram_touch_responsive() {
+        struct EchoCallbacks {
+            server: Mutex<Option<Arc<TesmapsServer>>>,
+            touches: AtomicUsize,
+            touch_rx_times: Mutex<Vec<Instant>>,
+        }
+        impl ServerCallbacks for EchoCallbacks {
+            fn on_client_connected(&self, _: &str) {}
+            fn on_client_disconnected(&self, _: &str) {}
+            fn on_control_message(&self, json_utf8: &[u8]) {
+                if let Some(srv) = self.server.lock().unwrap().as_ref() {
+                    let _ = srv.send_control(json_utf8.to_vec());
+                }
+            }
+            fn on_touch_event(&self, _: &[u8]) {
+                self.touch_rx_times.lock().unwrap().push(Instant::now());
+                self.touches.fetch_add(1, Ordering::Relaxed);
+            }
+            fn on_server_error(&self, msg: &str) {
+                panic!("unexpected server error: {msg}");
+            }
+        }
+
+        let cb = Arc::new(EchoCallbacks {
+            server: Mutex::new(None),
+            touches: AtomicUsize::new(0),
+            touch_rx_times: Mutex::new(Vec::new()),
+        });
+        let params = ServerParams {
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            secret: "TESMAPS1".to_string(),
+            virtual_ip: Ipv4Addr::LOCALHOST,
+            epoch_provider: None,
+            rollover_check_interval: Duration::from_secs(30),
+        };
+        let server = Arc::new(
+            TesmapsServer::start_on_handle(tokio::runtime::Handle::current(), params, cb.clone())
+                .expect("start server"),
+        );
+        *cb.server.lock().unwrap() = Some(Arc::clone(&server));
+        let port = server.local_addr().port();
+
+        let certs = tesmaps_cert::generate_epoch_window(
+            "TESMAPS1",
+            server.active_epoch(),
+            Ipv4Addr::LOCALHOST,
+        )
+        .unwrap();
+        let hashes: Vec<Sha256Digest> = certs
+            .iter()
+            .map(|c| Sha256Digest::new(c.sha256_hash))
+            .collect();
+        let client_cfg = ClientConfig::builder()
+            .with_bind_default()
+            .with_server_certificate_hashes(hashes)
+            .build();
+        let client_ep = Endpoint::client(client_cfg).unwrap();
+        let conn = client_ep
+            .connect(format!("https://127.0.0.1:{port}/wt"))
+            .await
+            .unwrap();
+
+        let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await.unwrap().await.unwrap();
+        let mut video_recv = conn.accept_uni().await.unwrap();
+
+        // Blast 300 x 64KiB frames using pooled send_video_with and wait until 100 frames have
+        // flowed through steady-state BBR before measuring mid-stream ping & datagram touch RTT.
+        let total_frames = 300usize;
+        let frame_size = 64 * 1024usize;
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let received_frames = Arc::new(AtomicUsize::new(0));
+        let in_flight_rx = Arc::clone(&in_flight);
+        let received_rx = Arc::clone(&received_frames);
+
+        let rx_task = tokio::spawn(async move {
+            let mut len_buf = [0u8; 4];
+            let mut buf = vec![0u8; frame_size];
+            for _ in 0..total_frames {
+                video_recv.read_exact(&mut len_buf).await.unwrap();
+                let len = u32::from_le_bytes(len_buf) as usize;
+                assert_eq!(len, frame_size);
+                video_recv.read_exact(&mut buf).await.unwrap();
+                in_flight_rx.fetch_sub(1, Ordering::Relaxed);
+                received_rx.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let srv_prod = Arc::clone(&server);
+        let in_flight_tx = Arc::clone(&in_flight);
+        let prod_task = tokio::spawn(async move {
+            let template = vec![0x5Au8; frame_size];
+            for i in 0..total_frames {
+                while in_flight_tx.load(Ordering::Relaxed) >= 24 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(srv_prod.send_video_with(frame_size, i % 60 == 0, |dst| {
+                    dst.copy_from_slice(&template);
+                    dst[0] = 0x01;
+                    true
+                }));
+                in_flight_tx.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        // Wait until steady-state video blast is well underway (100+ frames received).
+        while received_frames.load(Ordering::Relaxed) < 100 {
+            tokio::task::yield_now().await;
+        }
+
+        let ping_payload = br#"{"type":"ping","seq":99}"#;
+        let touch_dgram = [0x10u8, 0x02, 0x00, 0x01, 1, 0, 0, 128, 0, 64, 0, 0];
+        let mut ping_rtts_us = Vec::with_capacity(20);
+        let mut dgram_tx_times = Vec::with_capacity(20);
+
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            write_control_frame(&mut ctrl_send, MSG_TYPE_CONTROL_JSON, ping_payload)
+                .await
+                .unwrap();
+            let reply = read_control_frame(&mut ctrl_recv).await.unwrap();
+            assert!(reply.is_some());
+            ping_rtts_us.push(t0.elapsed().as_micros());
+
+            dgram_tx_times.push(Instant::now());
+            conn.send_datagram(touch_dgram).unwrap();
+        }
+
+        prod_task.await.unwrap();
+        rx_task.await.unwrap();
+
+        for _ in 0..50 {
+            if cb.touches.load(Ordering::Relaxed) >= 20 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(cb.touches.load(Ordering::Relaxed), 20);
+        assert_eq!(server.dropped_video_frames(), 0);
+
+        ping_rtts_us.sort_unstable();
+        let ping_p50_us = ping_rtts_us[ping_rtts_us.len() / 2];
+        assert!(
+            ping_p50_us < 20_000,
+            "mid-stream ping p50 too high under video blast: {ping_p50_us} us"
+        );
+
+        conn.close(VarInt::from_u32(0), b"done");
+        server.stop_async().await;
     }
 }

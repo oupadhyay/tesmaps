@@ -129,6 +129,9 @@ class WebTransportBridge(
         isKeyframe: Boolean,
     ): Boolean {
         if (handle == 0L) return false
+        if (offset < 0 || length < 0 || offset > buffer.size || length > buffer.size - offset) {
+            return false
+        }
         if (backend != null) {
             return backend.sendVideoSlice(handle, buffer, offset, length, isKeyframe)
         }
