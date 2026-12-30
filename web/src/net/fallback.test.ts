@@ -1,39 +1,62 @@
 import { describe, expect, it } from "vitest";
-import { LinkWatch, STALL_MS, TransportChooser } from "./fallback.ts";
+import { DEAD_MS, GRACE_MS, LinkWatch, SILENT_MS, STALL_MS, TransportChooser } from "./fallback.ts";
 
-/** Runs the watch once a second and returns the first stall as "second: reason". */
-function run(seconds: number, each: (watch: LinkWatch, now: number, second: number) => void): string | null {
+const TICK_MS = 250;
+
+/** Runs the watch four times a second and returns the first stall as "second: reason". */
+function run(seconds: number, each: (watch: LinkWatch, now: number) => void): string | null {
   const watch = new LinkWatch(0);
-  for (let s = 1; s <= seconds; s++) {
-    each(watch, s * 1000, s);
-    const stall = watch.check(s * 1000);
-    if (stall) return `${s}: ${stall}`;
+  for (let now = TICK_MS; now <= seconds * 1000; now += TICK_MS) {
+    each(watch, now);
+    const stall = watch.check(now);
+    if (stall) return `${now / 1000}: ${stall}`;
   }
   return null;
 }
 
 describe("LinkWatch", () => {
   it("accepts a still picture for as long as the phone answers", () => {
-    expect(run(600, (w, now, s) => {
-      if (s === 1) { w.onVideoData(now); w.onVideoFrame(9); }
-      if (s % 2 === 0) { w.onData(now); w.onPong(9, now); }
+    expect(run(600, (w, now) => {
+      if (now === TICK_MS) { w.onVideoData(now); w.onVideoFrame(9); }
+      if (now % 500 === 0) { w.onData(now); w.onPong(9, now); }
+      w.onPhoneAnswered(now);
     })).toBeNull();
   });
 
-  it("reports a silent link", () => {
-    expect(run(60, (w, now, s) => { if (s <= 10) w.onData(now); })).toBe("15: went silent");
+  it("asks for a sign of life only while nothing arrives", () => {
+    const watch = new LinkWatch(0);
+    watch.onData(1000);
+    expect([1250, 1500, 2500].map((now) => [watch.isQuiet(now), watch.isSilent(now)]))
+      .toEqual([[false, false], [true, false], [true, true]]);
+  });
+
+  it("keeps the connection in an outage, until the phone has given it up", () => {
+    expect(run(60, (w, now) => { if (now <= 10_000) w.onData(now); })).toBe(`${10 + DEAD_MS / 1000}: went silent`);
+  });
+
+  it("keeps the connection when the stream comes back together with the phone", () => {
+    expect(run(60, (w, now) => {
+      if (now <= 10_000 || now >= 16_000) w.onData(now);
+      if (now >= 15_750) w.onPhoneAnswered(now);
+    })).toBeNull();
+  });
+
+  it("gives up a silent connection soon after the phone answered elsewhere", () => {
+    const at = 10_000 + SILENT_MS;
+    const stall = run(60, (w, now) => { if (now <= 10_000) w.onData(now); else w.onPhoneAnswered(now); });
+    expect(stall).toBe(`${(at + Math.ceil(GRACE_MS / TICK_MS) * TICK_MS) / 1000}: went silent`);
   });
 
   it("reports missing video although the phone answers", () => {
-    expect(run(60, (w, now, s) => {
-      if (s <= 10) { w.onVideoData(now); w.onVideoFrame(s); }
-      if (s % 2 === 0) { w.onData(now); w.onPong(s, now); }
-    })).toBe("17: video stopped arriving");
+    expect(run(60, (w, now) => {
+      if (now <= 10_000) { w.onVideoData(now); w.onVideoFrame(now / 1000); }
+      if (now % 2000 === 0) { w.onData(now); w.onPong(now / 1000, now); }
+    })).toBe(`${12 + STALL_MS / 1000}: video stopped arriving`);
   });
 
   it("reports video that never started, but not a phone without video", () => {
     const pong = (seq?: number) => run(60, (w, now) => { w.onData(now); w.onPong(seq, now); });
-    expect(pong(3)).toBe("6: video stopped arriving");
+    expect(pong(3)).toBe("5.25: video stopped arriving");
     expect(pong(undefined)).toBeNull();
   });
 
@@ -44,8 +67,9 @@ describe("LinkWatch", () => {
   it("ignores the time a page was suspended", () => {
     const watch = new LinkWatch(0);
     expect(watch.check(60_000)).toBeNull();
-    for (let t = 61_000; t < 60_000 + STALL_MS; t += 1000) expect(watch.check(t)).toBeNull();
-    expect(watch.check(60_000 + STALL_MS)).toBe("went silent");
+    expect(watch.isSilent(60_000 + SILENT_MS - 1)).toBe(false);
+    for (let t = 60_000 + TICK_MS; t < 60_000 + DEAD_MS; t += TICK_MS) expect(watch.check(t)).toBeNull();
+    expect(watch.check(60_000 + DEAD_MS)).toBe("went silent");
   });
 });
 
@@ -58,6 +82,28 @@ describe("TransportChooser", () => {
     expect(chooser.next(null)).toBe("ws");
     expect(chooser.fallbackReason).toBe("stalled");
     chooser.reset();
+    expect(chooser.next("wt")).toBe("wt");
+  });
+
+  it("tries UDP once more after silence, and moves to TCP if that connection goes silent too", () => {
+    const chooser = new TransportChooser(() => true);
+    chooser.next("wt");
+    chooser.onConnected(0);
+    chooser.onSilent("wt", "went silent", 100_000);
+    expect(chooser.next("wt")).toBe("wt");
+    chooser.onConnected(101_000);
+    chooser.onSilent("wt", "went silent", 110_000);
+    expect(chooser.next("wt")).toBe("ws");
+    expect(chooser.fallbackReason).toBe("went silent");
+  });
+
+  it("stays on UDP through outages that are far apart", () => {
+    const chooser = new TransportChooser(() => true);
+    for (let outage = 0; outage < 5; outage++) {
+      expect(chooser.next("wt")).toBe("wt");
+      chooser.onConnected(outage * 60_000);
+      chooser.onSilent("wt", "went silent", outage * 60_000 + 50_000);
+    }
     expect(chooser.next("wt")).toBe("wt");
   });
 

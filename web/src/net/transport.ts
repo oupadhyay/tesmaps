@@ -19,7 +19,7 @@ import {
   type VideoPacket
 } from "../protocol/wire.ts";
 import { LinkWatch, TransportChooser } from "./fallback.ts";
-import { fetchCodeAccepted, fetchPhoneSetup, webSocketAuthToken, webSocketUrl, type TransportMode } from "./mode.ts";
+import { fetchCodeAccepted, waitForPhone, webSocketAuthToken, webSocketUrl, type TransportMode } from "./mode.ts";
 import { buildWebTransportUrl } from "./storage.ts";
 
 export type TransportState =
@@ -64,12 +64,21 @@ export interface TransportCallbacks {
   onRttUpdate: (rttMs: number) => void;
 }
 
-const RECONNECT_DELAYS_MS = [1000, 1500, 2500, 4000, 5000] as const;
+/** The first new attempt starts at once. The later ones find a phone that comes back within a second. */
+const RECONNECT_DELAYS_MS = [0, 500, 500, 1000] as const;
+/** The phone is probably off or away, so ask less often. */
+const RECONNECT_SLOWLY_AFTER = 60;
+const RECONNECT_SLOWLY_MS = 5000;
 const PING_INTERVAL_MS = 2000;
-const WATCH_INTERVAL_MS = 1000;
+/** Also the time between two pings while nothing arrives. */
+const WATCH_INTERVAL_MS = 250;
 const CONNECT_TIMEOUT_MS = 8000;
-/** TCP does not report a vanished phone for minutes, so treat a silent WebSocket as closed. */
-const WS_SILENCE_TIMEOUT_MS = 8000;
+/** For a new connection right after the phone answered over TCP: UDP that works needs only two round trips. */
+const RECOVERY_TIMEOUT_MS = 2500;
+/** How long one question to the phone's page server may take, all repetitions included. */
+const ASK_PHONE_MS = 2000;
+/** The phone may answer over UDP but not over TCP. So every eighth attempt goes ahead without its answer. */
+const BLIND_ATTEMPT_EVERY = 8;
 /** "Another page took over", as a WebSocket close code. WebTransport sends a `replaced` message instead. */
 const WS_CLOSE_REPLACED = 4001;
 const JSON_OPEN_BRACE = 0x7b;
@@ -83,14 +92,13 @@ export class TesmapsTransport {
   private config: TransportConfig | null = null;
   private transport: WebTransportInstance | null = null;
   private socket: WebSocket | null = null;
-  private lastSocketRxAt = 0;
   private connectTimer: number | null = null;
   private mode: TransportMode = "wt";
   private readonly chooser = new TransportChooser(isWebTransportSupported);
   private linkWatch: LinkWatch | null = null;
   private watchTimer: number | null = null;
+  private isAskingPhone = false;
   private controlWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
-  private writeChain: Promise<void> = Promise.resolve();
   private generation = 0;
   private autoReconnect = false;
   private reconnectAttempt = 0;
@@ -158,6 +166,7 @@ export class TesmapsTransport {
 
   /** Trigger immediate retry if currently waiting on reconnect timer (e.g., on visibility/online). */
   nudgeReconnect(): void {
+    if (this.isConnected()) this.sendPing();
     if (this.autoReconnect && this.status.state === "reconnecting" && this.config) {
       this.clearReconnectTimer();
       void this.openConnection();
@@ -192,17 +201,8 @@ export class TesmapsTransport {
   }
 
   private enqueueControlWrite(bytes: Uint8Array): void {
-    const writer = this.controlWriter;
-    if (!writer) return;
-    const gen = this.generation;
-    this.writeChain = this.writeChain
-      .then(async () => {
-        if (gen !== this.generation || this.controlWriter !== writer) return;
-        await writer.write(bytes);
-      })
-      .catch(() => {
-        // Stream closure is handled by the session lifecycle promise
-      });
+    // The stream keeps the order of the writes by itself. Its session reports a closed stream.
+    this.controlWriter?.write(bytes).catch(() => {});
   }
 
   private async openConnection(): Promise<void> {
@@ -218,8 +218,13 @@ export class TesmapsTransport {
     }
 
     // Asked before every attempt, so a switch in the phone app also reaches a client that lost its link.
-    const setup = await fetchPhoneSetup();
+    const setup = await waitForPhone(ASK_PHONE_MS);
     if (gen !== this.generation) return;
+    const isBlind = this.reconnectAttempt % BLIND_ATTEMPT_EVERY === 0;
+    if (!setup && this.chooser.phoneServesPage && this.reconnectAttempt > 0 && !isBlind) {
+      this.handleSessionEnded(gen, "The phone does not answer");
+      return;
+    }
     if (await this.callbacks.onPageBuild(setup?.page ?? null)) return;
     if (gen !== this.generation) return;
     const selected = setup?.mode ?? null;
@@ -235,9 +240,10 @@ export class TesmapsTransport {
 
   private startConnectTimer(gen: number): void {
     this.clearConnectTimer();
+    const isRecovery = this.reconnectAttempt > 0 && this.status.phoneAnswered;
     this.connectTimer = window.setTimeout(
       () => this.handleConnectFailed(gen, "Connection timed out"),
-      CONNECT_TIMEOUT_MS
+      isRecovery ? RECOVERY_TIMEOUT_MS : CONNECT_TIMEOUT_MS
     );
   }
 
@@ -268,7 +274,6 @@ export class TesmapsTransport {
       if (gen !== this.generation) return;
       opened = true;
       this.clearConnectTimer();
-      this.lastSocketRxAt = performance.now();
       this.reconnectAttempt = 0;
       this.emitStatus({
         state: "connected",
@@ -276,11 +281,12 @@ export class TesmapsTransport {
         reconnectAttempt: 0
       });
       this.startPingLoop(gen);
+      this.startLinkWatch(gen);
       this.callbacks.onConnected();
     };
     socket.onmessage = (event: MessageEvent<ArrayBuffer>) => {
       if (gen !== this.generation) return;
-      this.lastSocketRxAt = performance.now();
+      this.linkWatch?.onData(performance.now());
       this.handleSocketPayload(new Uint8Array(event.data));
     };
     // The browser hides why a WebSocket failed; onclose always follows onerror.
@@ -372,8 +378,8 @@ export class TesmapsTransport {
 
       this.clearConnectTimer();
       this.controlWriter = bidi.writable.getWriter();
-      this.writeChain = Promise.resolve();
       this.reconnectAttempt = 0;
+      this.chooser.onConnected(performance.now());
 
       this.emitStatus({
         state: "connected",
@@ -556,37 +562,58 @@ export class TesmapsTransport {
   private startPingLoop(gen: number): void {
     this.clearPingTimer();
     this.pendingPings.clear();
-    const sendPing = () => {
-      if (gen !== this.generation || !this.isConnected()) return;
-      if (this.socket && performance.now() - this.lastSocketRxAt > WS_SILENCE_TIMEOUT_MS) {
-        this.handleSessionEnded(gen, "TCP connection went silent");
-        return;
-      }
-      const seq = ++this.pingSeq;
-      this.pendingPings.set(seq, performance.now());
-      if (this.pendingPings.size > 16) {
-        const oldest = this.pendingPings.keys().next().value;
-        if (oldest !== undefined) this.pendingPings.delete(oldest);
-      }
-      this.sendJson({ type: "ping", seq, clientTsMs: Date.now() });
-    };
-    sendPing();
-    this.pingTimer = window.setInterval(sendPing, PING_INTERVAL_MS);
+    this.sendPing();
+    this.pingTimer = window.setInterval(() => {
+      if (gen === this.generation && this.isConnected()) this.sendPing();
+    }, PING_INTERVAL_MS);
+  }
+
+  private sendPing(): void {
+    const seq = ++this.pingSeq;
+    this.pendingPings.set(seq, performance.now());
+    if (this.pendingPings.size > 16) {
+      const oldest = this.pendingPings.keys().next().value;
+      if (oldest !== undefined) this.pendingPings.delete(oldest);
+    }
+    this.sendJson({ type: "ping", seq, clientTsMs: Date.now() });
   }
 
   private startLinkWatch(gen: number): void {
-    this.linkWatch = new LinkWatch(performance.now());
+    const watch = new LinkWatch(performance.now());
+    this.linkWatch = watch;
     this.watchTimer = window.setInterval(() => {
       if (gen !== this.generation) return;
-      const stall = this.linkWatch?.check(performance.now());
-      if (stall) this.handleConnectFailed(gen, stall);
+      const now = performance.now();
+      const stall = watch.check(now);
+      if (stall) return this.handleStall(gen, stall);
+      // The answer to one of these brings the stream back as soon as the radio is back: the phone sees that packets
+      // arrive again, and need not wait for its own next attempt.
+      if (watch.isQuiet(now)) this.sendPing();
+      if (watch.isSilent(now)) void this.askPhone(watch);
     }, WATCH_INTERVAL_MS);
+  }
+
+  private async askPhone(watch: LinkWatch): Promise<void> {
+    if (this.isAskingPhone) return;
+    this.isAskingPhone = true;
+    const setup = await waitForPhone(ASK_PHONE_MS);
+    this.isAskingPhone = false;
+    if (setup) watch.onPhoneAnswered(performance.now());
+  }
+
+  private handleStall(gen: number, reason: string): void {
+    if (this.mode === "wt" && reason !== "went silent") return this.handleConnectFailed(gen, reason);
+    // The phone is there, so a new connection works at once, while this one would still wait for its next attempt.
+    this.chooser.onSilent(this.mode, reason, performance.now());
+    this.handleSessionEnded(gen, reason);
   }
 
   /** The transport itself does not work here, unlike a session that worked and was closed. */
   private handleConnectFailed(gen: number, reason: string): void {
     if (gen !== this.generation) return;
-    const leavesUdp = this.chooser.onFailed(this.mode, reason) && this.mode === "wt";
+    // Without an answer from the phone, a failed attempt says nothing about the transport.
+    const isOutage = this.chooser.phoneServesPage && this.status.state !== "connected" && !this.status.phoneAnswered;
+    const leavesUdp = !isOutage && this.chooser.onFailed(this.mode, reason) && this.mode === "wt";
     this.handleSessionEnded(gen, reason, leavesUdp ? 0 : undefined);
     void this.checkCode();
   }
@@ -627,11 +654,12 @@ export class TesmapsTransport {
 
     this.reconnectAttempt += 1;
     const delayIdx = Math.min(this.reconnectAttempt - 1, RECONNECT_DELAYS_MS.length - 1);
-    const delayMs = retryMs ?? RECONNECT_DELAYS_MS[delayIdx]!;
+    const usualMs = this.reconnectAttempt > RECONNECT_SLOWLY_AFTER ? RECONNECT_SLOWLY_MS : RECONNECT_DELAYS_MS[delayIdx]!;
+    const delayMs = retryMs ?? usualMs;
 
     this.emitStatus({
       state: "reconnecting",
-      detail: delayMs === 0 ? `UDP: ${reason}; trying TCP` : `${reason}; retrying in ${(delayMs / 1000).toFixed(1)}s`,
+      detail: retryMs === 0 ? `UDP: ${reason}; trying TCP` : delayMs === 0 ? `${reason}; reconnecting` : `${reason}; retrying in ${(delayMs / 1000).toFixed(1)}s`,
       rttMs: null,
       reconnectAttempt: this.reconnectAttempt
     });
