@@ -5,7 +5,7 @@
 //! for a frame that the queue evicts.
 
 use bytes::Bytes;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
@@ -16,6 +16,9 @@ pub struct Deliveries {
     /// Accepted frames that are not done.
     open: AtomicU32,
     wake: Notify,
+    /// Bytes that QUIC holds: not sent, or not acknowledged.
+    in_quic: AtomicU64,
+    less_in_quic: Notify,
     /// Locked during a report, so that no report of this connection can follow `close`.
     closed: Mutex<bool>,
 }
@@ -29,6 +32,22 @@ impl Deliveries {
     /// Whether the car still owes an acknowledgement.
     pub fn any_open(&self) -> bool {
         self.open.load(Ordering::Acquire) > 0
+    }
+
+    /// Bytes of video that are with QUIC.
+    pub fn in_quic(&self) -> u64 {
+        self.in_quic.load(Ordering::Acquire)
+    }
+
+    /// Waits until QUIC has dropped some video since the last call.
+    pub async fn less_in_quic(&self) {
+        self.less_in_quic.notified().await;
+    }
+
+    /// Counts `data` as being with QUIC until QUIC drops it.
+    pub fn hand_over(self: &Arc<Self>, data: Bytes) -> Bytes {
+        self.in_quic.fetch_add(data.len() as u64, Ordering::AcqRel);
+        Bytes::from_owner(HandedOver { data, deliveries: Arc::clone(self) })
     }
 
     /// Waits until at least one frame is done.
@@ -65,6 +84,24 @@ impl Drop for Receipt {
     }
 }
 
+struct HandedOver {
+    data: Bytes,
+    deliveries: Arc<Deliveries>,
+}
+
+impl AsRef<[u8]> for HandedOver {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for HandedOver {
+    fn drop(&mut self) {
+        self.deliveries.in_quic.fetch_sub(self.data.len() as u64, Ordering::AcqRel);
+        self.deliveries.less_in_quic.notify_one();
+    }
+}
+
 struct Tracked {
     data: Vec<u8>,
     _receipt: Receipt,
@@ -84,6 +121,24 @@ pub fn track(data: Vec<u8>, receipt: Receipt) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_piece_counts_until_quic_drops_it_and_the_frame_until_its_last_piece_is_gone() {
+        let deliveries = Arc::new(Deliveries::default());
+        let mut frame = track(vec![0; 10], deliveries.receipt());
+
+        let first = deliveries.hand_over(frame.split_to(4));
+        let second = deliveries.hand_over(frame);
+        assert_eq!(deliveries.in_quic(), 10);
+
+        drop(first);
+        assert_eq!(deliveries.in_quic(), 6);
+        assert_eq!(reported(&deliveries), 0);
+
+        drop(second);
+        assert_eq!(deliveries.in_quic(), 0);
+        assert_eq!(reported(&deliveries), 1);
+    }
 
     fn reported(deliveries: &Deliveries) -> u32 {
         let mut total = 0;

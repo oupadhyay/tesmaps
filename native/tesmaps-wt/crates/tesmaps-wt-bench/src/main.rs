@@ -69,7 +69,8 @@ fn main() {
         "server" => serve(),
         _ => {
             eprintln!(
-                "Usage: tesmaps-wt-bench run [--radio clean|hold|lossy] [--seed 1] [--seconds 60] [--kbps 8000] [--fps 60] [--flow]\n\
+                "Usage: tesmaps-wt-bench run [--radio clean|hold|lossy] [--seed 1] [--seconds 60] [--kbps 8000] [--fps 60] [--loss 0] [--flow]\n\
+                 --loss  share of the packets that get lost at random, on top of the pauses, e.g. 0.05\n\
                  --flow  the source waits for on_video_delivered before it frees Android Auto's window\n\
                  Prints one JSON line. Times are ms from the source's timestamp to the last byte in the car."
             );
@@ -238,6 +239,7 @@ async fn relay_direction(
     output: impl Fn(Vec<u8>),
     pauses: Arc<Vec<(f64, f64)>>,
     lossy: bool,
+    mut lost_at_random: impl FnMut() -> bool,
     start: Instant,
     stats: Arc<RadioStats>,
 ) {
@@ -264,7 +266,7 @@ async fn relay_direction(
                 let Some(packet) = packet else { return };
                 let now = start.elapsed().as_secs_f64() * 1000.0;
                 let away = pauses.iter().skip(next_pause).take(2).any(|p| p.0 <= now && now < p.1);
-                if queue.len() >= QUEUE_PACKETS || (lossy && away) {
+                if queue.len() >= QUEUE_PACKETS || (lossy && away) || lost_at_random() {
                     stats.lost.fetch_add(1, Ordering::Relaxed);
                 } else {
                     queue.push_back((now, packet));
@@ -273,6 +275,11 @@ async fn relay_direction(
             _ = tokio::time::sleep_until(start + Duration::from_secs_f64(wake / 1000.0)) => {}
         }
     }
+}
+
+fn random_loss(share: f64, seed: u64) -> impl FnMut() -> bool {
+    let mut random = Random(seed);
+    move || random.next() < share
 }
 
 async fn start_relay(server: SocketAddr, kind: &str, seed: u64, seconds: u64) -> (SocketAddr, Arc<RadioStats>) {
@@ -284,6 +291,7 @@ async fn start_relay(server: SocketAddr, kind: &str, seed: u64, seconds: u64) ->
     let stats = Arc::new(RadioStats::default());
     let plan = Arc::new(pauses(kind, seed, seconds));
     let lossy = kind == "lossy";
+    let loss: f64 = option("--loss").map_or(0.0, |v| v.parse().expect("invalid --loss"));
     let start = Instant::now();
 
     let (up_tx, up_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -320,6 +328,7 @@ async fn start_relay(server: SocketAddr, kind: &str, seed: u64, seconds: u64) ->
         },
         plan.clone(),
         lossy,
+        random_loss(loss, seed ^ 0x10C5),
         start,
         stats.clone(),
     ));
@@ -332,6 +341,7 @@ async fn start_relay(server: SocketAddr, kind: &str, seed: u64, seconds: u64) ->
         },
         plan,
         lossy,
+        random_loss(loss, seed ^ 0x10C6),
         start,
         stats.clone(),
     ));

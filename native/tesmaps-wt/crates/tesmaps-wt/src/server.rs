@@ -1,10 +1,10 @@
-use crate::link::{transport_config, Probes, PROBE};
+use crate::link::{transport_config, LinkState, PROBE};
+use crate::video::send_video;
 use crate::video_queue::{VideoQueue, VIDEO_QUEUE_CAPACITY};
 use crate::wire::{
-    read_control_frame, write_control_frame, write_video_frame, MSG_TYPE_AUDIO_PCM,
-    MSG_TYPE_CONTROL_JSON, MSG_TYPE_TOUCH_BINARY,
+    read_control_frame, write_control_frame, MSG_TYPE_AUDIO_PCM, MSG_TYPE_CONTROL_JSON,
+    MSG_TYPE_TOUCH_BINARY,
 };
-use std::future::poll_fn;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -596,7 +596,6 @@ async fn handle_incoming_session(
     }
 }
 
-/// Sends the queued frames, reports those that the car has, and asks for a sign of life while it owes us one.
 async fn run_video_stream(
     connection: Arc<Connection>,
     queue: Arc<VideoQueue>,
@@ -615,37 +614,12 @@ async fn run_video_stream(
     };
     // Lower priority than Control+Audio stream so touch/ping/audio never stall behind IDR frames.
     stream.set_priority(0);
-
-    let deliveries = queue.deliveries();
-    let write = async {
-        while let Some(packet) = queue.pop().await {
-            if let Err(e) = write_video_frame(&mut stream, packet.data).await {
-                tracing::debug!("video stream write ended: {e}");
-                break;
-            }
-        }
-        let _ = stream.finish().await;
+    let link = LinkState::of(connection.quic_connection());
+    let probe = || {
+        let _ = connection.send_datagram(PROBE);
     };
-    let mut probes = Probes::new();
-    let watch = async {
-        loop {
-            tokio::select! {
-                biased;
-                () = deliveries.wait() => {
-                    probes.answered();
-                    deliveries.report(|frames| callbacks.on_video_delivered(frames));
-                }
-                // Every frame wakes this task, so the first wait starts with the frame.
-                () = poll_fn(|cx| probes.poll_due(deliveries.any_open(), cx)) => {
-                    let _ = connection.send_datagram(PROBE);
-                }
-            }
-        }
-    };
-    tokio::select! {
-        () = write => {}
-        () = watch => {}
-    }
+    let report = |frames| callbacks.on_video_delivered(frames);
+    send_video(stream.quic_stream_mut(), &queue, link, probe, report).await;
 }
 
 async fn run_control_bidi_stream(
@@ -747,6 +721,23 @@ async fn run_control_bidi_stream(
     });
 
     let _ = tokio::join!(reader, writer);
+}
+
+/// The QUIC configuration of the phone and of a car that trusts it, for tests without a socket.
+#[cfg(test)]
+pub(crate) fn test_configs(
+    phone: SocketAddr,
+    transport: wtransport::quinn::TransportConfig,
+) -> (wtransport::quinn::ServerConfig, wtransport::quinn::ClientConfig) {
+    let certs = tesmaps_cert::generate_epoch_window("TESMAPS1", current_epoch(), Ipv4Addr::LOCALHOST).unwrap();
+    let mut server = build_wt_server_config(phone, identity_from_cert(&certs[0]).unwrap());
+    server.quic_config_mut().transport_config(Arc::new(transport));
+    let hashes = certs.iter().map(|c| wtransport::tls::Sha256Digest::new(c.sha256_hash));
+    let client = wtransport::ClientConfig::builder()
+        .with_bind_default()
+        .with_server_certificate_hashes(hashes)
+        .build();
+    (server.quic_config().clone(), client.quic_config().clone())
 }
 
 #[cfg(test)]
