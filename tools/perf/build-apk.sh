@@ -27,7 +27,7 @@ echo "== Rust for arm64"
 library="$tree/native/out/jniLibs/arm64-v8a/libtesmaps_wt.so"
 [ -f "$library" ] || fail "no $library"
 echo "== APK"
-(cd "$tree" && ./gradlew -q --max-workers=3 :app:assembleDebug)
+(cd "$tree" && ./gradlew -q --max-workers=2 :app:assembleDebug)
 built="$tree/android/app/build/outputs/apk/debug/app-debug.apk"
 
 echo "== checks"
@@ -36,11 +36,16 @@ echo "== checks"
 "$TOOLS/zipalign" -c -P 16 4 "$built" || fail "the APK is not aligned for 16 KB pages"
 listing="$(unzip -l "$built")"
 for part in assets/web/index.html lib/arm64-v8a/libtesmaps_wt.so; do grep -q "$part" <<<"$listing" || fail "$part is not in the APK"; done
-version="$("$TOOLS/aapt2" dump badging "$built" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1)"
+# The library asks for this method by name when it starts, so an old library or a renamed method shows only on the phone.
+# (-c instead of -q: grep -q stops early, and unzip would then count as failed.)
+unzip -p "$built" lib/arm64-v8a/libtesmaps_wt.so | grep -ac onVideoDelivered >/dev/null || echo "! the library in the APK does not report delivered frames"
+badging="$("$TOOLS/aapt2" dump badging "$built")"
+code="$(sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" <<<"$badging" | head -1)"
+version="$(sed -n "s/.*versionName='\([^']*\)'.*/\1/p" <<<"$badging" | head -1)"
 signer="$("$TOOLS/apksigner" verify --print-certs "$built" | sed -n 's/.*SHA-256 digest: //p' | head -1)"
 
 mkdir -p "$here/.perf/apk" && echo '*' > "$here/.perf/.gitignore"
 apk="$here/.perf/apk/tesmaps-$version-$commit.apk"
 cp "$built" "$apk"
-printf '%-9s %s\n' file "$apk" version "$version" commit "$commit" size "$(stat -f %z "$apk") bytes" sha256 "$(shasum -a 256 "$apk" | cut -d' ' -f1)" \
+printf '%-9s %s\n' file "$apk" version "$version (code $code)" commit "$commit" size "$(stat -f %z "$apk") bytes" sha256 "$(shasum -a 256 "$apk" | cut -d' ' -f1)" \
   signer "${signer:0:16}... ($([[ $signer == 4b4a3c7e* ]] && echo 'the key of the phone' || echo 'NOT the key of the phone: see docs/perf-10x/install.md'))"

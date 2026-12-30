@@ -44,4 +44,9 @@ Green is the code that ships. The rest stands in for the phone, the air and the 
 - The processor numbers are this Mac's. They show a direction only. The phone's come from `ab.py` and `native-bench.sh`.
 - The stand-in obeys the window as Android Auto is believed to. `aa-window.py hold` on the phone tells which of
   `--window skip`, `queue` and `deaf` is right.
+- **The wait for TCP acknowledgements inside the phone is not in here, so quick ACKs (`quickack`) show no gain.** On Android,
+  frames above 16 KB leave Android Auto up to 45 ms late. macOS does not do this: 474 frames above 17 KB came through
+  within 0.2 ms of the small ones (p99), also with Nagle on and one write for each TLS record, which is what triggers it on
+  Android. The three 57 ms gaps a second of the drives are therefore missing on both sides of each comparison. Only the
+  phone can show that part (`ab.py run quickack-off quickack-on ...`), and an Android kernel (`ackdelay`).
 - The TCP fallback passes the same pauses, but waits only as long as the radio is away. Real TCP waits longer.

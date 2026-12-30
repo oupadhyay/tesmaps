@@ -5,13 +5,16 @@ Compares states of the phone: power by rail, CPU by process, temperature, and wh
   ab.py run move still still move              streams a moving and a still map, ABBA
   ab.py run idle                               the app is not running
   ab.py run wait                               the app is started, no car has connected yet
-  ab.py run flow-off flow-on flow-on flow-off  switches of the debug build (0.5.0 or newer), with a moving map
+  ab.py run quickack-off quickack-on quickack-on quickack-off    switches of 0.5.0 and newer, with a moving 1080p map
+  ab.py run flow-off flow-on flow-on flow-off
   ab.py run fps60 fps30 fps30 fps60            the same for the frame rate, and hint-off hint-on hint-efficient
   ab.py outage flow-off flow-on                real Android Auto, but the link is gone for 1 s, 5 s and 15 s
   ab.py show <file>.json                       prints a table again
+  ab.py reset                                  puts all switches back to their defaults (each run does so at its end)
 
-Each step: let the phone cool to the first step's temperature (at most --cool minutes), connect Chrome, --settle s to
-warm up, then --seconds s of measuring. The phone's screen is off, as on most of a drive.
+Each step: let the phone cool to the first step's temperature (at most --cool minutes, because tesmaps stops by itself
+after 10 minutes without a car), connect Chrome, --settle s to warm up, then --seconds s of measuring. The phone's
+screen is off, as on most of a drive.
 
 It starts nothing on the phone and stops nothing there. Before: 'Start head unit server' in Android Auto, and 'Start
 streaming' in tesmaps (not for 'idle'). The app says goodbye to Android Auto by itself a minute after Chrome left.
@@ -30,25 +33,59 @@ import power
 
 HERE = Path(__file__).resolve().parent
 RECEIVER = f"{phone.APP}/.DebugTuningReceiver"
-SWITCHES = {
-    "flow-on": "--es flow on", "flow-off": "--es flow off", "cap-on": "--es cap on", "cap-off": "--es cap off",
-    "hint-on": "--es hint on", "hint-off": "--es hint off", "hint-efficient": "--es hint efficient",
-    "fps60": "--ei fps 0", "fps45": "--ei fps 45", "fps30": "--ei fps 30", "fps20": "--ei fps 20",
-}
+# Must be the defaults of Tuning.kt. The app stores a switch, so a forgotten one would come along on the next drive.
+DEFAULTS = {"flow": "on", "cap": "off", "hint": "on", "fps": "0", "quickack": "on"}
+SWITCHES = {f"{name}-{value}": (name, value) for name, values in
+            {"flow": ("on", "off"), "cap": ("on", "off"), "hint": ("on", "off", "efficient"), "quickack": ("on", "off")}.items()
+            for value in values}
+SWITCHES |= {"fps60": ("fps", "0"), "fps45": ("fps", "45"), "fps30": ("fps", "30"), "fps20": ("fps", "20")}
 APP_STOPPED, APP_WAITS = "idle", "wait"
 STATES = [APP_STOPPED, APP_WAITS, "move", "still", *SWITCHES]
 
 
-def streaming():
-    """The app's service is up. Asks Android, not the app's ports."""
-    return "SmokeTestForegroundService" in phone.shell(f"dumpsys activity services {phone.APP}")
+def switch(state=None):
+    """Sets one switch and all others to their defaults, so that two states never differ by more than one."""
+    want = DEFAULTS | dict([SWITCHES[state]] if state else [])
+    extras = " ".join(f"{'--ei' if k == 'fps' else '--es'} {k} {v}" for k, v in want.items())
+    answer = phone.shell(f"am broadcast -n {RECEIVER} {extras}", check=False)
+    got = dict(pair.split("=") for pair in re.findall(r"\w+=[\w.]+", answer.partition("data=")[2]))
+    wrong = [k for k, v in want.items() if got.get(k) != v]
+    if wrong:
+        raise SystemExit(f"The app did not take {', '.join(wrong)}. Is it a debug build of 0.5.0 or newer?\n{answer.strip()}")
+    print("  switches: " + " ".join(f"{k}={v}" for k, v in got.items()))
 
 
-def switch(state):
-    answer = phone.shell(f"am broadcast -n {RECEIVER} {SWITCHES[state]}", check=False)
-    if "Broadcast completed" not in answer or "result=0" in answer and "data=" not in answer:
-        raise SystemExit(f"The app did not take '{state}'. Is it a debug build of 0.5.0 or newer?\n{answer.strip()}")
-    print(f"  {state}: {answer.strip().splitlines()[-1]}")
+def samples(start, end):
+    """What the app itself wrote in its log during these seconds (this Mac's clock)."""
+    # The app writes a sample every 5 s and keeps routine lines back for up to 10 s.
+    time.sleep(max(0, end + 16 - time.time()))
+    ahead = int(phone.shell("date +%s%3N")) - time.time() * 1000
+    folder = f"/sdcard/Android/data/{phone.APP}/files/telemetry"
+    text = phone.shell(f'cd {folder} && tail -c 1500000 "$(ls -t *.jsonl | head -1)"', check=False)
+    lines = []
+    for line in text.splitlines():
+        try:
+            lines.append(json.loads(line))
+        except ValueError:
+            pass  # The first line is cut.
+    # Each sample tells about the 5 s before it.
+    return [x for x in lines if x.get("kind") == "sample" and start * 1000 + 5000 <= x["tsMs"] - ahead <= end * 1000 + 1000]
+
+
+def app_numbers(lines):
+    """The gaps between Android Auto's frames as the phone gets them, before any radio: medians of the 5 s samples."""
+    gaps = [x["sourceFrameGapMs"] for x in lines if x.get("sourceFrameGapMs")]
+    if not gaps:
+        return {}
+    middle = lambda values: statistics.median(values) if values else None  # noqa: E731
+    rows = {f"source gap {k} ms": middle([g[k] for g in gaps]) for k in ("p50", "p95", "max")}
+    rows["source gap max ms, worst"] = max(g["max"] for g in gaps)
+    rows["Android Auto fps"] = middle([x["videoEncodedFps"] for x in lines])
+    rows["Mbit/s"] = middle([x["videoBitrateKbps"] / 1000 for x in lines])
+    rows["picture lines"] = middle([x["videoHeight"] for x in lines])
+    rows["app CPU ms/s, own count"] = middle([x["cpuMsPerSec"] for x in lines if x.get("cpuMsPerSec") is not None])
+    rows["delivery ms p95"] = middle([x["videoDeliveryMs"]["p95"] for x in lines if isinstance(x.get("videoDeliveryMs"), dict)])
+    return {k: v for k, v in rows.items() if v is not None}
 
 
 def cool(limit, minutes):
@@ -78,12 +115,12 @@ def seen(out, start, end):
     gaps = sorted(b[1] - a[1] for a, b in zip(draws, draws[1:])) or [0]
     clock = [b[0] - a[0] for a, b in zip(draws, draws[1:])] or [0]
     return {"drawn fps": len(draws) / (end - start), "gap p95 ms": gaps[int(len(gaps) * .95)], "gaps over 200 ms": sum(g > 200 for g in gaps),
-            "source gap p50 ms": statistics.median(clock)}
+            "source clock p50 ms": statistics.median(clock)}
 
 
 def step(state, index, args, first_skin):
     print(f"{index}. {state}", flush=True)
-    if (state == APP_STOPPED) == streaming():
+    if (state == APP_STOPPED) == phone.streaming():
         raise SystemExit("Stop tesmaps on the phone first." if state == APP_STOPPED else "Tap 'Start streaming' in tesmaps on the phone first.")
     phone.shell("input keyevent 223")  # Screen off. Does nothing if it is off.
     before = cool(first_skin + 1 if first_skin else 99, args.cool)
@@ -92,7 +129,8 @@ def step(state, index, args, first_skin):
     if state not in (APP_STOPPED, APP_WAITS):
         if state in SWITCHES:
             switch(state)
-            time.sleep(4)  # A new window needs a new session with Android Auto.
+            if state.startswith("flow"):
+                time.sleep(4)  # Its window needs a new session with Android Auto. The others work at once.
         process, out = car(args.settle + args.seconds + 15, name, "--still" if state == "still" else "--move")
     time.sleep(args.settle)
     start = time.time()
@@ -103,6 +141,7 @@ def step(state, index, args, first_skin):
         if process.wait():
             raise SystemExit("Chrome lost the phone during the step.")
         result["car"] = seen(out, start, end)
+        result["app"] = app_numbers(samples(start, end))
     return result
 
 
@@ -111,7 +150,8 @@ def flat(result):
     rows |= {f"{k}, CPU ms/s": v["ms"] for k, v in result["processes"].items()}
     rows |= {f"{k}, Mcycles/s": result["processes"][k]["mcycles"] for k in ("tesmaps", "Android Auto") if k in result["processes"]}
     rows["all CPU, ms/s"] = result["cpuMsPerSecond"]
-    rows |= result.get("car", {})
+    rows |= result.get("app", {})
+    rows |= {f"Chrome: {k}": v for k, v in result.get("car", {}).items()}
     fps = result.get("car", {}).get("drawn fps")
     if fps:
         rows["tesmaps, CPU us per frame"] = result["processes"].get("tesmaps", {"ms": 0})["ms"] * 1000 / fps
@@ -140,8 +180,7 @@ def show(results):
 
 def outage(args):
     """Real Android Auto and the real app, with the link cut on this Mac."""
-    host = re.search(r'name="virtual_ip">([^<]*)<', phone.shell(f"run-as {phone.APP} cat shared_prefs/tesmaps_phase0_prefs.xml"))
-    host = host.group(1) if host else "169.254.77.1"
+    host = phone.app_address()
     rows = []
     for state in args.states:
         if state in SWITCHES:
@@ -174,20 +213,28 @@ def outage(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["run", "outage", "show"])
-    parser.add_argument("states", nargs="+")
+    parser.add_argument("command", choices=["run", "outage", "show", "reset"])
+    parser.add_argument("states", nargs="*")
     parser.add_argument("--seconds", type=int, default=90)
     parser.add_argument("--settle", type=int, default=45)
-    parser.add_argument("--cool", type=float, default=8)
+    parser.add_argument("--cool", type=float, default=6)
     args = parser.parse_args()
     if args.command == "show":
         return show(json.loads(Path(args.states[0]).read_text()))
+    if not args.states and args.command != "reset":
+        parser.error("give the states")
     unknown = [s for s in args.states if s not in STATES]
     if unknown:
         raise SystemExit(f"Unknown: {', '.join(unknown)}. There are: {', '.join(STATES)}")
     phone.require_phone()
+    if args.command == "reset":
+        return switch()
     if args.command == "outage":
-        return outage(args)
+        try:
+            return outage(args)
+        finally:
+            if any(s in SWITCHES for s in args.states):
+                switch()
     results = []
     path = phone.out_dir("ab") / f"{time.strftime('%Y%m%d-%H%M%S')}-{'-'.join(dict.fromkeys(args.states))}.json"
     try:
@@ -199,6 +246,8 @@ def main():
             print()
             show(results)
             print(f"saved {path}")
+        if any(s in SWITCHES for s in args.states):
+            switch()
 
 
 if __name__ == "__main__":
