@@ -685,6 +685,7 @@ class SmokeTestForegroundService : Service() {
                 onTouchSent = telemetry.counters.touchDelays::add,
                 night = nightMode,
                 flowControl = TesmapsRuntime.tuning.value.flowControl,
+                quickAck = { TesmapsRuntime.tuning.value.quickAck },
             )
         }
         encoder = source

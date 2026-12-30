@@ -249,9 +249,10 @@ object AapBench {
                 null
             } as AapSession.Listener
             session = if (flowControl) {
-                constructor.newInstance(
+                val arguments = arrayOf<Any?>(
                     certificates.identity, AapVideoConfig(), handler, "127.0.0.1", listener.localPort, null, true, true, 8, 1 to 6,
-                ) as AapSession
+                )
+                constructor.newInstance(*arguments.copyOf(constructor.parameterCount)) as AapSession
             } else {
                 AapSession(certificates.identity, AapVideoConfig(), handler, port = listener.localPort)
             }

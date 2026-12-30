@@ -111,6 +111,7 @@ class PairingStore(context: Context) {
         cap = prefs.getString(KEY_HEAT_CAP, null),
         hint = prefs.getString(KEY_PERFORMANCE_HINT, null),
         fps = prefs.getInt(KEY_FPS_LIMIT, 0),
+        quickack = prefs.getString(KEY_QUICK_ACK, null),
     )
 
     /** Stores only what differs from the default, so that a better default in a later version takes effect. */
@@ -121,6 +122,7 @@ class PairingStore(context: Context) {
             .putString(KEY_HEAT_CAP, (if (tuning.heatCap) "on" else "off").takeIf { tuning.heatCap != default.heatCap })
             .putString(KEY_PERFORMANCE_HINT, tuning.performanceHint.id.takeIf { tuning.performanceHint != default.performanceHint })
             .putInt(KEY_FPS_LIMIT, tuning.fpsLimit)
+            .putString(KEY_QUICK_ACK, (if (tuning.quickAck) "on" else "off").takeIf { tuning.quickAck != default.quickAck })
             .apply()
     }
 
@@ -149,6 +151,7 @@ class PairingStore(context: Context) {
         private const val KEY_HEAT_CAP = "heat_cap"
         private const val KEY_PERFORMANCE_HINT = "performance_hint"
         private const val KEY_FPS_LIMIT = "fps_limit"
+        private const val KEY_QUICK_ACK = "quick_ack"
         private const val KEY_HFP_PADDING_MS = "hfp_padding_ms"
     }
 }

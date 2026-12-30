@@ -8,9 +8,11 @@ import org.junit.BeforeClass
 import org.junit.ClassRule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /** The real session between a fake Android Auto that honours its window and a link that can go away. */
 class AapFlowControlTest {
@@ -225,6 +227,35 @@ class AapFlowControlTest {
             waitUntil { link.arrived.size > before + 30 }
             assertEquals("limit $maxFps", emptyList<Int>(), link.arrived.filter { it.afterHold }.map { it.index })
         }
+    }
+
+    @Test
+    fun callsTheHookAfterEachReadAndClosesItWithTheSocket() {
+        // Arrange
+        val reads = AtomicInteger()
+        val closed = AtomicInteger()
+        val hook = object : AapSession.ReadHook {
+            override fun afterRead() { reads.incrementAndGet() }
+            override fun close() { closed.incrementAndGet() }
+        }
+        val phone = FakeAndroidAuto(certificates.phoneTls)
+        val link = Link(QUEUE, latencyMs = 5)
+        var hooked: Socket? = null
+        val session = AapSession(certificates.identity, AapVideoConfig(), link, port = phone.port, readHook = { hooked = it; hook })
+        link.session = session
+        open.add { phone.close() }
+
+        // Act
+        session.start()
+        waitUntil { link.arrived.size > 60 }
+        val readsWhileOpen = reads.get()
+        val closedWhileOpen = closed.get()
+        session.stop()
+        waitUntil { hooked!!.isClosed && closed.get() > 0 }
+
+        // Assert
+        assertTrue("$readsWhileOpen reads", readsWhileOpen >= 60)
+        assertEquals(0, closedWhileOpen)
     }
 
     @Test

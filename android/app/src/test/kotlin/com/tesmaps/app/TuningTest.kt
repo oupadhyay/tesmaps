@@ -9,7 +9,15 @@ class TuningTest {
         val tuning = Tuning().with(flow = "off", cap = null, hint = "efficient", fps = null)
         assertEquals(Tuning(flowControl = false, performanceHint = PerformanceHint.EFFICIENT), tuning)
         assertEquals(tuning, tuning.with(flow = "maybe", cap = "", hint = "fast", fps = 500))
-        assertEquals("flow=off cap=off hint=efficient fps=0", tuning.toString())
+        assertEquals("flow=off cap=off hint=efficient fps=0 quickack=off", tuning.toString())
+    }
+
+    @Test
+    fun switchesQuickAcknowledgements() {
+        val on = Tuning(quickAck = false).with(flow = null, cap = null, hint = null, fps = null, quickack = "on")
+        assertEquals(Tuning(quickAck = true), on)
+        assertEquals(on, on.with(flow = null, cap = null, hint = null, fps = null))
+        assertEquals(Tuning(quickAck = false), on.with(flow = null, cap = null, hint = null, fps = null, quickack = "off"))
     }
 
     @Test

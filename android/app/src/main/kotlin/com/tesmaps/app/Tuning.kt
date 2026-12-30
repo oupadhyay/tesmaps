@@ -19,6 +19,8 @@ data class Tuning(
     val flowControl: Boolean = true,
     /** Follow [HeatRule]. Off: only log it. */
     val heatCap: Boolean = false,
+    /** Acknowledge Android Auto's data at once, see [QuickAck]. Costs about 25 us per frame on the emulator. */
+    val quickAck: Boolean = false,
     val performanceHint: PerformanceHint = PerformanceHint.ON,
     /** For measurements: a fixed limit. 0 for none. */
     val fpsLimit: Int = 0,
@@ -30,12 +32,13 @@ data class Tuning(
     }
 
     override fun toString() =
-        "flow=${onOff(flowControl)} cap=${onOff(heatCap)} hint=${performanceHint.id} fps=$fpsLimit"
+        "flow=${onOff(flowControl)} cap=${onOff(heatCap)} hint=${performanceHint.id} fps=$fpsLimit quickack=${onOff(quickAck)}"
 
     /** Changes what is given and valid, and keeps the rest. */
-    fun with(flow: String?, cap: String?, hint: String?, fps: Int?): Tuning = copy(
+    fun with(flow: String?, cap: String?, hint: String?, fps: Int?, quickack: String? = null): Tuning = copy(
         flowControl = switch(flow) ?: flowControl,
         heatCap = switch(cap) ?: heatCap,
+        quickAck = switch(quickack) ?: quickAck,
         performanceHint = PerformanceHint.fromId(hint) ?: performanceHint,
         fpsLimit = fps?.takeIf { it == 0 || it in 5..60 } ?: fpsLimit,
     )
