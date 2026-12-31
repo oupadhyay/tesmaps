@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicLongArray
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 
 /**
@@ -86,6 +87,7 @@ class AapSession(
     private val microphoneRunner = Executors.newSingleThreadExecutor { Thread(it, "tesmaps-aap-mic").apply { isDaemon = true } }
 
     @Volatile private var socket: Socket? = null
+    private val openHook = AtomicReference<ReadHook?>(null)
     @Volatile private var connection: AapConnection? = null
     private val stopRequested = AtomicBoolean(false)
     @Volatile private var stopReason: String? = null
@@ -101,6 +103,15 @@ class AapSession(
     private var codecConfig = ByteArray(0)
     private var keyframeBuf = ByteArray(0)
     private var videoSeen = false
+    private val effectiveVideoWindow = options.videoWindow.coerceIn(1, 32)
+    private val videoAcks = VideoAcks(effectiveVideoWindow, options.flowControl, video.fps)
+    private val ackLock = Any()
+    @Volatile private var videoAcksActive = options.flowControl
+    private val ackTimerCallback: () -> Unit = {
+        synchronized(ackLock) {
+            connection?.let { drainDueVideoAcksLocked(it) }
+        }
+    }
     private val mediaAckPayloads = arrayOfNulls<ByteArray>(16)
     private val defaultMediaAck = proto { int(1, 0).int(2, 1) }
     private val receiveMsg = ReusableAapMessage()
@@ -149,12 +160,37 @@ class AapSession(
 
     /** Reports that [frames] more video frames left the phone (used when `options.flowControl` is on). */
     fun onVideoDelivered(frames: Int) {
-        if (frames <= 0) return
+        if (frames <= 0 || !options.flowControl) return
+        synchronized(ackLock) {
+            videoAcks.onDelivered(frames, System.nanoTime())
+            connection?.let { drainDueVideoAcksLocked(it) }
+        }
+    }
+
+    /** The client is gone, or a new one came: no reports will follow for the frames so far. Never blocks. */
+    fun releaseVideo() {
+        if (!options.flowControl) return
+        synchronized(ackLock) {
+            videoAcks.releaseAll()
+            connection?.let { drainDueVideoAcksLocked(it) }
+        }
     }
 
     /** Sets an optional dynamic max FPS ACK-pacing ceiling (`0` or `>= video.fps` disables pacing). */
     fun setMaxFps(fps: Int) {
-        // Wired to VideoAcks by @flags-aap.
+        val limit = if (fps in 1 until video.fps) fps else 0
+        synchronized(ackLock) {
+            videoAcks.setMaxFps(limit)
+            if (limit > 0) {
+                videoAcksActive = true
+                connection?.let { drainDueVideoAcksLocked(it) }
+            } else if (videoAcksActive) {
+                connection?.let { drainDueVideoAcksLocked(it) }
+                if (!options.flowControl) {
+                    videoAcksActive = false
+                }
+            }
+        }
     }
 
     /** Coordinates are 0..65535 across the picture, as the browser sends them. */
@@ -216,6 +252,8 @@ class AapSession(
     }
 
     private fun closeSocket() {
+        // Close ReadHook before Socket so a dup'd descriptor (e.g. Linux TCP_QUICKACK) never holds the socket open.
+        openHook.getAndSet(null)?.let { runCatching { it.close() } }
         runCatching { socket?.close() }
     }
 
@@ -255,47 +293,63 @@ class AapSession(
         } catch (t: java.io.IOException) {
             return "Android Auto's head unit server is not running (${t.message})"
         }
-        if (stopReason != null) return "stopped"
+        if (stopRequested.get()) return "stopped"
         tcp.soTimeout = READ_TIMEOUT_MS
 
-        val live = AapConnection(identity.engine(), tcp.getInputStream(), tcp.getOutputStream())
-        live.sendPlain(AapId.VERSION_REQUEST, VERSION_REQUEST_PAYLOAD)
-        val version = try {
-            live.receive()
-        } catch (_: java.net.SocketTimeoutException) {
-            return "Android Auto does not answer. Stop and start its head unit server"
-        } catch (_: java.io.EOFException) {
-            // `adb forward` accepts the connection even when nothing listens on the phone.
-            return "Android Auto's head unit server closed the connection. Is it running?"
-        }
-        if (version.id != AapId.VERSION_RESPONSE || version.body.size < 6) return "unexpected reply ${version.id} to the version request"
-        fun u16(at: Int) = ((version.body[at].toInt() and 0xFF) shl 8) or (version.body[at + 1].toInt() and 0xFF)
-        if (u16(4) != 0) return "Android Auto refused protocol 1.6 (status ${u16(4)})"
-        listener.onStatus("Android Auto protocol ${u16(0)}.${u16(2)}")
-
-        live.handshake()
-        live.sendPlain(AapId.AUTH_COMPLETE, AUTH_COMPLETE_PAYLOAD)
-        listener.onStatus("Secure link ready")
-        sendDispatcher.start()
-        connection = live
-
-        val msg = receiveMsg
-        while (true) {
-            live.receiveInto(msg)
-            val end = if (msg.id == AapId.CHANNEL_OPEN_REQUEST && msg.channel != 0) {
-                live.send(msg.channel, AapId.CHANNEL_OPEN_RESPONSE, STATUS_OK_PAYLOAD, control = true)
-                null
-            } else {
-                when (msg.channel) {
-                    AapConnection.CONTROL_CHANNEL -> onControl(live, msg)
-                    AapChannel.VIDEO, AapChannel.SYSTEM_AUDIO -> onMedia(live, msg)
-                    AapChannel.MICROPHONE -> onMicrophone(live, msg)
-                    AapChannel.SENSOR -> onSensor(live, msg)
-                    AapChannel.INPUT -> onInput(live, msg)
-                    else -> null
-                }
+        try {
+            val hook = options.readHook?.invoke(tcp)
+            if (hook != null) {
+                openHook.set(hook)
+                if (stopRequested.get()) return "stopped"
             }
-            if (end != null) return end
+
+            val afterRead: () -> Unit = if (hook != null) hook::afterRead else NOOP_AFTER_READ
+            val live = AapConnection(
+                identity.engine(options.preferAes128),
+                tcp.getInputStream(),
+                tcp.getOutputStream(),
+                afterRead = afterRead,
+            )
+            live.sendPlain(AapId.VERSION_REQUEST, VERSION_REQUEST_PAYLOAD)
+            val version = try {
+                live.receive()
+            } catch (_: java.net.SocketTimeoutException) {
+                return "Android Auto does not answer. Stop and start its head unit server"
+            } catch (_: java.io.EOFException) {
+                // `adb forward` accepts the connection even when nothing listens on the phone.
+                return "Android Auto's head unit server closed the connection. Is it running?"
+            }
+            if (version.id != AapId.VERSION_RESPONSE || version.body.size < 6) return "unexpected reply ${version.id} to the version request"
+            fun u16(at: Int) = ((version.body[at].toInt() and 0xFF) shl 8) or (version.body[at + 1].toInt() and 0xFF)
+            if (u16(4) != 0) return "Android Auto refused protocol 1.6 (status ${u16(4)})"
+            listener.onStatus("Android Auto protocol ${u16(0)}.${u16(2)}")
+
+            live.handshake()
+            live.sendPlain(AapId.AUTH_COMPLETE, AUTH_COMPLETE_PAYLOAD)
+            listener.onStatus("Secure link ready")
+            sendDispatcher.start()
+            connection = live
+
+            val msg = receiveMsg
+            while (true) {
+                live.receiveInto(msg)
+                val end = if (msg.id == AapId.CHANNEL_OPEN_REQUEST && msg.channel != 0) {
+                    live.send(msg.channel, AapId.CHANNEL_OPEN_RESPONSE, STATUS_OK_PAYLOAD, control = true)
+                    null
+                } else {
+                    when (msg.channel) {
+                        AapConnection.CONTROL_CHANNEL -> onControl(live, msg)
+                        AapChannel.VIDEO, AapChannel.SYSTEM_AUDIO -> onMedia(live, msg)
+                        AapChannel.MICROPHONE -> onMicrophone(live, msg)
+                        AapChannel.SENSOR -> onSensor(live, msg)
+                        AapChannel.INPUT -> onInput(live, msg)
+                        else -> null
+                    }
+                }
+                if (end != null) return end
+            }
+        } finally {
+            openHook.getAndSet(null)?.let { runCatching { it.close() } }
         }
     }
 
@@ -336,27 +390,46 @@ class AapSession(
             AapId.MEDIA_SETUP -> {
                 live.send(msg.channel, AapId.MEDIA_CONFIG, proto {
                     int(1, 2) // ready
-                    int(2, if (isVideo) VIDEO_WINDOW else AUDIO_WINDOW)
+                    int(2, if (isVideo) effectiveVideoWindow else AUDIO_WINDOW)
                     int(3, 0)
                 })
                 if (isVideo) live.send(msg.channel, AapId.VIDEO_FOCUS_NOTIFICATION, proto { int(1, 1).bool(2, true) })
             }
             AapId.MEDIA_START -> {
                 val sessionId = ProtoMessage.parse(msg.buffer, msg.bodyOffset, msg.bodyLength).int(1) ?: 0
-                if (msg.channel in mediaAckPayloads.indices) {
-                    mediaAckPayloads[msg.channel] = proto { int(1, sessionId).int(2, 1) }
+                val payload = proto { int(1, sessionId).int(2, 1) }
+                if (isVideo) {
+                    synchronized(ackLock) {
+                        endVideoStreamLocked(live, payload)
+                    }
+                } else if (msg.channel in mediaAckPayloads.indices) {
+                    mediaAckPayloads[msg.channel] = payload
+                }
+            }
+            AapId.MEDIA_STOP -> {
+                if (isVideo) {
+                    synchronized(ackLock) {
+                        endVideoStreamLocked(live)
+                    }
                 }
             }
             AapId.MEDIA_CODEC_CONFIG -> {
-                if (isVideo) codecConfig = msg.copyBody()
-                // Route through the same ordered dispatcher path as MEDIA_DATA so session ACKs never reorder.
-                acknowledge(live, msg.channel)
+                if (isVideo) {
+                    codecConfig = msg.copyBody()
+                    // Route through the same ordered dispatcher path as MEDIA_DATA so session ACKs never reorder.
+                    synchronized(ackLock) {
+                        acknowledge(live, AapChannel.VIDEO)
+                    }
+                } else {
+                    acknowledge(live, msg.channel)
+                }
             }
             AapId.MEDIA_DATA -> {
-                if (isVideo && msg.bodyLength > 8) {
-                    onVideoFrame(msg.buffer, msg.bodyOffset, msg.bodyLength)
+                if (isVideo) {
+                    onVideoMediaData(live, msg)
+                } else {
+                    acknowledge(live, msg.channel)
                 }
-                acknowledge(live, msg.channel)
             }
             AapId.VIDEO_FOCUS_REQUEST -> {
                 val request = ProtoMessage.parse(msg.buffer, msg.bodyOffset, msg.bodyLength)
@@ -373,17 +446,45 @@ class AapSession(
         return null
     }
 
-    private fun onVideoFrame(buf: ByteArray, bodyOffset: Int, bodyLength: Int) {
-        val timestampUs =
-            ((buf[bodyOffset].toLong() and 0xFF) shl 56) or
-                ((buf[bodyOffset + 1].toLong() and 0xFF) shl 48) or
-                ((buf[bodyOffset + 2].toLong() and 0xFF) shl 40) or
-                ((buf[bodyOffset + 3].toLong() and 0xFF) shl 32) or
-                ((buf[bodyOffset + 4].toLong() and 0xFF) shl 24) or
-                ((buf[bodyOffset + 5].toLong() and 0xFF) shl 16) or
-                ((buf[bodyOffset + 6].toLong() and 0xFF) shl 8) or
-                (buf[bodyOffset + 7].toLong() and 0xFF)
+    private fun onVideoMediaData(live: AapConnection, msg: ReusableAapMessage) {
+        val hasPicture = msg.bodyLength > 8
+        if (!videoAcksActive) {
+            // Fast path when flowControl == false and no maxFps ceiling is active: zero extra locks or timestamps.
+            if (hasPicture) {
+                onVideoFrame(msg.buffer, msg.bodyOffset, msg.bodyLength, readTimestampUs(msg.buffer, msg.bodyOffset))
+            }
+            acknowledge(live, AapChannel.VIDEO)
+            return
+        }
 
+        val timestampUs = if (hasPicture) readTimestampUs(msg.buffer, msg.bodyOffset) else 0L
+        // Record the frame BEFORE invoking the listener so a synchronous onVideoDelivered(1) inside onVideoBuffer matches it.
+        val now = System.nanoTime()
+        synchronized(ackLock) {
+            videoAcks.onFrame(now, timestampUs * 1_000L)
+            if (!hasPicture && options.flowControl) {
+                videoAcks.onDelivered(1, now)
+            }
+        }
+        if (hasPicture) {
+            onVideoFrame(msg.buffer, msg.bodyOffset, msg.bodyLength, timestampUs)
+        }
+        synchronized(ackLock) {
+            drainDueVideoAcksLocked(live)
+        }
+    }
+
+    private fun readTimestampUs(buf: ByteArray, bodyOffset: Int): Long =
+        ((buf[bodyOffset].toLong() and 0xFF) shl 56) or
+            ((buf[bodyOffset + 1].toLong() and 0xFF) shl 48) or
+            ((buf[bodyOffset + 2].toLong() and 0xFF) shl 40) or
+            ((buf[bodyOffset + 3].toLong() and 0xFF) shl 32) or
+            ((buf[bodyOffset + 4].toLong() and 0xFF) shl 24) or
+            ((buf[bodyOffset + 5].toLong() and 0xFF) shl 16) or
+            ((buf[bodyOffset + 6].toLong() and 0xFF) shl 8) or
+            (buf[bodyOffset + 7].toLong() and 0xFF)
+
+    private fun onVideoFrame(buf: ByteArray, bodyOffset: Int, bodyLength: Int, timestampUs: Long) {
         val payloadOffset = bodyOffset + 8
         val payloadLength = bodyLength - 8
         val naluFlags = AnnexBHelper.inspectFrame(buf, payloadOffset, payloadLength)
@@ -414,6 +515,48 @@ class AapSession(
 
     private fun acknowledge(live: AapConnection, channel: Int) {
         sendDispatcher.enqueueAck(live, channel, cachedAckPayload(channel))
+    }
+
+    /**
+     * Emits [count] individual single-frame `MEDIA_ACK`s (int(1, session).int(2, 1)) using the cached [payload].
+     * Matches real Android Auto head units (1 frame per ACK) with zero allocation; SendDispatcher coalesces
+     * back-to-back ACKs into a single TCP write flush. Caller must hold [ackLock].
+     */
+    private fun enqueueVideoAcksLocked(live: AapConnection, payload: ByteArray, count: Int) {
+        for (i in 0 until count) {
+            sendDispatcher.enqueueAck(live, AapChannel.VIDEO, payload)
+        }
+    }
+
+    /** Sends due video ACKs and arms/clears the nanosecond wakeup timer. Caller must hold [ackLock]. */
+    private fun drainDueVideoAcksLocked(live: AapConnection) {
+        val now = System.nanoTime()
+        val count = videoAcks.take(now)
+        if (count > 0) {
+            enqueueVideoAcksLocked(live, cachedAckPayload(AapChannel.VIDEO), count)
+        }
+        val next = videoAcks.nextTakeAt()
+        if (next != Long.MAX_VALUE) {
+            sendDispatcher.scheduleAckWakeupAt(next, ackTimerCallback)
+        } else {
+            sendDispatcher.clearAckWakeup()
+        }
+    }
+
+    /**
+     * Android Auto starts each stream with a full window. Flush remaining ACKs of the old stream under its own
+     * session ID before switching [mediaAckPayloads] to the new stream. Caller must hold [ackLock].
+     */
+    private fun endVideoStreamLocked(live: AapConnection, nextPayload: ByteArray? = null) {
+        if (videoAcksActive) {
+            val oldPayload = cachedAckPayload(AapChannel.VIDEO)
+            val remaining = videoAcks.reset(System.nanoTime())
+            enqueueVideoAcksLocked(live, oldPayload, remaining)
+            sendDispatcher.clearAckWakeup()
+        }
+        if (nextPayload != null) {
+            mediaAckPayloads[AapChannel.VIDEO] = nextPayload
+        }
     }
 
     private fun onMicrophone(live: AapConnection, msg: ReusableAapMessage): String? {
@@ -570,6 +713,10 @@ class AapSession(
         private val delayed = ArrayList<DelayedTask>(4)
         @Volatile private var hasDelayed = false
 
+        // Zero-allocation nanosecond wakeup slot for VideoAcks pacing and overdue recovery.
+        private val ackTimerDueNs = AtomicLong(Long.MAX_VALUE)
+        @Volatile private var ackTimerAction: (() -> Unit)? = null
+
         // Worker-thread local touch timestamps for current unflushed batch.
         private val batchTouchTs = LongArray(BATCH_LIMIT)
 
@@ -645,6 +792,7 @@ class AapSession(
 
         fun requestGoodbye(live: AapConnection) {
             stopping = true
+            ackTimerDueNs.set(Long.MAX_VALUE)
             if (stopped) return
             if (thread == null) ensureStarted() ?: return
             goodbyeLive = live
@@ -771,11 +919,27 @@ class AapSession(
             wakeConsumer()
         }
 
+        fun scheduleAckWakeupAt(dueNs: Long, action: () -> Unit) {
+            if (stopped || stopping) return
+            if (thread == null) ensureStarted() ?: return
+            ackTimerAction = action
+            val prev = ackTimerDueNs.getAndSet(dueNs)
+            if (prev == Long.MAX_VALUE || (dueNs - prev) < 0L) {
+                wakeConsumer()
+            }
+        }
+
+        fun clearAckWakeup() {
+            ackTimerDueNs.set(Long.MAX_VALUE)
+        }
+
         fun shutdownNow() {
             stopping = true
             stopped = true
             goodbyePending.set(false)
             goodbyeLive = null
+            ackTimerDueNs.set(Long.MAX_VALUE)
+            ackTimerAction = null
             synchronized(overflowAckLock) {
                 overflowAcks.clear()
                 hasOverflowAcks = false
@@ -816,18 +980,24 @@ class AapSession(
         }
 
         private fun nextDelayedWaitNs(): Long {
-            if (!hasDelayed) return Long.MAX_VALUE
+            var waitNs = Long.MAX_VALUE
+            val ackDue = ackTimerDueNs.get()
+            if (ackDue != Long.MAX_VALUE && !stopping) {
+                waitNs = ackDue - System.nanoTime()
+                if (waitNs <= 0L) return 0L
+            }
+            if (!hasDelayed) return waitNs
             synchronized(delayedLock) {
                 if (delayed.isEmpty()) {
                     hasDelayed = false
-                    return Long.MAX_VALUE
+                    return waitNs
                 }
-                var earliest = Long.MAX_VALUE
+                val now = System.nanoTime()
                 for (i in 0 until delayed.size) {
-                    val d = delayed[i].dueNs
-                    if (d < earliest) earliest = d
+                    val d = delayed[i].dueNs - now
+                    if (d < waitNs) waitNs = d
                 }
-                return earliest - System.nanoTime()
+                return waitNs
             }
         }
 
@@ -883,7 +1053,16 @@ class AapSession(
                     continue
                 }
 
-                // 1. Run any due delayed task.
+                // 1a. Run any due VideoAcks pacing or overdue-recovery callback.
+                val ackDue = ackTimerDueNs.get()
+                if (ackDue != Long.MAX_VALUE && !stopping) {
+                    if (System.nanoTime() - ackDue >= 0L && ackTimerDueNs.compareAndSet(ackDue, Long.MAX_VALUE)) {
+                        ackTimerAction?.let { runCatching { it.invoke() } }
+                        continue
+                    }
+                }
+
+                // 1b. Run any due delayed task.
                 val due = pollDueDelayed()
                 if (due != null) {
                     runCatching { due.invoke() }
@@ -1023,7 +1202,7 @@ class AapSession(
         const val FOCUS_CYCLE_GAP_MS = 400L
         const val FOCUS_CYCLE_INTERVAL_MS = 1_000L
         const val KEYFRAME_TIMEOUT_MS = 5_000L
-        const val VIDEO_WINDOW = 16
+        const val VIDEO_WINDOW = 8
         const val AUDIO_WINDOW = 16
         const val SOCKET_RECV_BUFFER_BYTES = 256 * 1024
         const val SOCKET_SEND_BUFFER_BYTES = 64 * 1024
@@ -1034,6 +1213,7 @@ class AapSession(
         const val STATUS_OK = 0L
         const val STATUS_INTERNAL_ERROR = -7L
 
+        private val NOOP_AFTER_READ: () -> Unit = {}
         private val EMPTY_BYTES = ByteArray(0)
         private val VERSION_REQUEST_PAYLOAD = AapConnection.u16(1) + AapConnection.u16(6)
         private val AUTH_COMPLETE_PAYLOAD = proto { int(1, 0) }

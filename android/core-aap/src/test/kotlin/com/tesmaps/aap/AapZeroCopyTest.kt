@@ -48,7 +48,7 @@ class AapZeroCopyTest {
 
     @Test
     fun handshakeNegotiatesAes128GcmCipherSuite() {
-        val pair = createConnectedPair(serverRespectsClientOrder = true)
+        val pair = createConnectedPair(serverRespectsClientOrder = true, preferAes128 = true)
         try {
             assertEquals("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", pair.clientEngine.enabledCipherSuites[0])
             assertTrue(
@@ -581,7 +581,7 @@ class AapZeroCopyTest {
         }
     }
 
-    private fun createConnectedPair(serverRespectsClientOrder: Boolean): ConnectedPair {
+    private fun createConnectedPair(serverRespectsClientOrder: Boolean, preferAes128: Boolean = false): ConnectedPair {
         val serverSock = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
         val cSock = java.net.Socket(InetAddress.getLoopbackAddress(), serverSock.localPort).apply {
             tcpNoDelay = true
@@ -593,7 +593,7 @@ class AapZeroCopyTest {
         }
 
         val freshIdentity = if (serverRespectsClientOrder) HeadUnitIdentity.load(folder.root)!! else identity
-        val clientEngine = freshIdentity.engine()
+        val clientEngine = freshIdentity.engine(preferAes128)
         val serverEngine = phoneTls.createSSLEngine().apply {
             useClientMode = false
             needClientAuth = true

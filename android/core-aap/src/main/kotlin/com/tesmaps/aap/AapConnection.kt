@@ -44,6 +44,8 @@ internal class AapConnection(
     private val engine: SSLEngine,
     private val rawInput: InputStream,
     private val rawOutput: OutputStream,
+    /** Runs after each read that brought > 0 bytes, before anything is done with it. */
+    private val afterRead: () -> Unit = {},
 ) {
     internal val sendLock = Any()
 
@@ -339,6 +341,7 @@ internal class AapConnection(
         while (rxEnd < needed) {
             val read = rawInput.read(rxBuf, rxEnd, rxBuf.size - rxEnd)
             if (read < 0) throw EOFException()
+            if (read > 0) afterRead()
             rxEnd += read
         }
     }

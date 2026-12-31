@@ -14,10 +14,12 @@ import javax.net.ssl.X509TrustManager
  */
 class HeadUnitIdentity private constructor(private val context: SSLContext) {
 
-    internal fun engine(): SSLEngine = context.createSSLEngine("android-auto", 5277).apply {
+    internal fun engine(preferAes128: Boolean = false): SSLEngine = context.createSSLEngine("android-auto", 5277).apply {
         useClientMode = true
         enabledProtocols = arrayOf("TLSv1.2")
-        enabledCipherSuites = preferHardwareCiphers(enabledCipherSuites)
+        if (preferAes128) {
+            enabledCipherSuites = preferHardwareCiphers(enabledCipherSuites)
+        }
     }
 
     companion object {
