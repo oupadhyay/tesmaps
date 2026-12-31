@@ -4,10 +4,30 @@
 use crate::delivery::Deliveries;
 use crate::link::{LinkState, Probes};
 use crate::video_queue::{VideoFrameBytes, VideoQueue, VIDEO_FRAME_PREFIX_LEN};
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use std::future::poll_fn;
 use std::sync::Arc;
 use wtransport::quinn::{SendStream, WriteError};
+
+/// Keeps a zero-length payload's owner (carrying its delivery `Receipt`) alive until QUIC drops
+/// the 4-byte length header after peer acknowledgement.
+struct HeaderWithOwner {
+    header: Bytes,
+    _owner: Bytes,
+}
+
+impl AsRef<[u8]> for HeaderWithOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.header
+    }
+}
+
+fn attach_owner(header: Bytes, owner: Bytes) -> Bytes {
+    Bytes::from_owner(HeaderWithOwner {
+        header,
+        _owner: owner,
+    })
+}
 
 /// Ten QUIC packets (~14 KB), which Android can pass to the kernel in a single GSO sendmsg call.
 const PIECE: usize = 14_000;
@@ -73,7 +93,8 @@ async fn write_frame(
             }
             VideoFrameBytes::HeaderAndBody(header, body) => {
                 if body.is_empty() {
-                    stream.write_chunk(header).await
+                    let handed = deliveries.hand_over(attach_owner(header, body));
+                    stream.write_chunk(handed).await
                 } else {
                     let mut chunks = [header, deliveries.hand_over(body)];
                     stream.write_all_chunks(&mut chunks).await
@@ -88,7 +109,16 @@ async fn write_frame(
             let header = framed.split_to(VIDEO_FRAME_PREFIX_LEN);
             (header, framed)
         }
-        VideoFrameBytes::HeaderAndBody(header, body) => (header, body),
+        VideoFrameBytes::HeaderAndBody(header, body) => {
+            if body.is_empty() {
+                (
+                    deliveries.hand_over(attach_owner(header, body)),
+                    Bytes::new(),
+                )
+            } else {
+                (header, body)
+            }
+        }
     };
 
     let mut chunks = Vec::with_capacity(1 + body.len().div_ceil(PIECE));
@@ -117,7 +147,6 @@ mod tests {
     use crate::link::PROBE;
     use crate::server::{build_transport_config, CongestionMode};
     use crate::video_queue::LONG_VIDEO_QUEUE_CAPACITY;
-    use bytes::Bytes;
     use std::collections::VecDeque;
     use std::io::{self, IoSliceMut};
     use std::net::SocketAddr;
@@ -342,9 +371,11 @@ mod tests {
             while stream.read_exact(&mut length).await.is_ok() {
                 let mut body = vec![0u8; u32::from_le_bytes(length) as usize];
                 stream.read_exact(&mut body).await.unwrap();
-                seen.lock()
-                    .unwrap()
-                    .push((u32::from_le_bytes(body[..4].try_into().unwrap()), Instant::now()));
+                if body.len() >= 4 {
+                    seen.lock()
+                        .unwrap()
+                        .push((u32::from_le_bytes(body[..4].try_into().unwrap()), Instant::now()));
+                }
             }
         });
         Rig {
@@ -501,5 +532,38 @@ mod tests {
             calls <= least * 11 / 10,
             "{calls} calls, {least} would do"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_raw_frame_tracks_receipt_until_quic_acknowledges_header() {
+        for mode in [CongestionMode::Cubic, CongestionMode::Hotspot] {
+            let rig = rig_with(1000.0, 1, mode).await;
+            // Pause the radio before pushing an empty raw frame so QUIC cannot receive an ACK yet.
+            let back = Instant::now() + Duration::from_secs(1);
+            rig.air.radio.lock().unwrap().away = Some((Instant::now(), back));
+
+            assert!(rig.queue.push(Vec::new(), true));
+            sleep(50 * MS).await;
+
+            // Header is buffered in QUIC awaiting ACK: receipt must NOT have fired yet.
+            assert_eq!(
+                *rig.reported.lock().unwrap(),
+                0,
+                "mode {mode:?}: empty frame reported before ACK"
+            );
+            assert!(
+                rig.queue.deliveries().in_quic() >= 4,
+                "mode {mode:?}: empty frame 4B header not tracked in_quic"
+            );
+
+            // Once radio returns and car ACKs the 4-byte length header, delivery reports once.
+            sleep_until(back + Duration::from_secs(3)).await;
+            assert_eq!(
+                *rig.reported.lock().unwrap(),
+                1,
+                "mode {mode:?}: empty frame must report once after ACK"
+            );
+            assert_eq!(rig.queue.deliveries().in_quic(), 0);
+        }
     }
 }

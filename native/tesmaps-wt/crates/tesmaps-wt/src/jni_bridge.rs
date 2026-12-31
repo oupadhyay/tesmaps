@@ -76,9 +76,20 @@ fn registry() -> &'static HandleRegistry {
     REG.get_or_init(HandleRegistry::new)
 }
 
+/// Registers `server` and reconciles it against the latest global `OPTIONS` under the `OPTIONS`
+/// lock, closing any TOCTOU window between reading initial options and registry insertion while
+/// guaranteeing that a concurrent `apply_global_options` cannot be overwritten with stale state.
+fn register_server(reg: &HandleRegistry, server: Arc<TesmapsServer>) -> i64 {
+    let id = reg.insert(Arc::clone(&server));
+    let guard = OPTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    server.set_options(*guard);
+    id
+}
+
 /// Updates the global [`NetworkOptions`] and propagates them to every live server in `reg`.
 fn apply_global_options(reg: &HandleRegistry, options: NetworkOptions) {
-    *OPTIONS.lock().unwrap_or_else(|e| e.into_inner()) = options;
+    let mut guard = OPTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = options;
     for server in reg.all() {
         server.set_options(options);
     }
@@ -423,7 +434,7 @@ pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeStart<'loca
         });
 
         match TesmapsServer::start_owned_with_options(params, options, callbacks) {
-            Ok(server) => registry().insert(Arc::new(server)) as jlong,
+            Ok(server) => register_server(registry(), Arc::new(server)) as jlong,
             Err(e) => {
                 notify_error_direct(&mut env, &callback, &e.to_string());
                 0
@@ -648,5 +659,40 @@ mod tests {
         let removed = reg.remove(id).unwrap();
         removed.stop();
         assert!(reg.all().is_empty());
+    }
+
+    #[test]
+    fn register_server_reconciles_options_updated_during_startup() {
+        let reg = HandleRegistry::new();
+        // Server starts with stale Cubic options while global OPTIONS changes to Bbr before insert.
+        let initial_options = NetworkOptions::default();
+        let params =
+            ServerParams::from_strings("127.0.0.1", 0, "TESMAPS1".into(), "127.0.0.1").unwrap();
+        let server = Arc::new(
+            TesmapsServer::start_owned_with_options(
+                params,
+                initial_options,
+                Arc::new(NoopCallbacks),
+            )
+            .unwrap(),
+        );
+
+        let raced_options = NetworkOptions {
+            congestion_mode: CongestionMode::Bbr,
+            long_queue: true,
+            datagram_touch: true,
+        };
+        // Concurrent nativeSetOptions runs before `server` is inserted into `reg`.
+        apply_global_options(&reg, raced_options);
+        assert_eq!(server.options(), initial_options);
+
+        // `register_server` inserts `server` and reconciles it to `raced_options`.
+        let id = register_server(&reg, Arc::clone(&server));
+        assert_eq!(server.options(), raced_options);
+
+        // Restore global default so subsequent tests stay isolated.
+        apply_global_options(&reg, NetworkOptions::default());
+        let removed = reg.remove(id).unwrap();
+        removed.stop();
     }
 }

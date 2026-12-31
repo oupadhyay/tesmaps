@@ -163,10 +163,15 @@ struct ActiveSession {
 
 struct SharedState {
     active_session: RwLock<Option<Arc<ActiveSession>>>,
+    /// Serializes session connect/replace/disconnect transitions so `active_session` is cleared
+    /// and `on_client_disconnected` finishes strictly before publishing a replacement session.
+    session_lifecycle: tokio::sync::Mutex<()>,
     next_session_id: AtomicU64,
     active_epoch: AtomicU64,
     total_dropped_video: AtomicU64,
     options: watch::Sender<NetworkOptions>,
+    #[cfg(test)]
+    last_socket_buffers: Mutex<Option<(usize, usize)>>,
 }
 
 pub struct TesmapsServer {
@@ -241,7 +246,8 @@ impl TesmapsServer {
         let initial_cert = generate_cert(&params.secret, initial_epoch, params.virtual_ip)?;
         let identity = identity_from_cert(&initial_cert)?;
         let bind_addr = SocketAddr::new(params.bind_ip, params.port);
-        let wt_config = build_initial_wt_server_config(bind_addr, identity, options)?;
+        let (wt_config, socket_tuning) =
+            build_initial_wt_server_config(bind_addr, identity, options)?;
 
         let endpoint = {
             let _enter = handle.enter();
@@ -252,14 +258,23 @@ impl TesmapsServer {
         };
         let local_addr = endpoint.local_addr().unwrap_or(bind_addr);
 
+        #[cfg(test)]
+        let initial_socket_buffers = socket_tuning.as_ref().and_then(UdpSocketTuning::buffer_sizes);
+
         let shared = Arc::new(SharedState {
             active_session: RwLock::new(None),
+            session_lifecycle: tokio::sync::Mutex::new(()),
             next_session_id: AtomicU64::new(1),
             active_epoch: AtomicU64::new(initial_epoch),
             total_dropped_video: AtomicU64::new(0),
             options: watch::Sender::new(options),
+            #[cfg(test)]
+            last_socket_buffers: Mutex::new(initial_socket_buffers),
         });
 
+        // Subscribe BEFORE spawning `run_accept_loop` so a `set_options` call immediately after
+        // `start_internal` returns can never be missed before the task starts polling.
+        let options_rx = shared.options.subscribe();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (done_tx, done_rx) = oneshot::channel();
 
@@ -271,12 +286,14 @@ impl TesmapsServer {
         handle.spawn(async move {
             run_accept_loop(
                 endpoint,
+                socket_tuning,
                 bind_addr,
                 loop_secret,
                 loop_virtual_ip,
                 epoch_provider,
                 loop_rollover_interval,
                 options.congestion_mode,
+                options_rx,
                 loop_shared,
                 callbacks,
                 shutdown_rx,
@@ -310,13 +327,22 @@ impl TesmapsServer {
     /// Applies updated [`NetworkOptions`] for subsequent client connections without restarting
     /// the server or interrupting an active session.
     ///
-    /// Note: QUIC `TransportConfig` changes (`Cubic` / `Bbr` / `Hotspot`) take effect via
-    /// `endpoint.reload_config(..., false)` (`quinn::Endpoint::set_server_config`); `socket2`
-    /// UDP buffer tuning applies when the server starts in `CongestionMode::Bbr`.
+    /// QUIC `TransportConfig` (`Cubic` / `Bbr` / `Hotspot`) is reloaded via
+    /// `endpoint.reload_config(..., false)`, and kernel UDP `SO_SNDBUF`/`SO_RCVBUF` sizes are
+    /// symmetrically applied for `Bbr` and restored to OS defaults for `Cubic`/`Hotspot`.
     pub fn set_options(&self, options: NetworkOptions) {
         self.shared
             .options
             .send_if_modified(|current| std::mem::replace(current, options) != options);
+    }
+
+    #[cfg(test)]
+    fn last_socket_buffers(&self) -> Option<(usize, usize)> {
+        *self
+            .shared
+            .last_socket_buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Returns true if a WebTransport client session is currently active.
@@ -533,12 +559,74 @@ pub(crate) fn build_transport_config(mode: CongestionMode) -> quinn::TransportCo
     transport
 }
 
-/// Binds a UDP socket tuned for `CongestionMode::Bbr` with generous `SO_SNDBUF`/`SO_RCVBUF`.
+/// Holds a cloned handle to the server's bound UDP socket alongside its original OS-default
+/// `SO_SNDBUF`/`SO_RCVBUF` sizes so live `Cubic <-> Bbr <-> Hotspot` reloads symmetrically apply
+/// and restore kernel UDP buffer sizing.
+///
+/// Owned exclusively by `run_accept_loop` and dropped before `endpoint.close()` completes so
+/// `TesmapsServer::stop()` releases the UDP port immediately.
+struct UdpSocketTuning {
+    socket: socket2::Socket,
+    default_snd_buf: Option<usize>,
+    default_rcv_buf: Option<usize>,
+}
+
+impl UdpSocketTuning {
+    /// Converts a `getsockopt(SO_SNDBUF / SO_RCVBUF)` value into the argument to pass back to
+    /// `setsockopt` so the kernel restores the original size. Linux/Android kernels double the
+    /// value passed to `setsockopt` and report that doubled value from `getsockopt`.
+    #[inline]
+    fn restore_size(recorded: usize) -> usize {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            recorded / 2
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            recorded
+        }
+    }
+
+    fn apply(&self, mode: CongestionMode) {
+        match mode {
+            CongestionMode::Bbr => {
+                for &size in &UDP_SND_BUF_CANDIDATES {
+                    if self.socket.set_send_buffer_size(size).is_ok() {
+                        break;
+                    }
+                }
+                let _ = self.socket.set_recv_buffer_size(UDP_RCV_BUF_BYTES);
+            }
+            CongestionMode::Cubic | CongestionMode::Hotspot => {
+                if let Some(size) = self.default_snd_buf {
+                    let _ = self.socket.set_send_buffer_size(Self::restore_size(size));
+                }
+                if let Some(size) = self.default_rcv_buf {
+                    let _ = self.socket.set_recv_buffer_size(Self::restore_size(size));
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn buffer_sizes(&self) -> Option<(usize, usize)> {
+        Some((
+            self.socket.send_buffer_size().ok()?,
+            self.socket.recv_buffer_size().ok()?,
+        ))
+    }
+}
+
+/// Binds the server UDP socket, recording OS-default `SO_SNDBUF`/`SO_RCVBUF` sizes and cloning a
+/// live handle for symmetric runtime `Cubic <-> Bbr` tuning.
 ///
 /// Note: DSCP/TOS is intentionally not set at the socket level because `quinn-udp` attaches a
 /// per-packet `IP_TOS` / `IPV6_TCLASS` ECN cmsg with the upper 6 DSCP bits zeroed on every
 /// `sendmsg`, overriding any socket-level TOS value.
-fn bind_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+fn bind_server_udp_socket(
+    bind_addr: SocketAddr,
+    mode: CongestionMode,
+) -> std::io::Result<(std::net::UdpSocket, Option<UdpSocketTuning>)> {
     let domain = match bind_addr {
         SocketAddr::V4(_) => socket2::Domain::IPV4,
         SocketAddr::V6(_) => socket2::Domain::IPV6,
@@ -548,41 +636,49 @@ fn bind_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<std::net::Udp
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
     )?;
-
-    for &size in &UDP_SND_BUF_CANDIDATES {
-        if socket.set_send_buffer_size(size).is_ok() {
-            break;
-        }
-    }
-    let _ = socket.set_recv_buffer_size(UDP_RCV_BUF_BYTES);
+    let default_snd_buf = socket.send_buffer_size().ok();
+    let default_rcv_buf = socket.recv_buffer_size().ok();
 
     socket.bind(&bind_addr.into())?;
-    Ok(std::net::UdpSocket::from(socket))
+
+    let tuning = socket.try_clone().ok().map(|cloned| UdpSocketTuning {
+        socket: cloned,
+        default_snd_buf,
+        default_rcv_buf,
+    });
+
+    if mode == CongestionMode::Bbr {
+        if let Some(ref t) = tuning {
+            t.apply(CongestionMode::Bbr);
+        } else {
+            for &size in &UDP_SND_BUF_CANDIDATES {
+                if socket.set_send_buffer_size(size).is_ok() {
+                    break;
+                }
+            }
+            let _ = socket.set_recv_buffer_size(UDP_RCV_BUF_BYTES);
+        }
+    }
+
+    Ok((std::net::UdpSocket::from(socket), tuning))
 }
 
 fn build_initial_wt_server_config(
     bind_addr: SocketAddr,
     identity: Identity,
     options: NetworkOptions,
-) -> Result<ServerConfig, ServerError> {
+) -> Result<(ServerConfig, Option<UdpSocketTuning>), ServerError> {
     let transport = build_transport_config(options.congestion_mode);
-    match options.congestion_mode {
-        CongestionMode::Bbr => {
-            let udp_socket =
-                bind_tuned_udp_socket(bind_addr).map_err(|source| ServerError::Bind {
-                    addr: bind_addr,
-                    source,
-                })?;
-            Ok(ServerConfig::builder()
-                .with_bind_socket(udp_socket)
-                .with_custom_transport(identity, transport)
-                .build())
-        }
-        CongestionMode::Cubic | CongestionMode::Hotspot => Ok(ServerConfig::builder()
-            .with_bind_address(bind_addr)
-            .with_custom_transport(identity, transport)
-            .build()),
-    }
+    let (udp_socket, tuning) = bind_server_udp_socket(bind_addr, options.congestion_mode)
+        .map_err(|source| ServerError::Bind {
+            addr: bind_addr,
+            source,
+        })?;
+    let cfg = ServerConfig::builder()
+        .with_bind_socket(udp_socket)
+        .with_custom_transport(identity, transport)
+        .build();
+    Ok((cfg, tuning))
 }
 
 /// Builds a ServerConfig for `endpoint.reload_config(..., false)` without re-binding UDP.
@@ -597,20 +693,57 @@ fn build_wt_server_config_for_reload(
         .build()
 }
 
+fn apply_socket_tuning(
+    socket_tuning: &Option<UdpSocketTuning>,
+    mode: CongestionMode,
+    #[allow(unused_variables)] shared: &SharedState,
+) {
+    if let Some(ref tuning) = socket_tuning {
+        tuning.apply(mode);
+        #[cfg(test)]
+        {
+            *shared
+                .last_socket_buffers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = tuning.buffer_sizes();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_accept_loop(
     endpoint: Endpoint<endpoint_side::Server>,
+    socket_tuning: Option<UdpSocketTuning>,
     bind_addr: SocketAddr,
     secret: String,
     virtual_ip: Ipv4Addr,
     epoch_provider: Arc<dyn Fn() -> u64 + Send + Sync>,
     rollover_interval: Duration,
     mut loaded_mode: CongestionMode,
+    mut options_rx: watch::Receiver<NetworkOptions>,
     shared: Arc<SharedState>,
     callbacks: Arc<dyn ServerCallbacks>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut options_rx = shared.options.subscribe();
+    // Reconcile immediately if `set_options` raced between `start_internal` and first poll.
+    let pending_options = *options_rx.borrow_and_update();
+    if pending_options.congestion_mode != loaded_mode {
+        let epoch = shared.active_epoch.load(Ordering::Relaxed);
+        if load_certificate(
+            &endpoint,
+            bind_addr,
+            &secret,
+            virtual_ip,
+            epoch,
+            pending_options,
+            &shared,
+            &*callbacks,
+        ) {
+            apply_socket_tuning(&socket_tuning, pending_options.congestion_mode, &shared);
+            loaded_mode = pending_options.congestion_mode;
+        }
+    }
+
     let mut rollover_tick = tokio::time::interval(rollover_interval);
     rollover_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Consume the immediate first tick so we wait one full interval before checking again.
@@ -638,6 +771,7 @@ async fn run_accept_loop(
                         &shared,
                         &*callbacks,
                     ) {
+                        apply_socket_tuning(&socket_tuning, next_options.congestion_mode, &shared);
                         loaded_mode = next_options.congestion_mode;
                     }
                 }
@@ -675,26 +809,31 @@ async fn run_accept_loop(
     }
 
     // Important: drop `endpoint.accept()` future BEFORE closing the endpoint so wtransport
-    // never panics on `Endpoint::accept`. Close any active session cleanly first.
-    let active = {
-        let mut guard = shared
-            .active_session
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.take()
-    };
-    if let Some(session) = active {
-        shared
-            .total_dropped_video
-            .fetch_add(session.video_queue.dropped_count(), Ordering::Relaxed);
-        let _ = session.cancel_tx.send(true);
-        session.video_queue.close();
-        session
-            .connection
-            .close(VarInt::from_u32(0), b"server_stop");
-        callbacks.on_client_disconnected("server stopped");
+    // never panics on `Endpoint::accept`. Close any active session cleanly under lifecycle lock.
+    {
+        let _lifecycle = shared.session_lifecycle.lock().await;
+        let active = {
+            let mut guard = shared
+                .active_session
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(session) = active {
+            shared
+                .total_dropped_video
+                .fetch_add(session.video_queue.dropped_count(), Ordering::Relaxed);
+            let _ = session.cancel_tx.send(true);
+            session.video_queue.close();
+            session
+                .connection
+                .close(VarInt::from_u32(0), b"server_stop");
+            callbacks.on_client_disconnected("server stopped");
+        }
     }
 
+    // Drop the cloned UDP FD before closing the endpoint so `stop()` releases the port cleanly.
+    drop(socket_tuning);
     endpoint.close(VarInt::from_u32(0), b"server_stop");
     let _ = tokio::time::timeout(Duration::from_millis(250), endpoint.wait_idle()).await;
 }
@@ -812,32 +951,55 @@ async fn handle_incoming_session(
         connection: Arc::clone(&connection),
     });
 
-    // Replace any existing active session so rapid Tesla Wi-Fi reconnects succeed immediately.
-    let previous = {
-        let mut guard = shared
-            .active_session
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.replace(Arc::clone(&new_session))
-    };
-    if let Some(old) = previous {
-        shared
-            .total_dropped_video
-            .fetch_add(old.video_queue.dropped_count(), Ordering::Relaxed);
-        old.video_queue.close();
-        // Chrome does not expose the QUIC close reason, so tell the old page first. Without this it would reconnect
-        // and take the stream back.
-        let _ = old.control_tx.try_send(REPLACED_JSON.to_vec());
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(REPLACED_GRACE, old.connection.closed()).await;
-            let _ = old.cancel_tx.send(true);
-            old.connection
-                .close(VarInt::from_u32(0), b"session_replaced");
-        });
-        callbacks.on_client_disconnected("replaced by new client");
-    }
+    // Serialize connect/replace/disconnect transitions so:
+    // 1. `previous` is detached first (`active_session = None`) so no pre-disconnect frame can
+    //    enter `new_session` prematurely,
+    // 2. `previous.video_queue` is closed and `on_client_disconnected` completes before
+    //    `new_session` is published,
+    // 3. `new_session` is installed immediately before `on_client_connected` (allowing callbacks
+    //    to send initial control messages right away).
+    {
+        let _lifecycle = shared.session_lifecycle.lock().await;
 
-    callbacks.on_client_connected(&remote_addr);
+        let previous = {
+            let mut guard = shared
+                .active_session
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(old) = previous {
+            shared
+                .total_dropped_video
+                .fetch_add(old.video_queue.dropped_count(), Ordering::Relaxed);
+            old.video_queue.close();
+            // Chrome does not expose the QUIC close reason, so tell the old page first. Without
+            // this it would reconnect and take the stream back.
+            let _ = old.control_tx.try_send(REPLACED_JSON.to_vec());
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(REPLACED_GRACE, old.connection.closed()).await;
+                let _ = old.cancel_tx.send(true);
+                old.connection
+                    .close(VarInt::from_u32(0), b"session_replaced");
+            });
+            callbacks.on_client_disconnected("replaced by new client");
+        }
+
+        if *server_shutdown_rx.borrow() {
+            connection.close(VarInt::from_u32(0), b"server_stop");
+            return;
+        }
+
+        {
+            let mut guard = shared
+                .active_session
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some(Arc::clone(&new_session));
+        }
+
+        callbacks.on_client_connected(&remote_addr);
+    }
 
     // Task A: Server -> Client Video Unidirectional Stream (pooled zero-copy + delivery reporting
     // + optional Hotspot pacing/probes).
@@ -920,25 +1082,28 @@ async fn handle_incoming_session(
     dgram_task.abort();
 
     // Only clear slot and fire on_client_disconnected if we are STILL the active session.
-    let was_active = {
-        let mut guard = shared
-            .active_session
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(|s| s.id == session_id) {
-            if let Some(removed) = guard.take() {
-                shared
-                    .total_dropped_video
-                    .fetch_add(removed.video_queue.dropped_count(), Ordering::Relaxed);
+    {
+        let _lifecycle = shared.session_lifecycle.lock().await;
+        let was_active = {
+            let mut guard = shared
+                .active_session
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|s| s.id == session_id) {
+                if let Some(removed) = guard.take() {
+                    shared
+                        .total_dropped_video
+                        .fetch_add(removed.video_queue.dropped_count(), Ordering::Relaxed);
+                }
+                true
+            } else {
+                false
             }
-            true
-        } else {
-            false
-        }
-    };
+        };
 
-    if was_active {
-        callbacks.on_client_disconnected(&disconnect_reason);
+        if was_active {
+            callbacks.on_client_disconnected(&disconnect_reason);
+        }
     }
 }
 
@@ -1780,9 +1945,13 @@ mod tests {
 
     #[test]
     fn tuned_udp_socket_and_all_transport_configs_build_cleanly() {
-        let sock = bind_tuned_udp_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-            .expect("tuned UDP socket binds on localhost");
+        let (sock, tuning) = bind_server_udp_socket(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            CongestionMode::Bbr,
+        )
+        .expect("tuned UDP socket binds on localhost");
         assert!(sock.local_addr().unwrap().port() > 0);
+        assert!(tuning.is_some());
         for mode in [
             CongestionMode::Cubic,
             CongestionMode::Bbr,
@@ -1790,6 +1959,397 @@ mod tests {
         ] {
             let _transport = build_transport_config(mode);
         }
+    }
+
+    #[test]
+    fn set_options_immediately_after_start_applies_before_first_client() {
+        // Call `start_owned_with_options` + `set_options` synchronously from a non-Tokio thread
+        // (matching Android JNI) so `set_options` races immediately against the freshly spawned
+        // `run_accept_loop` before it is guaranteed to have polled.
+        let client_rt = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("client runtime");
+
+        for target_mode in [
+            CongestionMode::Hotspot,
+            CongestionMode::Bbr,
+            CongestionMode::Hotspot,
+            CongestionMode::Bbr,
+        ] {
+            let cb = Arc::new(TestCallbacks::new());
+            let params =
+                ServerParams::from_strings("127.0.0.1", 0, "TESMAPS1".into(), "127.0.0.1").unwrap();
+            let server = TesmapsServer::start_owned_with_options(
+                params,
+                NetworkOptions::default(),
+                cb.clone(),
+            )
+            .expect("start server");
+
+            let target = NetworkOptions {
+                congestion_mode: target_mode,
+                long_queue: true,
+                datagram_touch: true,
+            };
+            // Call immediately without any sleep!
+            server.set_options(target);
+
+            let port = server.local_addr().port();
+            let epoch = server.active_epoch();
+            client_rt.block_on(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let client = build_client_endpoint(epoch);
+                let conn = client
+                    .connect(format!("https://127.0.0.1:{port}/wt"))
+                    .await
+                    .expect("connect");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+
+                let session = server
+                    .shared
+                    .active_session
+                    .read()
+                    .unwrap()
+                    .clone()
+                    .unwrap();
+                let quic = session.connection.quic_connection();
+                let is_hotspot = LinkState::of(quic).has_probes();
+                let is_bbr = quic
+                    .congestion_state()
+                    .into_any()
+                    .downcast::<TesmapsBbr>()
+                    .is_ok();
+                match target_mode {
+                    CongestionMode::Hotspot => assert!(is_hotspot && !is_bbr),
+                    CongestionMode::Bbr => assert!(is_bbr && !is_hotspot),
+                    CongestionMode::Cubic => unreachable!(),
+                }
+                assert_eq!(session.video_queue.capacity(), LONG_VIDEO_QUEUE_CAPACITY);
+
+                conn.close(VarInt::from_u32(0), b"done");
+            });
+            server.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn live_cubic_bbr_cubic_reload_symmetrically_tunes_and_restores_udp_buffers() {
+        let cb = Arc::new(TestCallbacks::new());
+        let params =
+            ServerParams::from_strings("127.0.0.1", 0, "TESMAPS1".into(), "127.0.0.1").unwrap();
+        let server =
+            TesmapsServer::start_on_handle(tokio::runtime::Handle::current(), params, cb.clone())
+                .expect("start in Cubic");
+        let (default_snd, default_rcv) = server
+            .last_socket_buffers()
+            .expect("OS default UDP buffer sizes recorded");
+
+        // Switch live Cubic -> Bbr: SO_SNDBUF must jump to tuned BBR size (>= 256 KiB).
+        server.set_options(NetworkOptions {
+            congestion_mode: CongestionMode::Bbr,
+            long_queue: false,
+            datagram_touch: false,
+        });
+        for _ in 0..50 {
+            if server.last_socket_buffers() != Some((default_snd, default_rcv)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (bbr_snd, bbr_rcv) = server.last_socket_buffers().unwrap();
+        assert!(
+            bbr_snd >= 256 * 1024,
+            "expected tuned BBR SO_SNDBUF >= 256 KiB, got {bbr_snd} (default {default_snd})"
+        );
+        assert!(
+            bbr_rcv >= UDP_RCV_BUF_BYTES,
+            "expected tuned BBR SO_RCVBUF >= 256 KiB, got {bbr_rcv} (default {default_rcv})"
+        );
+
+        // Switch live Bbr -> Cubic: both SO_SNDBUF and SO_RCVBUF must restore to OS defaults.
+        server.set_options(NetworkOptions::default());
+        for _ in 0..50 {
+            if server.last_socket_buffers() == Some((default_snd, default_rcv)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            server.last_socket_buffers(),
+            Some((default_snd, default_rcv)),
+            "switching Bbr -> Cubic must restore original OS default UDP buffer sizes"
+        );
+
+        server.stop_async().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_replacement_under_continuous_send_video_never_leaks_or_double_credits() {
+        use std::sync::atomic::AtomicBool;
+
+        struct ReplacementCallbacks {
+            server: Mutex<Option<Arc<TesmapsServer>>>,
+            /// Synchronizes producer tagging with connect/disconnect transitions (matching Android's
+            /// `ActiveLink` lifecycle) while `disconnect_probe` hammers unsynchronized `send_video`.
+            send_gate: Mutex<u32>,
+            /// Active generation (`0` = disconnected, `1` = client 1, `2` = client 2).
+            active_gen: AtomicU32,
+            next_gen: AtomicU32,
+            in_disconnect: AtomicBool,
+            probe_done: AtomicBool,
+            disconnect_saw_inactive: AtomicBool,
+            disconnect_rejected_video: AtomicBool,
+            disconnect_rejected_from_other_thread: AtomicU32,
+            disconnect_accepted_from_other_thread: AtomicU32,
+            delivered_while_disconnected: AtomicU32,
+            delivered_per_gen: [AtomicU32; 3],
+            events: Mutex<Vec<String>>,
+        }
+
+        impl ServerCallbacks for ReplacementCallbacks {
+            fn on_client_connected(&self, _remote_addr: &str) {
+                let mut gate = self.send_gate.lock().unwrap();
+                let g = self.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                *gate = g;
+                self.active_gen.store(g, Ordering::SeqCst);
+                self.events.lock().unwrap().push(format!("connect:{g}"));
+            }
+            fn on_client_disconnected(&self, reason: &str) {
+                {
+                    let mut gate = self.send_gate.lock().unwrap();
+                    *gate = 0;
+                    self.active_gen.store(0, Ordering::SeqCst);
+                }
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("disconnect:{reason}"));
+                if let Some(srv) = self.server.lock().unwrap().as_ref() {
+                    if !srv.has_active_session() {
+                        self.disconnect_saw_inactive.store(true, Ordering::SeqCst);
+                    }
+                    // Must reject any video send while disconnected so nothing leaks into next session.
+                    if !srv.send_video(vec![0xFF; 16], true) {
+                        self.disconnect_rejected_video.store(true, Ordering::SeqCst);
+                    }
+                }
+                // Signal the dedicated OS thread to hammer unsynchronized `send_video` calls while
+                // we are inside `on_client_disconnected`, and wait for it to finish cleanly before
+                // returning so it never races against Client 2's install.
+                self.in_disconnect.store(true, Ordering::SeqCst);
+                let start = Instant::now();
+                while !self.probe_done.load(Ordering::SeqCst)
+                    && start.elapsed() < Duration::from_millis(500)
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.in_disconnect.store(false, Ordering::SeqCst);
+            }
+            fn on_control_message(&self, _: &[u8]) {}
+            fn on_touch_event(&self, _: &[u8]) {}
+            fn on_server_error(&self, msg: &str) {
+                panic!("unexpected error: {msg}");
+            }
+            fn on_video_delivered(&self, frames: u32) {
+                let g = self.active_gen.load(Ordering::SeqCst) as usize;
+                if g == 0 {
+                    self.delivered_while_disconnected
+                        .fetch_add(frames, Ordering::SeqCst);
+                } else if g < self.delivered_per_gen.len() {
+                    self.delivered_per_gen[g].fetch_add(frames, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let cb = Arc::new(ReplacementCallbacks {
+            server: Mutex::new(None),
+            send_gate: Mutex::new(0),
+            active_gen: AtomicU32::new(0),
+            next_gen: AtomicU32::new(0),
+            in_disconnect: AtomicBool::new(false),
+            probe_done: AtomicBool::new(false),
+            disconnect_saw_inactive: AtomicBool::new(false),
+            disconnect_rejected_video: AtomicBool::new(false),
+            disconnect_rejected_from_other_thread: AtomicU32::new(0),
+            disconnect_accepted_from_other_thread: AtomicU32::new(0),
+            delivered_while_disconnected: AtomicU32::new(0),
+            delivered_per_gen: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
+            events: Mutex::new(Vec::new()),
+        });
+        let params =
+            ServerParams::from_strings("127.0.0.1", 0, "TESMAPS1".into(), "127.0.0.1").unwrap();
+        let server = Arc::new(
+            TesmapsServer::start_on_handle(tokio::runtime::Handle::current(), params, cb.clone())
+                .expect("start server"),
+        );
+        *cb.server.lock().unwrap() = Some(Arc::clone(&server));
+        let url = format!("https://127.0.0.1:{}/wt", server.local_addr().port());
+        let client_ep = build_client_endpoint(server.active_epoch());
+
+        // Connect Client 1 and start draining its video stream.
+        let conn1 = client_ep.connect(&url).await.unwrap();
+        let mut v1 = conn1.accept_uni().await.unwrap();
+        let drain1 = tokio::spawn(async move {
+            let mut len = [0u8; 4];
+            let mut buf = vec![0u8; 256];
+            while v1.read_exact(&mut len).await.is_ok() {
+                let n = u32::from_le_bytes(len) as usize;
+                if buf.len() < n {
+                    buf.resize(n, 0);
+                }
+                if v1.read_exact(&mut buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Dedicated OS thread hammering unsynchronized `send_video` 10 times during
+        // `on_client_disconnected`, proving `active_session` stays `None` throughout replacement.
+        let stop_prod = Arc::new(AtomicBool::new(false));
+        let stop_probe = Arc::clone(&stop_prod);
+        let srv_probe = Arc::clone(&server);
+        let cb_probe = Arc::clone(&cb);
+        let disconnect_probe = std::thread::spawn(move || {
+            while !stop_probe.load(Ordering::SeqCst) {
+                if cb_probe.in_disconnect.load(Ordering::SeqCst) {
+                    for _ in 0..10 {
+                        if srv_probe.send_video(vec![0xEE; 32], true) {
+                            cb_probe
+                                .disconnect_accepted_from_other_thread
+                                .fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            cb_probe
+                                .disconnect_rejected_from_other_thread
+                                .fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    cb_probe.probe_done.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        // Continuous producer sending tagged frames while connected.
+        let stop_prod_t = Arc::clone(&stop_prod);
+        let srv_prod = Arc::clone(&server);
+        let cb_prod = Arc::clone(&cb);
+        let accepted_gen2 = Arc::new(AtomicU32::new(0));
+        let accepted_gen2_t = Arc::clone(&accepted_gen2);
+        let producer = tokio::spawn(async move {
+            let mut seq = 0u32;
+            while !stop_prod_t.load(Ordering::SeqCst) {
+                {
+                    let gate = cb_prod.send_gate.lock().unwrap();
+                    let g = *gate;
+                    if g > 0 {
+                        let mut frame = vec![0u8; 64];
+                        frame[0..4].copy_from_slice(&g.to_le_bytes());
+                        frame[4..8].copy_from_slice(&seq.to_le_bytes());
+                        if srv_prod.send_video(frame, seq.is_multiple_of(15)) {
+                            if g == 2 {
+                                accepted_gen2_t.fetch_add(1, Ordering::SeqCst);
+                            }
+                            seq += 1;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Connect Client 2 to replace Client 1 mid-stream.
+        let conn2 = client_ep.connect(&url).await.unwrap();
+        let mut v2 = conn2.accept_uni().await.unwrap();
+        let gen2_tags = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let gen2_tags_t = Arc::clone(&gen2_tags);
+        let drain2 = tokio::spawn(async move {
+            let mut len = [0u8; 4];
+            let mut buf = vec![0u8; 256];
+            while v2.read_exact(&mut len).await.is_ok() {
+                let n = u32::from_le_bytes(len) as usize;
+                if buf.len() < n {
+                    buf.resize(n, 0);
+                }
+                if v2.read_exact(&mut buf[..n]).await.is_err() {
+                    break;
+                }
+                let tag = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+                gen2_tags_t.lock().unwrap().push(tag);
+            }
+        });
+
+        // Let Client 2 stream frames, then stop producer and wait for all gen-2 frames to ACK.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        stop_prod.store(true, Ordering::SeqCst);
+        producer.await.unwrap();
+        disconnect_probe.join().unwrap();
+
+        let total_gen2_accepted = accepted_gen2.load(Ordering::SeqCst);
+        assert!(
+            total_gen2_accepted >= 10,
+            "expected >=10 gen-2 frames, got {total_gen2_accepted}"
+        );
+        for _ in 0..100 {
+            if cb.delivered_per_gen[2].load(Ordering::SeqCst) >= total_gen2_accepted
+                && gen2_tags.lock().unwrap().len() >= total_gen2_accepted as usize
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Verify strict ordering & isolation guarantees.
+        assert!(
+            cb.disconnect_saw_inactive.load(Ordering::SeqCst),
+            "active_session must be None during on_client_disconnected"
+        );
+        assert!(
+            cb.disconnect_rejected_video.load(Ordering::SeqCst),
+            "send_video must return false during on_client_disconnected"
+        );
+        assert!(
+            cb.disconnect_rejected_from_other_thread
+                .load(Ordering::SeqCst)
+                >= 5,
+            "expected >=5 cross-thread rejections during on_client_disconnected"
+        );
+        assert_eq!(
+            cb.disconnect_accepted_from_other_thread
+                .load(Ordering::SeqCst),
+            0,
+            "cross-thread send_video must never succeed during on_client_disconnected"
+        );
+        assert_eq!(
+            cb.delivered_while_disconnected.load(Ordering::SeqCst),
+            0,
+            "zero on_video_delivered callbacks may fire during disconnect transition"
+        );
+        let events = cb.events.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec!["connect:1", "disconnect:replaced by new client", "connect:2"],
+            "callbacks must fire strictly in connect:1 -> disconnect -> connect:2 order"
+        );
+        let tags = gen2_tags.lock().unwrap().clone();
+        assert!(
+            tags.iter().all(|&t| t == 2),
+            "Client 2 must never receive leaked Client 1 frames (saw tags: {tags:?})"
+        );
+        assert_eq!(
+            cb.delivered_per_gen[2].load(Ordering::SeqCst),
+            total_gen2_accepted,
+            "Client 2 delivery count must match accepted frames exactly once (no double-credit)"
+        );
+
+        conn2.close(VarInt::from_u32(0), b"done");
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn1.closed()).await;
+        let _ = drain1.await;
+        let _ = drain2.await;
+        server.stop_async().await;
     }
 
     #[tokio::test]
