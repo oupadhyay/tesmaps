@@ -32,6 +32,12 @@ const BASE_DATAGRAM_SIZE: u64 = 1200;
 /// 64 packets (~76-92 KiB): launches an initial 1080p keyframe smoothly without router bloat.
 const DEFAULT_INITIAL_WINDOW_PACKETS: u64 = 64;
 const MIN_CWND_PACKETS: u64 = 4;
+/// Minimum `target_cwnd` during active streaming (`Startup`/`Drain`/`ProbeBw`): 96 KiB fits a full
+/// 1080p60 keyframe (60-90 KiB) or 3 P-frames in a single RTT on app-limited video where `max_bw`
+/// tracks the 13 Mbps video bitrate rather than Wi-Fi link capacity, while still capping standing
+/// queues 10-15x below CUBIC's 1-2 MiB bufferbloat. Loss recovery, ECN CE, persistent congestion,
+/// and saturated `ProbeRtt` can still reduce `window()` down toward `min_cwnd`.
+const VIDEO_BURST_FLOOR_CWND: u64 = 96 * 1024;
 
 /// BBR Startup cwnd gain (`2 / ln(2)` ≈ 2.885).
 const STARTUP_CWND_GAIN: f64 = 2.885;
@@ -255,6 +261,9 @@ pub struct TesmapsBbr {
     // min_rtt & ProbeRtt state (anchored at creation; refreshed from per-ACK instantaneous RTT).
     min_rtt: Option<Duration>,
     min_rtt_stamp: Instant,
+    /// Minimum RTT observed on naturally drained (`in_flight == 0`) flights since `min_rtt_stamp`.
+    /// Lets app-limited 60 fps video refresh `min_rtt` at 10s expiry without a 200 ms `ProbeRtt` stall.
+    unloaded_min_rtt: Option<Duration>,
     probe_rtt_done_stamp: Option<Instant>,
     probe_rtt_min_rtt: Option<Duration>,
 
@@ -301,6 +310,7 @@ impl TesmapsBbr {
             cycle_stamp: now,
             min_rtt: None,
             min_rtt_stamp: now,
+            unloaded_min_rtt: None,
             probe_rtt_done_stamp: None,
             probe_rtt_min_rtt: None,
             recovery_state: RecoveryState::NotInRecovery,
@@ -327,16 +337,21 @@ impl TesmapsBbr {
 
     #[inline]
     fn target_cwnd(&self, gain: f64, extra_acked: u64) -> u64 {
+        let floor = if gain >= 1.0 {
+            VIDEO_BURST_FLOOR_CWND.max(self.min_cwnd)
+        } else {
+            self.min_cwnd
+        };
         let bdp = self.bdp();
         if bdp == 0 {
-            return self.init_cwnd;
+            return self.init_cwnd.max(floor);
         }
         let quantum = 3 * self.current_mtu;
         let scaled = (bdp as f64 * gain) as u64;
         scaled
             .saturating_add(extra_acked)
             .saturating_add(quantum)
-            .max(self.min_cwnd)
+            .max(floor)
     }
 
     #[inline]
@@ -357,7 +372,7 @@ impl TesmapsBbr {
         self.ack_agg.reset_epoch();
     }
 
-    fn update_min_rtt(&mut self, now: Instant, sample_rtt: Option<Duration>) {
+    fn update_min_rtt(&mut self, now: Instant, sample_rtt: Option<Duration>, in_flight: u64) {
         let Some(sample) = sample_rtt.filter(|d| !d.is_zero()) else {
             return;
         };
@@ -369,14 +384,23 @@ impl TesmapsBbr {
             });
         }
 
+        if in_flight == 0 {
+            self.unloaded_min_rtt = Some(match self.unloaded_min_rtt {
+                Some(cur) => cur.min(sample),
+                None => sample,
+            });
+        }
+
         match self.min_rtt {
             None => {
                 self.min_rtt = Some(sample);
                 self.min_rtt_stamp = now;
+                self.unloaded_min_rtt = None;
             }
             Some(cur) if sample <= cur => {
                 self.min_rtt = Some(sample);
                 self.min_rtt_stamp = now;
+                self.unloaded_min_rtt = None;
             }
             Some(_) => {}
         }
@@ -498,14 +522,22 @@ impl TesmapsBbr {
             }
         }
 
-        // Enter ProbeRtt only after MIN_RTT_EXPIRY (10s) without a fresh min_rtt sample.
+        // Enter ProbeRtt only after MIN_RTT_EXPIRY (10s) without a fresh min_rtt sample AND only
+        // when the pipe stayed backlogged (never naturally drained to `in_flight == 0`). When
+        // app-limited video already drained the pipe between frames, adopt `unloaded_min_rtt`
+        // directly so `min_rtt` adapts upward without stalling video at `4 * MTU` for 200 ms.
         if self.mode != Mode::ProbeRtt
             && self.min_rtt.is_some()
             && now.saturating_duration_since(self.min_rtt_stamp) >= MIN_RTT_EXPIRY
         {
-            self.mode = Mode::ProbeRtt;
-            self.probe_rtt_done_stamp = None;
-            self.probe_rtt_min_rtt = None;
+            if let Some(unloaded_rtt) = self.unloaded_min_rtt.take() {
+                self.min_rtt = Some(unloaded_rtt);
+                self.min_rtt_stamp = now;
+            } else {
+                self.mode = Mode::ProbeRtt;
+                self.probe_rtt_done_stamp = None;
+                self.probe_rtt_min_rtt = None;
+            }
         }
     }
 
@@ -690,7 +722,7 @@ impl Controller for TesmapsBbr {
             false
         };
 
-        self.update_min_rtt(now, batch_rtt);
+        self.update_min_rtt(now, batch_rtt, in_flight);
         self.update_bandwidth(now, app_limited);
         let excess_acked = self
             .ack_agg
@@ -1319,5 +1351,62 @@ mod tests {
         // Persistent congestion must safely collapse to min_cwnd.
         bbr.on_congestion_event(now, sent, true, 12_000);
         assert_eq!(bbr.window(), MIN_CWND_PACKETS * 1200);
+    }
+
+    #[test]
+    fn app_limited_1080p60_hotspot_video_never_starves_cwnd_or_stalls_in_probe_rtt() {
+        // Real Pixel 9 Pro XL 2.4 GHz hotspot scenario: 13.4 Mbps (~28 KB P-frames every 16.7 ms)
+        // drains to `in_flight == 0` between frames, so `max_bw` measures the app bitrate (~1.7 MB/s)
+        // instead of Wi-Fi link capacity. BBR must keep cwnd >= 96 KiB (single-RTT frame + keyframe
+        // burst) and adapt `min_rtt` upward across 10s expiry without stalling in 200ms ProbeRtt.
+        let t0 = Instant::now();
+        let cfg = Arc::new(TesmapsBbrConfig::default());
+        let mut bbr = TesmapsBbr::new(cfg, t0, 1200);
+
+        let mut now = t0;
+        let mut pn = 0u64;
+        // Initial fast frame at 4ms RTT.
+        pn += 24;
+        bbr.on_sent(now, 24 * 1200, pn);
+        now += Duration::from_millis(4);
+        for _ in 0..24 {
+            bbr.record_ack_packet(now, t0, 1200, Duration::from_millis(4));
+        }
+        bbr.on_end_acks(now, 0, true, Some(pn));
+        assert_eq!(bbr.min_rtt, Some(Duration::from_millis(4)));
+
+        // Stream 12 seconds (720 frames at 60 fps) with path RTT elevated to 12ms and in_flight
+        // draining to 0 after each 28 KB frame (`app_limited = true`).
+        let steady_rtt = Duration::from_millis(12);
+        for frame in 0..720u64 {
+            let sent = t0 + Duration::from_micros((frame + 1) * 16_667);
+            let pkts = if frame % 60 == 0 { 64 } else { 24 };
+            pn += pkts;
+            bbr.on_sent(sent, pkts * 1200, pn);
+            now = sent + steady_rtt;
+            for _ in 0..pkts {
+                bbr.record_ack_packet(now, sent, 1200, steady_rtt);
+            }
+            bbr.on_end_acks(now, 0, true, Some(pn));
+
+            assert_ne!(
+                bbr.mode,
+                Mode::ProbeRtt,
+                "app-limited video must not stall in ProbeRtt at frame {frame}"
+            );
+            assert!(
+                bbr.window() >= VIDEO_BURST_FLOOR_CWND,
+                "app-limited cwnd starved below 96 KiB frame burst at frame {frame}: {}",
+                bbr.window()
+            );
+        }
+
+        // After 10s expiry, min_rtt must have refreshed upward to the unloaded 12ms sample.
+        assert_eq!(
+            bbr.min_rtt,
+            Some(steady_rtt),
+            "expected unloaded min_rtt refresh to 12ms, got {:?}",
+            bbr.min_rtt
+        );
     }
 }

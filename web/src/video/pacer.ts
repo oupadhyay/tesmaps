@@ -31,8 +31,13 @@ const HIST_BINS = 256;
 const HIST_OVERFLOW_BIN = HIST_BINS - 1;
 const HIST_HEADROOM_MS = 8;
 const HIST_REBASE_DRIFT_MS = 128;
-/** While touching the screen with `"pacer"` ON, bias target buffer delay toward 0ms for instant visual response. */
+/**
+ * While touching the screen with `"pacer"` ON on a clean/low-jitter link (`target <= 12 ms`),
+ * bias target buffer delay to 0 ms for instant visual response. On jittery 2.4 GHz hotspot links
+ * (`target > 12 ms`), preserve the measured jitter cushion so sustained panning never drops frames.
+ */
 const TOUCH_BOOST_MS = 500;
+const TOUCH_BOOST_MAX_JITTER_MS = 12;
 /** The phone's clock restarted, or the link stopped for so long that catching up makes no sense. */
 const RESYNC_MS = 1500;
 /** Exact 0.4.1 catch-up curve (`"pacer"` OFF): 15% to 80% faster, saturating at 100 ms behind. */
@@ -456,7 +461,10 @@ export class FramePacer<T> {
 
   private effectiveTarget(now: number): number {
     if (!this.lowLatency) return this.target;
-    return now - this.lastTouchAt < TOUCH_BOOST_MS ? 0 : this.target;
+    if (this.target <= TOUCH_BOOST_MAX_JITTER_MS && now - this.lastTouchAt < TOUCH_BOOST_MS) {
+      return 0;
+    }
+    return this.target;
   }
 
   private growQueue(): void {

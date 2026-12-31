@@ -29,8 +29,9 @@ const AUDIO_CHANNEL_CAP: usize = 32;
 /// every 13 days, and incoming connections also check the current epoch on accept.
 const DEFAULT_ROLLOVER_CHECK_INTERVAL: Duration = Duration::from_secs(600);
 
-/// QUIC initial RTT estimate for `CongestionMode::Bbr` on cabin Wi-Fi.
-const QUIC_BBR_INITIAL_RTT: Duration = Duration::from_millis(15);
+/// QUIC initial RTT estimate for `CongestionMode::Bbr` on cabin 2.4 GHz Wi-Fi (prevents spurious
+/// 45 ms startup PTOs on normal 30-70 ms hotspot bursts; immediately locks to sub-ms on loopback).
+const QUIC_BBR_INITIAL_RTT: Duration = Duration::from_millis(50);
 const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const QUIC_BBR_SEND_WINDOW_BYTES: u64 = 2 * 1024 * 1024;

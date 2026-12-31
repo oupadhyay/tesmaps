@@ -166,25 +166,38 @@ describe("FramePacer ('pacer' ON / lowLatency=true)", () => {
     expect(pacer.targetDelayMs).toBe(LOW_LATENCY_MAX_TARGET_DELAY_MS);
   });
 
-  it("biases target delay to 0ms during active touch boost and restores it after 500ms", () => {
-    const pacer = new FramePacer<number>({ lowLatency: true });
+  it("biases target delay to 0ms during touch on clean links while preserving cushion on jittery Wi-Fi", () => {
+    // Clean/low-jitter link (10 ms jitter <= 12 ms threshold): touch boost drops target to 0 ms for 500 ms.
+    const clean = new FramePacer<number>({ lowLatency: true });
     for (let i = 0; i < 40; i++) {
       const ts = i * REFRESH;
-      const at = ts + 5 + (i % 2 === 0 ? REFRESH : 0);
-      pacer.onArrival(ts, at);
+      const at = ts + 5 + (i % 2 === 0 ? 10 : 0);
+      clean.onArrival(ts, at);
     }
-    const baseTarget = pacer.targetDelayMs;
-    expect(baseTarget).toBeGreaterThanOrEqual(14);
+    expect(clean.targetDelayMs).toBeGreaterThanOrEqual(9);
+    expect(clean.targetDelayMs).toBeLessThanOrEqual(12);
 
     const touchAt = 40 * REFRESH + 5;
-    pacer.notifyTouch(touchAt);
-    expect(pacer.targetDelayMs).toBe(0);
+    clean.notifyTouch(touchAt);
+    expect(clean.targetDelayMs).toBe(0);
 
-    pacer.onArrival(41 * REFRESH, touchAt + 200);
-    expect(pacer.targetDelayMs).toBe(0);
+    clean.onArrival(41 * REFRESH, touchAt + 200);
+    expect(clean.targetDelayMs).toBe(0);
 
-    pacer.onArrival(80 * REFRESH, touchAt + 600);
-    expect(pacer.targetDelayMs).toBeGreaterThan(0);
+    clean.onArrival(80 * REFRESH, touchAt + 600);
+    expect(clean.targetDelayMs).toBeGreaterThan(0);
+
+    // Jittery 2.4 GHz hotspot link (36 ms target > 12 ms threshold): sustained panning must preserve
+    // the measured jitter cushion instead of clamping to 0 ms and dropping frames via catch_up.
+    const hotspot = new FramePacer<number>({ lowLatency: true });
+    for (let i = 0; i < 60; i++) {
+      const ts = i * REFRESH;
+      const at = ts + 5 + (i % 5 === 0 ? 50 : 0);
+      hotspot.onArrival(ts, at);
+    }
+    expect(hotspot.targetDelayMs).toBe(LOW_LATENCY_MAX_TARGET_DELAY_MS);
+    hotspot.notifyTouch(60 * REFRESH + 5);
+    expect(hotspot.targetDelayMs).toBe(LOW_LATENCY_MAX_TARGET_DELAY_MS);
   });
 
   it("recovers quickly (2.5s window) back to 0ms target delay after a transient jitter spike", () => {
@@ -254,13 +267,13 @@ describe("FramePacer ('pacer' ON / lowLatency=true)", () => {
     }
     expect(pacer.targetDelayMs).toBe(MAX_TARGET_DELAY_MS);
 
-    // Turn ON -> cap drops immediately to 36 ms and touch boost becomes active.
+    // Turn ON -> cap drops immediately to 36 ms; jittery link preserves cushion even on touch.
     pacer.setLowLatency(true);
     expect(pacer.targetDelayMs).toBe(LOW_LATENCY_MAX_TARGET_DELAY_MS);
     pacer.notifyTouch(60 * REFRESH + 5);
-    expect(pacer.targetDelayMs).toBe(0);
+    expect(pacer.targetDelayMs).toBe(LOW_LATENCY_MAX_TARGET_DELAY_MS);
 
-    // Turn OFF -> touch boost clears and cap restores to 50 ms immediately.
+    // Turn OFF -> cap restores to 50 ms immediately.
     pacer.setLowLatency(false);
     expect(pacer.targetDelayMs).toBe(MAX_TARGET_DELAY_MS);
   });
