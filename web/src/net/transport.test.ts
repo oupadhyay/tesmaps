@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CTRL_TYPE_TOUCH,
   decodeTouchPacket,
@@ -7,6 +7,8 @@ import {
   TOUCH_ACTION_UP,
   TOUCH_MAGIC
 } from "../protocol/wire.ts";
+import { HEARTBEAT_MS } from "./heartbeat.ts";
+import type { PageFlag } from "./mode.ts";
 import { TesmapsTransport } from "./transport.ts";
 
 interface FakeWtOptions {
@@ -20,93 +22,183 @@ function makeFakeWebTransport(opts: FakeWtOptions = {}) {
   const controlWrites: Uint8Array[] = [];
   const datagramWrites: Uint8Array[] = [];
   let releasePendingDatagram: (() => void) | null = null;
-  let resolveClosed!: () => void;
-  const closed = new Promise<{ reason?: string }>((res) => {
-    resolveClosed = () => res({ reason: "test-done" });
-  });
+  let getWriterCalls = 0;
+  let lastDatagramWritable: WritableStream<Uint8Array> | undefined;
+  let lastDatagrams: WebTransportDatagrams | undefined;
 
-  const controlWritable = new WritableStream<Uint8Array>({
-    write(chunk) {
-      controlWrites.push(chunk.slice());
-    }
-  });
-  const controlReadable = new ReadableStream<Uint8Array>({
-    start() {}
-  });
-  const incomingUni = new ReadableStream<ReadableStream<Uint8Array>>({
-    start() {}
-  });
-
-  const datagrams = opts.withDatagrams
-    ? {
-        maxDatagramSize: opts.maxDatagramSize ?? 1200,
-        readable: new ReadableStream<Uint8Array>({ start() {} }),
-        writable: new WritableStream<Uint8Array>(
-          {
-            write(chunk) {
-              if (opts.failDatagramWrite) {
-                return Promise.reject(new Error("datagrams unsupported"));
-              }
-              datagramWrites.push(chunk.slice());
-              if (opts.datagramBackpressure) {
-                return new Promise<void>((res) => {
-                  releasePendingDatagram = res;
-                });
-              }
-            }
-          },
-          new CountQueuingStrategy({ highWaterMark: 1 })
-        )
-      }
-    : undefined;
+  function buildDatagrams(): WebTransportDatagrams | undefined {
+    if (!opts.withDatagrams) return undefined;
+    const datagramWritable = new WritableStream<Uint8Array>(
+      {
+        write(chunk) {
+          if (opts.failDatagramWrite) {
+            return Promise.reject(new Error("datagrams unsupported"));
+          }
+          datagramWrites.push(chunk.slice());
+          if (opts.datagramBackpressure) {
+            return new Promise<void>((res) => {
+              releasePendingDatagram = res;
+            });
+          }
+        }
+      },
+      new CountQueuingStrategy({ highWaterMark: 1 })
+    );
+    const origGetWriter = datagramWritable.getWriter.bind(datagramWritable);
+    datagramWritable.getWriter = () => {
+      getWriterCalls++;
+      return origGetWriter();
+    };
+    const dg: WebTransportDatagrams = {
+      maxDatagramSize: opts.maxDatagramSize ?? 1200,
+      outgoingMaxAge: null,
+      readable: new ReadableStream<Uint8Array>({ start() {} }),
+      writable: datagramWritable
+    };
+    lastDatagramWritable = datagramWritable;
+    lastDatagrams = dg;
+    return dg;
+  }
 
   class FakeWT {
+    static instances = 0;
     readonly ready = Promise.resolve();
-    readonly closed = closed;
-    readonly datagrams = datagrams;
-    readonly incomingUnidirectionalStreams = incomingUni;
+    readonly closed: Promise<{ reason?: string }>;
+    readonly datagrams: WebTransportDatagrams | undefined;
+    readonly incomingUnidirectionalStreams = new ReadableStream<ReadableStream<Uint8Array>>({ start() {} });
     readonly incomingBidirectionalStreams = new ReadableStream({ start() {} });
+    private readonly controlWritable = new WritableStream<Uint8Array>({
+      write(chunk) {
+        controlWrites.push(chunk.slice());
+      }
+    });
+    private readonly controlReadable = new ReadableStream<Uint8Array>({ start() {} });
+    private resolveClosed!: () => void;
+
+    constructor() {
+      FakeWT.instances++;
+      this.datagrams = buildDatagrams();
+      this.closed = new Promise<{ reason?: string }>((res) => {
+        this.resolveClosed = () => res({ reason: "test-done" });
+      });
+    }
     createBidirectionalStream() {
-      return Promise.resolve({ readable: controlReadable, writable: controlWritable });
+      return Promise.resolve({ readable: this.controlReadable, writable: this.controlWritable });
     }
     createUnidirectionalStream() {
-      return Promise.resolve(controlWritable);
+      return Promise.resolve(this.controlWritable);
     }
     close() {
-      resolveClosed();
+      this.resolveClosed();
     }
   }
 
-  return { FakeWT, controlWrites, datagramWrites, releaseDatagram: () => releasePendingDatagram?.() };
+  return {
+    FakeWT,
+    controlWrites,
+    datagramWrites,
+    get datagrams() {
+      return lastDatagrams;
+    },
+    get datagramWritable() {
+      return lastDatagramWritable;
+    },
+    getWriterCalls: () => getWriterCalls,
+    releaseDatagram: () => releasePendingDatagram?.()
+  };
 }
 
-function stubBrowser(FakeWT: unknown) {
+function stubWtBrowser(FakeWT: unknown, flags: readonly PageFlag[] = [], useRealGlobalWindow = false) {
   vi.stubGlobal("WebTransport", FakeWT);
-  vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
-  vi.stubGlobal("window", {
-    location: { protocol: "https:", host: "127.0.0.1:4433" },
-    setTimeout: () => 1,
-    clearTimeout: () => {},
-    setInterval: () => 1,
-    clearInterval: () => {}
-  });
+  vi.stubGlobal("fetch", (url: string) =>
+    Promise.resolve(
+      new Response(
+        JSON.stringify(
+          String(url).includes("code") ? { ok: true } : { transport: "wt", ...(flags.length > 0 ? { flags } : {}) }
+        ),
+        { status: 200 }
+      )
+    )
+  );
+  if (useRealGlobalWindow) {
+    vi.stubGlobal("window", globalThis);
+    vi.stubGlobal("location", { protocol: "https:", host: "127.0.0.1:4433" });
+  } else {
+    vi.stubGlobal("window", {
+      location: { protocol: "https:", host: "127.0.0.1:4433" },
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {}
+    });
+  }
 }
 
 async function flushMicrotasks(): Promise<void> {
-  for (let i = 0; i < 8; i++) {
+  for (let i = 0; i < 12; i++) {
     await Promise.resolve();
   }
 }
 
-describe("TesmapsTransport WebTransport datagram touch", () => {
-  afterEach(() => vi.unstubAllGlobals());
+describe("TesmapsTransport WebTransport flags ('datagram_touch' & 'heartbeat')", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
 
-  it("sends MOVE over unreliable datagrams as raw 0x10 payload while keeping DOWN/UP reliable on control bidi", async () => {
-    const { FakeWT, controlWrites, datagramWrites } = makeFakeWebTransport({
+  it("all flags OFF (0.4.1 default): keeps all touch on reliable control bidi, never locks datagrams, sends no heartbeat", async () => {
+    vi.useFakeTimers({ now: 0 });
+    const wtMock = makeFakeWebTransport({
       withDatagrams: true,
       maxDatagramSize: 1200
     });
-    stubBrowser(FakeWT);
+    const { FakeWT, controlWrites, datagramWrites, getWriterCalls } = wtMock;
+    stubWtBrowser(FakeWT, [], true);
+
+    const seenFlags: ReadonlySet<PageFlag>[] = [];
+    const transport = new TesmapsTransport({
+      onPageBuild: async () => false,
+      onFlagsChange: (f) => seenFlags.push(f),
+      onStatusChange: () => {},
+      onConnected: () => {},
+      onDisconnected: () => {},
+      onControlJson: () => {},
+      onVideoPacket: () => {},
+      onAudioPacket: () => {},
+      onRttUpdate: () => {}
+    });
+
+    transport.connect({ secret: "TESMAPS1", host: "127.0.0.1", port: 4433 });
+    await flushMicrotasks();
+
+    expect(seenFlags).toHaveLength(1);
+    expect(seenFlags[0]!.size).toBe(0);
+    expect(getWriterCalls()).toBe(0);
+    expect(wtMock.datagrams?.outgoingMaxAge).toBeNull();
+    expect(transport.heartbeatMs).toBe(0);
+
+    const ptrs = [{ pointerId: 0, xNorm: 32768, yNorm: 16384 }];
+    expect(transport.sendTouch(TOUCH_ACTION_DOWN, 0, ptrs)).toBe(true);
+    expect(transport.sendTouch(TOUCH_ACTION_MOVE, 0, ptrs)).toBe(true);
+    expect(transport.sendTouch(TOUCH_ACTION_UP, 0, ptrs)).toBe(true);
+    await vi.advanceTimersByTimeAsync(250);
+
+    expect(datagramWrites).toHaveLength(0);
+    const touchControlFrames = controlWrites.filter((buf) => buf[0] === CTRL_TYPE_TOUCH);
+    expect(touchControlFrames).toHaveLength(3);
+    expect(decodeTouchPacket(touchControlFrames[0]!.subarray(5)).action).toBe(TOUCH_ACTION_DOWN);
+    expect(decodeTouchPacket(touchControlFrames[1]!.subarray(5)).action).toBe(TOUCH_ACTION_MOVE);
+    expect(decodeTouchPacket(touchControlFrames[2]!.subarray(5)).action).toBe(TOUCH_ACTION_UP);
+
+    transport.disconnect();
+  });
+
+  it("with 'datagram_touch' ON: sends MOVE as raw 0x10 datagram while keeping DOWN/UP on reliable control bidi", async () => {
+    const { FakeWT, controlWrites, datagramWrites, getWriterCalls } = makeFakeWebTransport({
+      withDatagrams: true,
+      maxDatagramSize: 1200
+    });
+    stubWtBrowser(FakeWT, ["datagram_touch"]);
 
     let connected = false;
     const transport = new TesmapsTransport({
@@ -125,6 +217,8 @@ describe("TesmapsTransport WebTransport datagram touch", () => {
     transport.connect({ secret: "TESMAPS1", host: "127.0.0.1", port: 4433 });
     await flushMicrotasks();
     expect(connected).toBe(true);
+    expect(getWriterCalls()).toBe(1);
+    expect(transport.heartbeatMs).toBe(0);
 
     const ptrs = [{ pointerId: 0, xNorm: 32768, yNorm: 16384 }];
     expect(transport.sendTouch(TOUCH_ACTION_DOWN, 0, ptrs)).toBe(true);
@@ -132,14 +226,12 @@ describe("TesmapsTransport WebTransport datagram touch", () => {
     expect(transport.sendTouch(TOUCH_ACTION_UP, 0, ptrs)).toBe(true);
     await flushMicrotasks();
 
-    // MOVE went over datagrams with raw 0x10 payload (no 5-byte control framing).
     expect(datagramWrites).toHaveLength(1);
     expect(datagramWrites[0]![0]).toBe(TOUCH_MAGIC);
     const decodedMove = decodeTouchPacket(datagramWrites[0]!);
     expect(decodedMove.action).toBe(TOUCH_ACTION_MOVE);
     expect(decodedMove.pointers).toEqual(ptrs);
 
-    // DOWN and UP stayed on reliable control bidi stream framed with CTRL_TYPE_TOUCH (0x10).
     const touchControlFrames = controlWrites.filter((buf) => buf[0] === CTRL_TYPE_TOUCH);
     expect(touchControlFrames).toHaveLength(2);
     expect(decodeTouchPacket(touchControlFrames[0]!.subarray(5)).action).toBe(TOUCH_ACTION_DOWN);
@@ -148,12 +240,12 @@ describe("TesmapsTransport WebTransport datagram touch", () => {
     transport.disconnect();
   });
 
-  it("falls back to reliable control bidi when datagrams are unavailable or maxDatagramSize is 0", async () => {
+  it("with 'datagram_touch' ON: falls back to reliable control bidi when maxDatagramSize is 0", async () => {
     const { FakeWT, controlWrites, datagramWrites } = makeFakeWebTransport({
       withDatagrams: true,
       maxDatagramSize: 0
     });
-    stubBrowser(FakeWT);
+    stubWtBrowser(FakeWT, ["datagram_touch"]);
 
     const transport = new TesmapsTransport({
       onPageBuild: async () => false,
@@ -181,13 +273,13 @@ describe("TesmapsTransport WebTransport datagram touch", () => {
     transport.disconnect();
   });
 
-  it("disables datagram writer after write rejection and falls back to control bidi on subsequent moves", async () => {
+  it("with 'datagram_touch' ON: releases writer after write rejection and falls back to control bidi", async () => {
     const { FakeWT, controlWrites } = makeFakeWebTransport({
       withDatagrams: true,
       maxDatagramSize: 1200,
       failDatagramWrite: true
     });
-    stubBrowser(FakeWT);
+    stubWtBrowser(FakeWT, ["datagram_touch"]);
 
     const transport = new TesmapsTransport({
       onPageBuild: async () => false,
@@ -204,10 +296,8 @@ describe("TesmapsTransport WebTransport datagram touch", () => {
     await flushMicrotasks();
 
     const ptrs = [{ pointerId: 0, xNorm: 1000, yNorm: 2000 }];
-    // First move triggers datagram rejection -> writer released.
     expect(transport.sendTouch(TOUCH_ACTION_MOVE, 0, ptrs)).toBe(true);
     await flushMicrotasks();
-    // Second move falls back cleanly onto reliable control stream.
     expect(transport.sendTouch(TOUCH_ACTION_MOVE, 0, ptrs)).toBe(true);
     await flushMicrotasks();
 
@@ -218,13 +308,13 @@ describe("TesmapsTransport WebTransport datagram touch", () => {
     transport.disconnect();
   });
 
-  it("drops backpressured unreliable MOVE datagrams instead of queueing unboundedly or spilling onto control bidi", async () => {
+  it("with 'datagram_touch' ON: drops backpressured unreliable MOVE without spilling onto control bidi", async () => {
     const { FakeWT, controlWrites, datagramWrites, releaseDatagram } = makeFakeWebTransport({
       withDatagrams: true,
       maxDatagramSize: 1200,
       datagramBackpressure: true
     });
-    stubBrowser(FakeWT);
+    stubWtBrowser(FakeWT, ["datagram_touch"]);
 
     const transport = new TesmapsTransport({
       onPageBuild: async () => false,
@@ -241,12 +331,9 @@ describe("TesmapsTransport WebTransport datagram touch", () => {
     await flushMicrotasks();
 
     const ptrs = [{ pointerId: 0, xNorm: 1000, yNorm: 2000 }];
-    // First move fills the highWaterMark=1 datagram queue (desiredSize drops to 0).
     expect(transport.sendTouch(TOUCH_ACTION_MOVE, 0, ptrs)).toBe(true);
-    // Subsequent moves under backpressure must be dropped cleanly (return false) and NOT spilled to control bidi.
     expect(transport.sendTouch(TOUCH_ACTION_MOVE, 0, ptrs)).toBe(false);
     expect(transport.sendTouch(TOUCH_ACTION_MOVE, 0, ptrs)).toBe(false);
-    // Explicit reliable MOVE (e.g., flushed before PDOWN) still routes onto reliable control bidi!
     expect(transport.sendTouch(TOUCH_ACTION_MOVE, 0, ptrs, true)).toBe(true);
     await flushMicrotasks();
 
@@ -257,11 +344,336 @@ describe("TesmapsTransport WebTransport datagram touch", () => {
 
     releaseDatagram();
     await flushMicrotasks();
-    // Once backpressure clears, datagram moves resume.
     expect(transport.sendTouch(TOUCH_ACTION_MOVE, 0, ptrs)).toBe(true);
     await flushMicrotasks();
     expect(datagramWrites).toHaveLength(2);
 
     transport.disconnect();
+  });
+
+  it("with 'heartbeat' ON alone: sends [0x00] every 50 ms on even minutes and keeps touch on reliable control bidi", async () => {
+    vi.useFakeTimers({ now: 0 });
+    const wtMock = makeFakeWebTransport({
+      withDatagrams: true,
+      maxDatagramSize: 1200
+    });
+    const { FakeWT, controlWrites, datagramWrites, getWriterCalls } = wtMock;
+    stubWtBrowser(FakeWT, ["heartbeat"], true);
+
+    const transport = new TesmapsTransport({
+      onPageBuild: async () => false,
+      onStatusChange: () => {},
+      onConnected: () => {},
+      onDisconnected: () => {},
+      onControlJson: () => {},
+      onVideoPacket: () => {},
+      onAudioPacket: () => {},
+      onRttUpdate: () => {}
+    });
+
+    transport.connect({ secret: "TESMAPS1", host: "127.0.0.1", port: 4433 });
+    await flushMicrotasks();
+
+    expect(getWriterCalls()).toBe(1);
+    expect(wtMock.datagrams?.outgoingMaxAge).toBe(HEARTBEAT_MS);
+    expect(transport.heartbeatMs).toBe(HEARTBEAT_MS);
+
+    // Touch MOVE must stay on reliable control bidi when 'datagram_touch' is OFF.
+    const ptrs = [{ pointerId: 0, xNorm: 1234, yNorm: 5678 }];
+    expect(transport.sendTouch(TOUCH_ACTION_MOVE, 0, ptrs)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(250);
+    expect(datagramWrites.length).toBeGreaterThanOrEqual(4);
+    expect(datagramWrites.every((buf) => buf.byteLength === 1 && buf[0] === 0)).toBe(true);
+
+    const touchControlFrames = controlWrites.filter((buf) => buf[0] === CTRL_TYPE_TOUCH);
+    expect(touchControlFrames).toHaveLength(1);
+
+    // Odd minute (60_000 ms): heartbeat pauses.
+    vi.setSystemTime(60_000);
+    expect(transport.heartbeatMs).toBe(0);
+    const beforeOdd = datagramWrites.length;
+    await vi.advanceTimersByTimeAsync(250);
+    expect(datagramWrites.length).toBe(beforeOdd);
+
+    transport.disconnect();
+    expect(wtMock.datagramWritable?.locked).toBe(false);
+    expect(transport.heartbeatMs).toBe(0);
+  });
+
+  it("with 'datagram_touch' + 'heartbeat' ON simultaneously: shares ONE datagramWriter with zero lock error and clean teardown", async () => {
+    vi.useFakeTimers({ now: 0 });
+    const wtMock = makeFakeWebTransport({
+      withDatagrams: true,
+      maxDatagramSize: 1200
+    });
+    const { FakeWT, controlWrites, datagramWrites, getWriterCalls } = wtMock;
+    stubWtBrowser(FakeWT, ["datagram_touch", "heartbeat"], true);
+
+    const transport = new TesmapsTransport({
+      onPageBuild: async () => false,
+      onStatusChange: () => {},
+      onConnected: () => {},
+      onDisconnected: () => {},
+      onControlJson: () => {},
+      onVideoPacket: () => {},
+      onAudioPacket: () => {},
+      onRttUpdate: () => {}
+    });
+
+    transport.connect({ secret: "TESMAPS1", host: "127.0.0.1", port: 4433 });
+    await flushMicrotasks();
+
+    // CRITICAL: WritableStream.getWriter() MUST be called exactly ONCE!
+    expect(getWriterCalls()).toBe(1);
+    expect(wtMock.datagramWritable?.locked).toBe(true);
+    expect(wtMock.datagrams?.outgoingMaxAge).toBe(HEARTBEAT_MS);
+    expect(transport.heartbeatMs).toBe(HEARTBEAT_MS);
+
+    const ptrs = [{ pointerId: 0, xNorm: 40000, yNorm: 20000 }];
+    expect(transport.sendTouch(TOUCH_ACTION_DOWN, 0, ptrs)).toBe(true);
+    expect(transport.sendTouch(TOUCH_ACTION_MOVE, 0, ptrs)).toBe(true);
+    await vi.advanceTimersByTimeAsync(160);
+    expect(transport.sendTouch(TOUCH_ACTION_MOVE, 0, [{ pointerId: 0, xNorm: 41000, yNorm: 21000 }])).toBe(true);
+    expect(transport.sendTouch(TOUCH_ACTION_UP, 0, ptrs)).toBe(true);
+    await flushMicrotasks();
+
+    // Both 1-byte [0x00] heartbeats AND [0x10, ...] touch MOVE datagrams wrote cleanly through the shared writer!
+    const beats = datagramWrites.filter((b) => b.byteLength === 1 && b[0] === 0);
+    const touchMoves = datagramWrites.filter((b) => b[0] === TOUCH_MAGIC);
+    expect(beats.length).toBeGreaterThanOrEqual(3);
+    expect(touchMoves).toHaveLength(2);
+    expect(decodeTouchPacket(touchMoves[0]!).action).toBe(TOUCH_ACTION_MOVE);
+    expect(decodeTouchPacket(touchMoves[1]!).pointers[0]!.xNorm).toBe(41000);
+
+    // DOWN and UP remained on reliable control bidi.
+    const touchControlFrames = controlWrites.filter((buf) => buf[0] === CTRL_TYPE_TOUCH);
+    expect(touchControlFrames).toHaveLength(2);
+    expect(decodeTouchPacket(touchControlFrames[0]!.subarray(5)).action).toBe(TOUCH_ACTION_DOWN);
+    expect(decodeTouchPacket(touchControlFrames[1]!.subarray(5)).action).toBe(TOUCH_ACTION_UP);
+
+    // Disconnect releases the single writer lock and stops heartbeat timers cleanly.
+    const countAtDisconnect = datagramWrites.length;
+    transport.disconnect();
+    expect(wtMock.datagramWritable?.locked).toBe(false);
+    expect(transport.heartbeatMs).toBe(0);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(datagramWrites.length).toBe(countAtDisconnect);
+  });
+
+  it("propagates updated PageFlags via onFlagsChange on reconnect", async () => {
+    let serverFlags: PageFlag[] = ["touch", "pacer"];
+    const { FakeWT } = makeFakeWebTransport({ withDatagrams: true });
+    vi.stubGlobal("WebTransport", FakeWT);
+    vi.stubGlobal("fetch", () =>
+      Promise.resolve(new Response(JSON.stringify({ transport: "wt", flags: serverFlags }), { status: 200 }))
+    );
+    vi.stubGlobal("window", {
+      location: { protocol: "https:", host: "127.0.0.1:4433" },
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {}
+    });
+
+    const received: ReadonlySet<PageFlag>[] = [];
+    const transport = new TesmapsTransport({
+      onPageBuild: async () => false,
+      onFlagsChange: (f) => received.push(f),
+      onStatusChange: () => {},
+      onConnected: () => {},
+      onDisconnected: () => {},
+      onControlJson: () => {},
+      onVideoPacket: () => {},
+      onAudioPacket: () => {},
+      onRttUpdate: () => {}
+    });
+
+    transport.connect({ secret: "TESMAPS1", host: "127.0.0.1", port: 4433 });
+    await flushMicrotasks();
+    expect(received).toHaveLength(1);
+    expect(received[0]).toEqual(new Set(["touch", "pacer"]));
+
+    serverFlags = [];
+    transport.reconnect();
+    await flushMicrotasks();
+    expect(received).toHaveLength(2);
+    expect(received[1]!.size).toBe(0);
+
+    transport.disconnect();
+  });
+});
+
+const text = (msg: object) => new TextEncoder().encode(JSON.stringify(msg));
+
+/** A phone that is reached only over TCP. */
+class FakeSocket {
+  static readonly OPEN = 1;
+  static all: FakeSocket[] = [];
+  static answers = true;
+  readyState = 1;
+  binaryType = "";
+  onopen: () => void = () => {};
+  onclose: ((event: { code: number }) => void) | null = null;
+  onmessage: (event: { data: Uint8Array }) => void = () => {};
+  constructor() {
+    FakeSocket.all.push(this);
+    setTimeout(() => this.onopen(), 10);
+  }
+  send(payload: Uint8Array): void {
+    const msg = JSON.parse(new TextDecoder().decode(payload)) as { type: string; seq: number };
+    if (msg.type === "ping" && FakeSocket.answers) {
+      setTimeout(() => this.onmessage({ data: text({ type: "pong", seq: msg.seq, videoSeq: 7 }) }), 10);
+    }
+  }
+  close(): void {
+    this.readyState = 3;
+  }
+}
+
+describe("TesmapsTransport over TCP & 'outage' flag", () => {
+  let phoneThere = true;
+  let flags: PageFlag[] = [];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    phoneThere = true;
+    flags = ["outage"];
+    FakeSocket.all = [];
+    FakeSocket.answers = true;
+    vi.stubGlobal("window", globalThis);
+    vi.stubGlobal("location", { protocol: "http:", host: "phone" });
+    vi.stubGlobal("WebSocket", FakeSocket);
+    vi.stubGlobal("fetch", (url: string) =>
+      phoneThere
+        ? Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve(url.includes("code") ? { ok: true } : { transport: "ws", flags })
+          })
+        : new Promise(() => {})
+    );
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function connect(): TesmapsTransport {
+    const transport = new TesmapsTransport({
+      onPageBuild: () => Promise.resolve(false),
+      onStatusChange: () => {},
+      onConnected: () => {},
+      onDisconnected: () => {},
+      onControlJson: () => {},
+      onVideoPacket: () => {},
+      onAudioPacket: () => {},
+      onRttUpdate: () => {}
+    });
+    transport.connect({ secret: "TESMAPS1", host: "127.0.0.1", port: 1 });
+    return transport;
+  }
+
+  it("keeps one connection while the phone answers, also without a new picture", async () => {
+    const transport = connect();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(transport.isConnected()).toBe(true);
+    transport.disconnect();
+  });
+
+  it("opens a new connection within a second when the phone is back but the old one is silent", async () => {
+    const transport = connect();
+    await vi.advanceTimersByTimeAsync(5000);
+    FakeSocket.answers = false;
+    phoneThere = false;
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(FakeSocket.all).toHaveLength(1);
+
+    phoneThere = true;
+    await vi.advanceTimersByTimeAsync(1400);
+    expect(FakeSocket.all).toHaveLength(2);
+    transport.disconnect();
+  });
+
+  it.each<{ flag: PageFlag | null; atOnce: number }>([
+    { flag: "outage", atOnce: 2 },
+    { flag: "touch", atOnce: 1 },
+    { flag: null, atOnce: 1 }
+  ])("with flag '$flag', $atOnce connection(s) 2.4 s after the phone is back", async ({ flag, atOnce }) => {
+    flags = flag ? [flag] : [];
+    const transport = connect();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(transport.hasFlag("outage")).toBe(flag === "outage");
+    FakeSocket.answers = false;
+    phoneThere = false;
+    await vi.advanceTimersByTimeAsync(3000);
+    phoneThere = true;
+    await vi.advanceTimersByTimeAsync(2400);
+    expect(FakeSocket.all).toHaveLength(atOnce);
+
+    // Without 'outage' it waits for 8 s of silence (TCP_STALL_MS) and then 1 s reconnect delay, as 0.4.1 did.
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(FakeSocket.all.length).toBeGreaterThanOrEqual(2);
+    transport.disconnect();
+  });
+
+  it("does not come back after another page took the stream", async () => {
+    const transport = connect();
+    await vi.advanceTimersByTimeAsync(1000);
+    FakeSocket.all[0]!.onclose?.({ code: 4001 });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeSocket.all).toHaveLength(1);
+    transport.disconnect();
+  });
+
+  it("without 'outage' (0.4.1): falls back from UDP to TCP on first 5s silence; with 'outage': retries UDP once before TCP relapse", async () => {
+    const startUdpSilence = (withOutage: boolean) => {
+      const { FakeWT } = makeFakeWebTransport({ withDatagrams: false });
+      vi.stubGlobal("WebTransport", FakeWT);
+      vi.stubGlobal("fetch", (url: string) =>
+        Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve(
+              String(url).includes("code")
+                ? { ok: true }
+                : { transport: "wt", ...(withOutage ? { flags: ["outage"] } : {}) }
+            )
+        })
+      );
+      const transport = new TesmapsTransport({
+        onPageBuild: () => Promise.resolve(false),
+        onStatusChange: () => {},
+        onConnected: () => {},
+        onDisconnected: () => {},
+        onControlJson: () => {},
+        onVideoPacket: () => {},
+        onAudioPacket: () => {},
+        onRttUpdate: () => {}
+      });
+      transport.connect({ secret: "TESMAPS1", host: "127.0.0.1", port: 4433 });
+      return { transport, wtInstances: () => FakeWT.instances };
+    };
+
+    // 0.4.1 ("outage" OFF): holds UDP until STALL_MS (5s), then moves straight to TCP with no 2nd UDP attempt.
+    const legacy = startUdpSilence(false);
+    await vi.advanceTimersByTimeAsync(4500);
+    expect(legacy.wtInstances()).toBe(1);
+    expect(legacy.transport.getStatus().mode).toBe("wt");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(legacy.wtInstances()).toBe(1);
+    expect(legacy.transport.getStatus().mode).toBe("ws");
+    legacy.transport.disconnect();
+
+    // "outage" ON: first silence (~2.1s) retries UDP once; second silence (~4.2s relapse) moves to TCP.
+    const patient = startUdpSilence(true);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(patient.wtInstances()).toBe(2);
+    expect(patient.transport.getStatus().mode).toBe("wt");
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(patient.wtInstances()).toBe(2);
+    expect(patient.transport.getStatus().mode).toBe("ws");
+    patient.transport.disconnect();
   });
 });

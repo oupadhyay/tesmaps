@@ -1,5 +1,6 @@
 /** WebCodecs H.264 decode pipeline, adaptive burst drain, and cached-state WebGL2 / Canvas2D renderer. */
 
+import type { PageFlag } from "../net/mode.ts";
 import type { VideoPacket } from "../protocol/wire.ts";
 import { FramePacer } from "./pacer.ts";
 import { SmoothnessMeter } from "./smoothness.ts";
@@ -174,6 +175,7 @@ export class VideoPipeline {
 
   /** Frames given to the decoder that have not come out yet. */
   private inDecoder = 0;
+  private burstDrainEnabled = false;
   private burstDraining = false;
   private readonly pacer = new FramePacer<VideoFrame>();
   readonly smoothness = new SmoothnessMeter();
@@ -257,7 +259,16 @@ export class VideoPipeline {
     this.canvas.addEventListener("webglcontextrestored", this.onContextRestored);
   }
 
-  /** Biases frame pacing toward minimum latency during active user touch interaction. */
+  /** Applies behavioral video flags parsed from the phone's `transport.json`. */
+  setFlags(flags: ReadonlySet<PageFlag>): void {
+    this.pacer.setLowLatency(flags.has("pacer"));
+    this.burstDrainEnabled = flags.has("burst_drain");
+    if (!this.burstDrainEnabled) {
+      this.burstDraining = false;
+    }
+  }
+
+  /** Biases frame pacing toward minimum latency during active user touch interaction (`"pacer"` ON). */
   notifyTouch(now = performance.now()): void {
     this.pacer.notifyTouch(now);
   }
@@ -540,11 +551,15 @@ export class VideoPipeline {
   }
 
   /**
-   * When a severe Wi-Fi burst backs up undecoded chunks while the page is actively drawing,
+   * When `"burst_drain"` is ON and a severe Wi-Fi burst backs up undecoded chunks while the page is actively drawing,
    * drop superseded decoded pictures from the pacer with hysteresis so the hardware decoder drains
    * the entire burst at full speed instead of filling MAX_ENCODED_QUEUE and triggering an IDR restart.
    */
   private drainPacerForBurst(now: number): void {
+    if (!this.burstDrainEnabled) {
+      this.burstDraining = false;
+      return;
+    }
     const isDrawing = this.rafId === null || now - this.rafRequestedAt <= DRAWING_ACTIVE_MS;
     if (!isDrawing) {
       this.burstDraining = false;
@@ -556,7 +571,7 @@ export class VideoPipeline {
       this.burstDraining = false;
     }
     if (this.burstDraining && this.pacer.depth > 1) {
-      this.pacer.drop(1, (old) => this.skipFrame(old, "catch_up"));
+      this.pacer.drop(1, (old) => this.skipFrame(old, "catch_up"), true);
     }
   }
 
@@ -564,8 +579,15 @@ export class VideoPipeline {
   private feedDecoder(now = performance.now()): void {
     this.drainPacerForBurst(now);
     while (this.encodedCount > 0 && this.decoder?.state === "configured") {
-      // Only allow the larger priming window before the decoder produces its first picture.
-      const limit = !this.decodedAny ? MAX_IN_DECODER : MAX_DECODED;
+      // With `"burst_drain"` ON, only allow the larger priming window before the first decoded picture.
+      // With `"burst_drain"` OFF (0.4.1), match 0.4.1's `pacer.depth === 0` priming rule.
+      const limit = this.burstDrainEnabled
+        ? !this.decodedAny
+          ? MAX_IN_DECODER
+          : MAX_DECODED
+        : this.pacer.depth === 0
+          ? MAX_IN_DECODER
+          : MAX_DECODED;
       if (this.pacer.depth + this.inDecoder >= limit) return;
       const chunk = this.shiftEncoded();
       try {
@@ -597,7 +619,7 @@ export class VideoPipeline {
     this.pacer.push(frame, frame.timestamp / 1000, now);
     if (this.rafId !== null && now - this.rafRequestedAt > NOT_DRAWING_MS) {
       this.burstDraining = false;
-      this.pacer.drop(1, (old) => this.skipFrame(old, "hidden"));
+      this.pacer.drop(1, (old) => this.skipFrame(old, "hidden"), false);
     } else {
       this.drainPacerForBurst(now);
     }

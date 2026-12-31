@@ -1,30 +1,45 @@
-/** Decides when each decoded frame is drawn, from the phone's timestamps instead of the uneven arrival times. */
+/**
+ * Decides when each decoded frame is drawn from the phone's timestamps instead of uneven arrival times.
+ *
+ * Uses O(1) ring buffer + O(1) monotonic min-deque + O(1) anchored sliding histogram in all modes (pure CPU win).
+ * Behavioral policy defaults to exact 0.4.1 (`lowLatency = false`) and switches to low-latency pacing when the
+ * `"pacer"` PageFlag is enabled (`lowLatency = true`).
+ */
 
-/** Added delay never exceeds this, however uneven the link is. Longer stalls show as a pause, then a catch-up. */
-export const MAX_TARGET_DELAY_MS = 36;
-/** Sliding window for jitter and fastest delivery (2.5s recovers 2x faster after transient spikes than 5s). */
-const JITTER_WINDOW_MS = 2500;
+/** Added delay cap in default 0.4.1 mode (`"pacer"` OFF). */
+export const MAX_TARGET_DELAY_MS = 50;
+/** Added delay cap when `"pacer"` is ON (`lowLatency = true`). */
+export const LOW_LATENCY_MAX_TARGET_DELAY_MS = 36;
+/** Sliding jitter window in default 0.4.1 mode (`"pacer"` OFF). */
+const LEGACY_JITTER_WINDOW_MS = 5000;
+/** Sliding jitter window when `"pacer"` is ON (2.5s recovers 2x faster after transient spikes). */
+const LOW_LATENCY_JITTER_WINDOW_MS = 2500;
 const JITTER_PERCENTILE = 0.9;
-/** Ring capacity (power of two; 512 covers >8s at 60 fps). */
+/** Ring capacity (power of two; 512 covers >8s at 60 fps, covering both 2.5s and 5s windows). */
 const RING_CAP = 512;
 const RING_MASK = RING_CAP - 1;
 /**
  * Anchored 1ms histogram of raw `late` relative to `histOrigin`.
  * Keeping `histOrigin <= fastest <= histOrigin + HIST_REBASE_DRIFT_MS` guarantees that
- * `fastest + MAX_TARGET_DELAY_MS <= histOrigin + 164 < HIST_OVERFLOW_BIN (255)`,
+ * `fastest + MAX_TARGET_DELAY_MS <= histOrigin + 178 < HIST_OVERFLOW_BIN (255)`,
  * so p90(late) - fastest is exact under arbitrary RTT step-ups, step-downs, and spikes.
  */
 const HIST_BINS = 256;
 const HIST_OVERFLOW_BIN = HIST_BINS - 1;
 const HIST_HEADROOM_MS = 8;
 const HIST_REBASE_DRIFT_MS = 128;
-/** While touching the screen, bias target buffer delay toward 0ms for instant visual response. */
+/** While touching the screen with `"pacer"` ON, bias target buffer delay toward 0ms for instant visual response. */
 const TOUCH_BOOST_MS = 500;
 /** The phone's clock restarted, or the link stopped for so long that catching up makes no sense. */
 const RESYNC_MS = 1500;
+/** Exact 0.4.1 catch-up curve (`"pacer"` OFF): 15% to 80% faster, saturating at 100 ms behind. */
+const LEGACY_CATCH_UP_MIN = 0.15;
+const LEGACY_CATCH_UP_MAX = 0.8;
+const LEGACY_CATCH_UP_FULL_AT_MS = 100;
 /**
- * Convex catch-up curve: gentle (10%) for small deficits <=40ms so natural source frame skips absorb delay
- * without dropping frames, crisp (up to 80%) for 40..120ms Wi-Fi pauses, and rapid (up to 2.2x) for major stalls.
+ * Low-latency convex catch-up curve (`"pacer"` ON): gentle (10%) for small deficits <=40ms so natural source frame
+ * skips absorb delay without dropping frames, crisp (up to 80%) for 40..120ms Wi-Fi pauses, and rapid (up to 2.2x)
+ * for major stalls.
  */
 const CATCH_UP_GENTLE = 0.1;
 const CATCH_UP_GENTLE_END_MS = 40;
@@ -36,8 +51,13 @@ const CATCH_UP_STALL_SPAN_MS = 300;
 const SLOW_DOWN = 0.05;
 const DEFAULT_REFRESH_MS = 1000 / 60;
 const INITIAL_QUEUE_CAP = 32;
-/** Consecutive overdue refreshes required to unlatch a 1-frame-behind queue on a clean/low-jitter link. */
+/** Consecutive overdue refreshes required to unlatch a 1-frame-behind queue on a clean/low-jitter link (`"pacer"` ON). */
 const UNLATCH_STREAK = 4;
+
+export interface FramePacerOptions {
+  /** Enable low-latency pacing (`"pacer"` PageFlag). Defaults to `false` (exact 0.4.1 behavior). */
+  readonly lowLatency?: boolean;
+}
 
 export class FramePacer<T> {
   /** Zero-allocation ring buffer storing queued frames and their media timestamps (ms). */
@@ -66,6 +86,7 @@ export class FramePacer<T> {
   private minHead = 0;
   private minTail = 0;
 
+  private lowLatency: boolean;
   private hasLast = false;
   private lastLate = 0;
   private fastest = 0;
@@ -81,6 +102,63 @@ export class FramePacer<T> {
   private overdueStreak = 0;
   private lastTouchAt = Number.NEGATIVE_INFINITY;
   private lastNow = 0;
+
+  constructor(options?: FramePacerOptions) {
+    this.lowLatency = options?.lowLatency ?? false;
+  }
+
+  get isLowLatency(): boolean {
+    return this.lowLatency;
+  }
+
+  /** Toggle low-latency pacing policy cleanly at runtime when `transport.json` flags change. */
+  setLowLatency(enabled: boolean): void {
+    if (this.lowLatency === enabled) return;
+    this.lowLatency = enabled;
+    this.overdueStreak = 0;
+    if (!enabled) {
+      this.lastTouchAt = Number.NEGATIVE_INFINITY;
+    }
+    if (this.arrSize === 0) return;
+
+    const cutoff = this.lastNow - this.jitterWindowMs();
+    const arrTimes = this.arrTimes;
+    const arrBins = this.arrBins;
+    const hist = this.hist;
+    while (this.arrSize > 0 && arrTimes[this.arrHead]! < cutoff) {
+      hist[arrBins[this.arrHead]!]!--;
+      this.arrHead = (this.arrHead + 1) & RING_MASK;
+      this.arrSize--;
+    }
+
+    const minTimes = this.minTimes;
+    let mHead = this.minHead;
+    const mTail = this.minTail;
+    while (mHead !== mTail && minTimes[mHead]! < cutoff) {
+      mHead = (mHead + 1) & RING_MASK;
+    }
+    this.minHead = mHead;
+
+    if (this.arrSize === 0 || mHead === mTail) {
+      this.arrHead = 0;
+      this.arrSize = 0;
+      this.minHead = 0;
+      this.minTail = 0;
+      this.hist.fill(0);
+      this.hasLast = false;
+      this.fastest = 0;
+      this.target = 0;
+      this.wanted = 0;
+      return;
+    }
+
+    this.fastest = this.minLates[mHead]!;
+    if (this.fastest < this.histOrigin || this.fastest - this.histOrigin > HIST_REBASE_DRIFT_MS) {
+      this.rebaseHistogram(Math.floor(this.fastest) - HIST_HEADROOM_MS);
+    }
+    this.target = this.computeTargetDelay(this.fastest);
+    this.wanted = this.fastest + this.effectiveTarget(this.lastNow);
+  }
 
   get depth(): number {
     return this.qSize;
@@ -98,8 +176,9 @@ export class FramePacer<T> {
     return Math.max(0, this.offset - this.wanted + activeTarget);
   }
 
-  /** Signals recent touch input so the pacer temporarily biases buffer delay toward 0ms. */
+  /** Signals recent touch input so the pacer temporarily biases buffer delay toward 0ms (only when `"pacer"` is ON). */
   notifyTouch(now = performance.now()): void {
+    if (!this.lowLatency) return;
     this.lastTouchAt = now;
     if (now > this.lastNow) this.lastNow = now;
     if (this.hasLast) {
@@ -127,7 +206,7 @@ export class FramePacer<T> {
     this.hasLast = true;
     this.lastLate = late;
 
-    const cutoff = now - JITTER_WINDOW_MS;
+    const cutoff = now - this.jitterWindowMs();
     const arrTimes = this.arrTimes;
     const arrLates = this.arrLates;
     const arrBins = this.arrBins;
@@ -191,22 +270,7 @@ export class FramePacer<T> {
     hist[bin]!++;
     this.arrSize++;
 
-    // Scan at most MAX_TARGET_DELAY_MS bins starting from fastest's rounded bin.
-    // Monotonicity guarantees every active sample has bin >= startBin.
-    const startBin = Math.floor(fastest - this.histOrigin + 0.5);
-    const maxScanBin = startBin + MAX_TARGET_DELAY_MS - 1;
-    const rank = ((this.arrSize - 1) * JITTER_PERCENTILE) | 0;
-    let cum = 0;
-    let targetDelay = MAX_TARGET_DELAY_MS;
-    for (let b = startBin; b <= maxScanBin; b++) {
-      cum += hist[b]!;
-      if (cum > rank) {
-        targetDelay = b - startBin;
-        break;
-      }
-    }
-
-    this.target = targetDelay;
+    this.target = this.computeTargetDelay(fastest);
     this.wanted = fastest + this.effectiveTarget(now);
   }
 
@@ -258,8 +322,9 @@ export class FramePacer<T> {
       skip(skipped);
     }
 
-    // On a clean or touch-boosted link, unlatch if the queue stays persistently 1 refresh behind live.
+    // With `"pacer"` ON, unlatch on a clean or touch-boosted link if the queue stays persistently 1 refresh behind live.
     if (
+      this.lowLatency &&
       this.effectiveTarget(now) < 5 &&
       this.qSize > 1 &&
       now - this.qTs[(this.qHead + 1) & this.qMask]! - this.offset > this.refreshMs * 0.5
@@ -287,8 +352,12 @@ export class FramePacer<T> {
     return frame;
   }
 
-  /** Empties the queue except for the newest [keep] frames. */
-  drop(keep: number, skip: (frame: T) => void): void {
+  /**
+   * Empties the queue except for the newest [keep] frames.
+   * When [reanchor] is true (default in low-latency mode or explicit burst drain), clears `offset` so the kept
+   * newest frame re-anchors cleanly without waiting behind discarded media time.
+   */
+  drop(keep: number, skip: (frame: T) => void, reanchor = this.lowLatency): void {
     let dropped = false;
     while (this.qSize > keep) {
       const frame = this.qFrames[this.qHead]!;
@@ -298,8 +367,7 @@ export class FramePacer<T> {
       dropped = true;
       skip(frame);
     }
-    if (dropped) {
-      // Discarded frames jumped playback forward in media time; re-anchor offset cleanly on next push/draw.
+    if (dropped && reanchor) {
       this.offset = null;
       this.overdueStreak = 0;
     }
@@ -328,6 +396,31 @@ export class FramePacer<T> {
     this.lastNow = 0;
   }
 
+  private jitterWindowMs(): number {
+    return this.lowLatency ? LOW_LATENCY_JITTER_WINDOW_MS : LEGACY_JITTER_WINDOW_MS;
+  }
+
+  private maxTargetDelayMs(): number {
+    return this.lowLatency ? LOW_LATENCY_MAX_TARGET_DELAY_MS : MAX_TARGET_DELAY_MS;
+  }
+
+  /** Scan at most maxTargetDelay bins starting from fastest's rounded bin (exact sliding p90). */
+  private computeTargetDelay(fastest: number): number {
+    const maxCap = this.maxTargetDelayMs();
+    const startBin = Math.floor(fastest - this.histOrigin + 0.5);
+    const maxScanBin = Math.min(HIST_OVERFLOW_BIN, startBin + maxCap - 1);
+    const rank = ((this.arrSize - 1) * JITTER_PERCENTILE) | 0;
+    const hist = this.hist;
+    let cum = 0;
+    for (let b = startBin; b <= maxScanBin; b++) {
+      cum += hist[b]!;
+      if (cum > rank) {
+        return b - startBin;
+      }
+    }
+    return maxCap;
+  }
+
   private rebaseHistogram(newOrigin: number): void {
     this.histOrigin = newOrigin;
     const hist = this.hist;
@@ -351,6 +444,7 @@ export class FramePacer<T> {
   }
 
   private effectiveTarget(now: number): number {
+    if (!this.lowLatency) return this.target;
     return now - this.lastTouchAt < TOUCH_BOOST_MS ? 0 : this.target;
   }
 
@@ -373,21 +467,28 @@ export class FramePacer<T> {
   private slew(now: number): void {
     const elapsed = now - this.lastSlewAt;
     this.lastSlewAt = now;
-    if (this.hasLast) {
+    if (this.lowLatency && this.hasLast) {
       this.wanted = this.fastest + this.effectiveTarget(now);
     }
     if (this.offset === null || elapsed <= 0) return;
     const behind = this.offset - this.wanted;
     if (behind > 0) {
       let speed: number;
-      if (behind <= CATCH_UP_GENTLE_END_MS) {
-        speed = CATCH_UP_GENTLE;
-      } else if (behind <= CATCH_UP_CRISP_END_MS) {
-        const frac = (behind - CATCH_UP_GENTLE_END_MS) / (CATCH_UP_CRISP_END_MS - CATCH_UP_GENTLE_END_MS);
-        speed = CATCH_UP_GENTLE + frac * (CATCH_UP_CRISP_MAX - CATCH_UP_GENTLE);
+      if (this.lowLatency) {
+        if (behind <= CATCH_UP_GENTLE_END_MS) {
+          speed = CATCH_UP_GENTLE;
+        } else if (behind <= CATCH_UP_CRISP_END_MS) {
+          const frac = (behind - CATCH_UP_GENTLE_END_MS) / (CATCH_UP_CRISP_END_MS - CATCH_UP_GENTLE_END_MS);
+          speed = CATCH_UP_GENTLE + frac * (CATCH_UP_CRISP_MAX - CATCH_UP_GENTLE);
+        } else {
+          const frac = Math.min(1, (behind - CATCH_UP_CRISP_END_MS) / CATCH_UP_STALL_SPAN_MS);
+          speed = CATCH_UP_CRISP_MAX + frac * (CATCH_UP_STALL_MAX - CATCH_UP_CRISP_MAX);
+        }
       } else {
-        const frac = Math.min(1, (behind - CATCH_UP_CRISP_END_MS) / CATCH_UP_STALL_SPAN_MS);
-        speed = CATCH_UP_CRISP_MAX + frac * (CATCH_UP_STALL_MAX - CATCH_UP_CRISP_MAX);
+        speed = Math.max(
+          LEGACY_CATCH_UP_MIN,
+          Math.min(1, behind / LEGACY_CATCH_UP_FULL_AT_MS) * LEGACY_CATCH_UP_MAX
+        );
       }
       this.offset -= Math.min(behind, elapsed * speed);
     } else {

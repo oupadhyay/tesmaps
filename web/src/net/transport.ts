@@ -1,3 +1,8 @@
+/**
+ * WebTransport (QUIC/UDP) and WebSocket (TCP) session manager with flag-gated outage survival,
+ * unreliable touch datagrams, and alternating-minute keep-alive heartbeats sharing ONE datagram writer.
+ */
+
 import { buildWebTransportCertHashes } from "../crypto/cert.ts";
 import {
   AUDIO_MAGIC,
@@ -19,8 +24,18 @@ import {
   type TouchPointer,
   type VideoPacket
 } from "../protocol/wire.ts";
-import { LinkWatch, TransportChooser } from "./fallback.ts";
-import { fetchCodeAccepted, fetchPhoneSetup, webSocketAuthToken, webSocketUrl, type TransportMode } from "./mode.ts";
+import { DEAD_MS, LinkWatch, STALL_MS, TCP_STALL_MS, TransportChooser } from "./fallback.ts";
+import { Heartbeat, HEARTBEAT_MS, isHeartbeatOn } from "./heartbeat.ts";
+import {
+  fetchCodeAccepted,
+  fetchPhoneSetup,
+  NO_FLAGS,
+  waitForPhone,
+  webSocketAuthToken,
+  webSocketUrl,
+  type PageFlag,
+  type TransportMode
+} from "./mode.ts";
 import { buildWebTransportUrl } from "./storage.ts";
 
 export type TransportState =
@@ -56,6 +71,8 @@ export interface TransportStatusInfo {
 export interface TransportCallbacks {
   /** Called before each connection with the version of the phone's page. True stops the attempt: the page reloads. */
   onPageBuild: (phoneBuild: string | null) => Promise<boolean>;
+  /** Called whenever `transport.json` supplies a fresh set of behavioral PageFlags. */
+  onFlagsChange?: (flags: ReadonlySet<PageFlag>) => void;
   onStatusChange: (status: TransportStatusInfo) => void;
   onConnected: () => void;
   onDisconnected: (reason: string) => void;
@@ -65,12 +82,25 @@ export interface TransportCallbacks {
   onRttUpdate: (rttMs: number) => void;
 }
 
-const RECONNECT_DELAYS_MS = [1000, 1500, 2500, 4000, 5000] as const;
+/** With `"outage"` ON: first retry starts at once; subsequent retries find a phone that returns within a second. */
+const RECONNECT_DELAYS_MS = [0, 500, 500, 1000] as const;
+/** Without `"outage"` (0.4.1 behavior). */
+const OLD_RECONNECT_DELAYS_MS = [1000, 1500, 2500, 4000, 5000] as const;
+/** The phone is probably off or away, so ask less often. */
+const RECONNECT_SLOWLY_AFTER = 60;
+const RECONNECT_SLOWLY_MS = 5000;
 const PING_INTERVAL_MS = 2000;
-const WATCH_INTERVAL_MS = 1000;
+/** With `"outage"` ON: poll link silence and ping quiet links 4 times per second. */
+const WATCH_INTERVAL_MS = 250;
+/** Without `"outage"` (0.4.1 behavior). */
+const OLD_WATCH_INTERVAL_MS = 1000;
 const CONNECT_TIMEOUT_MS = 8000;
-/** TCP does not report a vanished phone for minutes, so treat a silent WebSocket as closed. */
-const WS_SILENCE_TIMEOUT_MS = 8000;
+/** For a new connection right after the phone answered over TCP: UDP that works needs only two round trips. */
+const RECOVERY_TIMEOUT_MS = 2500;
+/** How long one question to the phone's page server may take, all repetitions included. */
+const ASK_PHONE_MS = 2000;
+/** The phone may answer over UDP but not over TCP. So every eighth attempt goes ahead without its answer. */
+const BLIND_ATTEMPT_EVERY = 8;
 /** "Another page took over", as a WebSocket close code. WebTransport sends a `replaced` message instead. */
 const WS_CLOSE_REPLACED = 4001;
 const JSON_OPEN_BRACE = 0x7b;
@@ -85,15 +115,18 @@ export class TesmapsTransport {
   private config: TransportConfig | null = null;
   private transport: WebTransportInstance | null = null;
   private socket: WebSocket | null = null;
-  private lastSocketRxAt = 0;
   private connectTimer: number | null = null;
   private mode: TransportMode = "wt";
   private readonly chooser = new TransportChooser(isWebTransportSupported);
   private linkWatch: LinkWatch | null = null;
   private watchTimer: number | null = null;
+  private askingPhoneGen = -1;
+  /** Behavioral flags enabled by the phone via `transport.json`. Kept while the phone does not answer. */
+  private flags: ReadonlySet<PageFlag> = NO_FLAGS;
   private controlWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  /** Single shared WebTransport datagram writer used by both `"datagram_touch"` and `"heartbeat"`. */
   private datagramWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
-  private writeChain: Promise<void> = Promise.resolve();
+  private heartbeat: Heartbeat | null = null;
   private generation = 0;
   private autoReconnect = false;
   private reconnectAttempt = 0;
@@ -126,6 +159,15 @@ export class TesmapsTransport {
 
   isConnected(): boolean {
     return this.status.state === "connected" && (this.controlWriter !== null || this.socket !== null);
+  }
+
+  hasFlag(flag: PageFlag): boolean {
+    return this.flags.has(flag);
+  }
+
+  /** Milliseconds between two heartbeats now, or 0. For telemetry. */
+  get heartbeatMs(): number {
+    return this.heartbeat !== null && this.datagramWriter !== null && isHeartbeatOn(Date.now()) ? HEARTBEAT_MS : 0;
   }
 
   connect(config: TransportConfig): void {
@@ -161,6 +203,7 @@ export class TesmapsTransport {
 
   /** Trigger immediate retry if currently waiting on reconnect timer (e.g., on visibility/online). */
   nudgeReconnect(): void {
+    if (this.hasFlag("outage") && this.isConnected()) this.sendPing();
     if (this.autoReconnect && this.status.state === "reconnecting" && this.config) {
       this.clearReconnectTimer();
       void this.openConnection();
@@ -183,10 +226,10 @@ export class TesmapsTransport {
   ): boolean {
     if (pointers.length === 0) return false;
     if (this.socket) return this.sendOnSocket(encodeTouchPayload(action, actionIndex, pointers));
-    // Route high-frequency MOVE updates over unreliable WebTransport datagrams to avoid HoL blocking
-    // behind reliable control JSON/telemetry; keep DOWN/UP/PDOWN/PUP/CANCEL and explicit reliable moves
-    // strictly ordered on the control bidi stream.
-    if (action === TOUCH_ACTION_MOVE && !reliable && this.datagramWriter) {
+    // With `"datagram_touch"` ON, route high-frequency unreliable MOVE updates over the shared
+    // WebTransport datagram writer; keep DOWN/UP/PDOWN/PUP/CANCEL and explicit reliable moves
+    // strictly ordered on the reliable control bidi stream.
+    if (this.hasFlag("datagram_touch") && action === TOUCH_ACTION_MOVE && !reliable && this.datagramWriter) {
       const payload = encodeTouchPayload(action, actionIndex, pointers);
       const maxSize = this.transport?.datagrams?.maxDatagramSize;
       if (maxSize === undefined || payload.byteLength <= maxSize) {
@@ -224,17 +267,24 @@ export class TesmapsTransport {
   }
 
   private enqueueControlWrite(bytes: Uint8Array): void {
-    const writer = this.controlWriter;
-    if (!writer) return;
-    const gen = this.generation;
-    this.writeChain = this.writeChain
-      .then(async () => {
-        if (gen !== this.generation || this.controlWriter !== writer) return;
-        await writer.write(bytes);
-      })
-      .catch(() => {
-        // Stream closure is handled by the session lifecycle promise
-      });
+    // WritableStreamDefaultWriter preserves write ordering natively; session lifecycle reports closure.
+    this.controlWriter?.write(bytes).catch(() => {});
+  }
+
+  private ensureDatagramWriter(wt: WebTransportInstance): WritableStreamDefaultWriter<Uint8Array> | null {
+    if (this.datagramWriter) return this.datagramWriter;
+    const datagrams = wt.datagrams;
+    const writable = datagrams?.createWritable?.() ?? datagrams?.writable;
+    if (!writable) return null;
+    try {
+      const writer = writable.getWriter();
+      writer.closed.catch(() => {});
+      this.datagramWriter = writer;
+      return writer;
+    } catch {
+      this.datagramWriter = null;
+      return null;
+    }
   }
 
   private async openConnection(): Promise<void> {
@@ -250,8 +300,17 @@ export class TesmapsTransport {
     }
 
     // Asked before every attempt, so a switch in the phone app also reaches a client that lost its link.
-    const setup = await fetchPhoneSetup();
+    const setup = await (this.hasFlag("outage") ? waitForPhone(ASK_PHONE_MS) : fetchPhoneSetup());
     if (gen !== this.generation) return;
+    if (setup) {
+      this.flags = setup.flags;
+      this.callbacks.onFlagsChange?.(this.flags);
+    }
+    const isBlind = !this.hasFlag("outage") || this.reconnectAttempt % BLIND_ATTEMPT_EVERY === 0;
+    if (!setup && this.chooser.phoneServesPage && this.reconnectAttempt > 0 && !isBlind) {
+      this.handleSessionEnded(gen, "The phone does not answer");
+      return;
+    }
     if (await this.callbacks.onPageBuild(setup?.page ?? null)) return;
     if (gen !== this.generation) return;
     const selected = setup?.mode ?? null;
@@ -267,9 +326,10 @@ export class TesmapsTransport {
 
   private startConnectTimer(gen: number): void {
     this.clearConnectTimer();
+    const isRecovery = this.hasFlag("outage") && this.reconnectAttempt > 0 && this.status.phoneAnswered;
     this.connectTimer = window.setTimeout(
       () => this.handleConnectFailed(gen, "Connection timed out"),
-      CONNECT_TIMEOUT_MS
+      isRecovery ? RECOVERY_TIMEOUT_MS : CONNECT_TIMEOUT_MS
     );
   }
 
@@ -300,7 +360,6 @@ export class TesmapsTransport {
       if (gen !== this.generation) return;
       opened = true;
       this.clearConnectTimer();
-      this.lastSocketRxAt = performance.now();
       this.reconnectAttempt = 0;
       this.emitStatus({
         state: "connected",
@@ -308,11 +367,12 @@ export class TesmapsTransport {
         reconnectAttempt: 0
       });
       this.startPingLoop(gen);
+      this.startLinkWatch(gen);
       this.callbacks.onConnected();
     };
     socket.onmessage = (event: MessageEvent<ArrayBuffer>) => {
       if (gen !== this.generation) return;
-      this.lastSocketRxAt = performance.now();
+      this.linkWatch?.onData(performance.now());
       this.handleSocketPayload(new Uint8Array(event.data));
     };
     // The browser hides why a WebSocket failed; onclose always follows onerror.
@@ -404,15 +464,21 @@ export class TesmapsTransport {
 
       this.clearConnectTimer();
       this.controlWriter = bidi.writable.getWriter();
-      if (wt.datagrams?.writable) {
-        try {
-          this.datagramWriter = wt.datagrams.writable.getWriter();
-        } catch {
-          this.datagramWriter = null;
+
+      // Acquire ONE single shared datagram writer only when `"datagram_touch"` or `"heartbeat"` is ON.
+      if (this.hasFlag("datagram_touch") || this.hasFlag("heartbeat")) {
+        if (this.hasFlag("heartbeat") && wt.datagrams) {
+          try {
+            wt.datagrams.outgoingMaxAge = HEARTBEAT_MS;
+          } catch {
+            // Ignore readonly datagrams mocks
+          }
         }
+        this.ensureDatagramWriter(wt);
       }
-      this.writeChain = Promise.resolve();
+
       this.reconnectAttempt = 0;
+      this.chooser.onConnected(performance.now());
 
       this.emitStatus({
         state: "connected",
@@ -425,6 +491,16 @@ export class TesmapsTransport {
 
       this.startPingLoop(gen);
       this.startLinkWatch(gen);
+      if (this.hasFlag("heartbeat")) {
+        this.heartbeat = Heartbeat.start(
+          () => this.datagramWriter,
+          (writer) => {
+            if (gen === this.generation && this.datagramWriter === writer) {
+              this.releaseDatagramWriter();
+            }
+          }
+        );
+      }
       this.callbacks.onConnected();
 
       void this.readControlStream(gen, bidi.readable);
@@ -492,7 +568,9 @@ export class TesmapsTransport {
 
   private handleControlMessage(msg: ControlJsonMessage): void {
     if (msg.type === "pong" && typeof msg.seq === "number") {
-      this.linkWatch?.onPong(typeof msg.videoSeq === "number" ? msg.videoSeq : undefined, performance.now());
+      // Over TCP everything comes in order, so a pong proves that the video before it has arrived.
+      const sentVideoSeq = this.mode === "wt" && typeof msg.videoSeq === "number" ? msg.videoSeq : undefined;
+      this.linkWatch?.onPong(sentVideoSeq, performance.now());
       const sentAt = this.pendingPings.get(msg.seq);
       if (sentAt !== undefined) {
         this.pendingPings.delete(msg.seq);
@@ -595,37 +673,69 @@ export class TesmapsTransport {
   private startPingLoop(gen: number): void {
     this.clearPingTimer();
     this.pendingPings.clear();
-    const sendPing = () => {
-      if (gen !== this.generation || !this.isConnected()) return;
-      if (this.socket && performance.now() - this.lastSocketRxAt > WS_SILENCE_TIMEOUT_MS) {
-        this.handleSessionEnded(gen, "TCP connection went silent");
-        return;
-      }
-      const seq = ++this.pingSeq;
-      this.pendingPings.set(seq, performance.now());
-      if (this.pendingPings.size > 16) {
-        const oldest = this.pendingPings.keys().next().value;
-        if (oldest !== undefined) this.pendingPings.delete(oldest);
-      }
-      this.sendJson({ type: "ping", seq, clientTsMs: Date.now() });
-    };
-    sendPing();
-    this.pingTimer = window.setInterval(sendPing, PING_INTERVAL_MS);
+    this.sendPing();
+    this.pingTimer = window.setInterval(() => {
+      if (gen === this.generation && this.isConnected()) this.sendPing();
+    }, PING_INTERVAL_MS);
+  }
+
+  private sendPing(): void {
+    const seq = ++this.pingSeq;
+    this.pendingPings.set(seq, performance.now());
+    if (this.pendingPings.size > 16) {
+      const oldest = this.pendingPings.keys().next().value;
+      if (oldest !== undefined) this.pendingPings.delete(oldest);
+    }
+    this.sendJson({ type: "ping", seq, clientTsMs: Date.now() });
   }
 
   private startLinkWatch(gen: number): void {
-    this.linkWatch = new LinkWatch(performance.now());
+    const isPatient = this.hasFlag("outage");
+    const watch = new LinkWatch(performance.now(), isPatient ? DEAD_MS : this.mode === "wt" ? STALL_MS : TCP_STALL_MS);
+    this.linkWatch = watch;
     this.watchTimer = window.setInterval(() => {
       if (gen !== this.generation) return;
-      const stall = this.linkWatch?.check(performance.now());
-      if (stall) this.handleConnectFailed(gen, stall);
-    }, WATCH_INTERVAL_MS);
+      const now = performance.now();
+      const stall = watch.check(now);
+      if (stall) return this.handleStall(gen, stall);
+      if (!isPatient) return;
+      // The answer to one of these brings the stream back as soon as the radio is back: the phone sees that packets
+      // arrive again, and need not wait for its own next attempt.
+      if (watch.isQuiet(now)) this.sendPing();
+      if (watch.isSilent(now)) void this.askPhone(gen, watch);
+    }, isPatient ? WATCH_INTERVAL_MS : OLD_WATCH_INTERVAL_MS);
+  }
+
+  private async askPhone(gen: number, watch: LinkWatch): Promise<void> {
+    if (this.askingPhoneGen === gen) return;
+    this.askingPhoneGen = gen;
+    try {
+      const setup = await waitForPhone(ASK_PHONE_MS);
+      if (gen === this.generation && setup) watch.onPhoneAnswered(performance.now());
+    } finally {
+      if (this.askingPhoneGen === gen) this.askingPhoneGen = -1;
+    }
+  }
+
+  private handleStall(gen: number, reason: string): void {
+    if (this.mode === "wt" && (reason !== "went silent" || !this.hasFlag("outage"))) {
+      return this.handleConnectFailed(gen, reason);
+    }
+    // The phone is there, so a new connection works at once, while this one would still wait for its next attempt.
+    this.chooser.onSilent(this.mode, reason, performance.now());
+    this.handleSessionEnded(gen, reason);
   }
 
   /** The transport itself does not work here, unlike a session that worked and was closed. */
   private handleConnectFailed(gen: number, reason: string): void {
     if (gen !== this.generation) return;
-    const leavesUdp = this.chooser.onFailed(this.mode, reason) && this.mode === "wt";
+    // Without an answer from the phone, a failed attempt says nothing about the transport.
+    const isOutage =
+      this.hasFlag("outage") &&
+      this.chooser.phoneServesPage &&
+      this.status.state !== "connected" &&
+      !this.status.phoneAnswered;
+    const leavesUdp = !isOutage && this.chooser.onFailed(this.mode, reason) && this.mode === "wt";
     this.handleSessionEnded(gen, reason, leavesUdp ? 0 : undefined);
     void this.checkCode();
   }
@@ -665,12 +775,19 @@ export class TesmapsTransport {
     }
 
     this.reconnectAttempt += 1;
-    const delayIdx = Math.min(this.reconnectAttempt - 1, RECONNECT_DELAYS_MS.length - 1);
-    const delayMs = retryMs ?? RECONNECT_DELAYS_MS[delayIdx]!;
+    const delays = this.hasFlag("outage") ? RECONNECT_DELAYS_MS : OLD_RECONNECT_DELAYS_MS;
+    const delayIdx = Math.min(this.reconnectAttempt - 1, delays.length - 1);
+    const usualMs = this.reconnectAttempt > RECONNECT_SLOWLY_AFTER ? RECONNECT_SLOWLY_MS : delays[delayIdx]!;
+    const delayMs = retryMs ?? usualMs;
 
     this.emitStatus({
       state: "reconnecting",
-      detail: delayMs === 0 ? `UDP: ${reason}; trying TCP` : `${reason}; retrying in ${(delayMs / 1000).toFixed(1)}s`,
+      detail:
+        retryMs === 0
+          ? `UDP: ${reason}; trying TCP`
+          : delayMs === 0
+            ? `${reason}; reconnecting`
+            : `${reason}; retrying in ${(delayMs / 1000).toFixed(1)}s`,
       rttMs: null,
       reconnectAttempt: this.reconnectAttempt
     });
@@ -689,6 +806,7 @@ export class TesmapsTransport {
     if (this.watchTimer !== null) window.clearInterval(this.watchTimer);
     this.watchTimer = null;
     this.linkWatch = null;
+    this.askingPhoneGen = -1;
     this.clearConnectTimer();
     this.pendingPings.clear();
     if (this.socket) {
@@ -712,6 +830,8 @@ export class TesmapsTransport {
   }
 
   private releaseDatagramWriter(): void {
+    this.heartbeat?.stop();
+    this.heartbeat = null;
     if (this.datagramWriter) {
       try {
         this.datagramWriter.releaseLock();

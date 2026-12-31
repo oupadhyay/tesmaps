@@ -129,6 +129,10 @@ function bootstrap(): void {
 
   const activeTransport = new TesmapsTransport({
     onPageBuild: (phoneBuild) => update.check(phoneBuild),
+    onFlagsChange: (flags) => {
+      video.setFlags(flags);
+      activeTouch.setImmediateMove(flags.has("touch"));
+    },
     onStatusChange: () => refreshPage(),
     onConnected: () => {
       const dims = videoPresetDimensions(settings.videoPreset);
@@ -315,6 +319,7 @@ function bootstrap(): void {
         link: sample.link,
         leftUdp: tStatus.leftUdp,
         rttMs: sample.rttMs,
+        heartbeatMs: activeTransport.heartbeatMs,
         rxFps: sample.rxFps,
         renderFps: sample.renderFps,
         rxTotal: vStats.totalRxFrames,

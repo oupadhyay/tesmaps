@@ -34,6 +34,11 @@ export interface TouchControllerOptions {
     reliable?: boolean
   ) => void;
   readonly onUserActivity?: () => void;
+  /**
+   * Dispatch MOVE immediately on leading edge with 6 ms throttle (`"touch"` PageFlag).
+   * Defaults to `() => false` (exact 0.4.1 `requestAnimationFrame` coalescing).
+   */
+  readonly immediateMove?: () => boolean;
 }
 
 /**
@@ -65,6 +70,7 @@ export class TouchController {
 
   private moveDirty = false;
   private moveRafId: number | null = null;
+  private immediateMoveFn: () => boolean;
   private lastMoveSentAt = Number.NEGATIVE_INFINITY;
   private showDots = false;
   private eventsSent = 0;
@@ -128,7 +134,7 @@ export class TouchController {
 
     this.updateCoords(entry, ev.clientX, ev.clientY);
 
-    if (now - this.lastMoveSentAt >= MIN_MOVE_INTERVAL_MS) {
+    if (this.immediateMoveFn() && now - this.lastMoveSentAt >= MIN_MOVE_INTERVAL_MS) {
       this.cancelMoveRaf();
       this.moveDirty = false;
       this.lastMoveSentAt = now;
@@ -151,11 +157,16 @@ export class TouchController {
     ev.preventDefault();
     this.oldestEventAt ??= ev.timeStamp;
 
-    // Update final coordinate and cancel any queued unreliable MOVE: UP/PUP carries the final coordinates
-    // reliably and must not race with an unreliable datagram MOVE on a separate QUIC channel.
     this.updateCoords(entry, ev.clientX, ev.clientY);
-    this.cancelMoveRaf();
-    this.moveDirty = false;
+    if (this.immediateMoveFn()) {
+      // With `"touch"` ON, cancel any queued move so UP/PUP carries the final coordinates reliably
+      // and never races with an unreliable datagram MOVE on a separate QUIC channel.
+      this.cancelMoveRaf();
+      this.moveDirty = false;
+    } else {
+      // With `"touch"` OFF (0.4.1), flush any queued move reliably before lifting.
+      this.flushPendingMove(true);
+    }
 
     const action: TouchAction = this.active.size > 1 ? TOUCH_ACTION_PUP : TOUCH_ACTION_UP;
     this.emitSlots(action, ev.pointerId, true);
@@ -187,6 +198,7 @@ export class TouchController {
     this.getDisplayRect = options.getDisplayRect;
     this.onSendTouch = options.onSendTouch;
     this.onUserActivity = options.onUserActivity;
+    this.immediateMoveFn = options.immediateMove ?? (() => false);
 
     this.surface.addEventListener("pointerdown", this.onPointerDown);
     this.surface.addEventListener("pointermove", this.onPointerMove);
@@ -207,6 +219,11 @@ export class TouchController {
       window.addEventListener("scroll", this.onViewportInvalidated, { passive: true });
       this.windowListenersBound = true;
     }
+  }
+
+  /** Toggle leading-edge immediate MOVE dispatch (`"touch"` PageFlag) at runtime. */
+  setImmediateMove(enabled: boolean): void {
+    this.immediateMoveFn = () => enabled;
   }
 
   /** Invalidates the cached surface display rect (call when video aspect ratio or layout changes). */
