@@ -62,6 +62,8 @@ class LocalWebServerTest {
         assertNull(TransportMode.pageBuild("<script src=\"/src/main.ts\"></script>"))
         assertEquals("""{"transport":"ws","page":"$build"}""", TransportMode.WEBSOCKET.configJson(build).decodeToString())
         assertEquals("""{"transport":"wt"}""", TransportMode.WEBTRANSPORT.configJson(null).decodeToString())
+        val flags = listOf("touch", "outage")
+        assertEquals("""{"transport":"wt","page":"$build","flags":["touch","outage"]}""", TransportMode.WEBTRANSPORT.configJson(build, flags).decodeToString())
     }
 
     @Test

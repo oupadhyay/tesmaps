@@ -1,7 +1,7 @@
 //! JNI entry points of `WebTransportBridge.kt`, and the way back to its `NativeCallback`.
 
 use crate::cert_info_json;
-use crate::server::{ServerCallbacks, ServerParams, TesmapsServer};
+use crate::server::{NetworkOptions, ServerCallbacks, ServerParams, TesmapsServer};
 use jni::objects::{GlobalRef, JByteArray, JMethodID, JObject, JString, JValue};
 use jni::signature::{Primitive, ReturnType};
 use jni::sys::{jboolean, jint, jlong, jstring, jvalue, JNI_FALSE, JNI_TRUE};
@@ -39,6 +39,10 @@ impl HandleRegistry {
         guard.get(&id).cloned()
     }
 
+    fn all(&self) -> Vec<Arc<TesmapsServer>> {
+        self.servers.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
+    }
+
     fn remove(&self, id: i64) -> Option<Arc<TesmapsServer>> {
         if id <= 0 {
             return None;
@@ -47,6 +51,9 @@ impl HandleRegistry {
         guard.remove(&id)
     }
 }
+
+/// What the app chose last. Kept here, so that it also counts for a server that starts later.
+static OPTIONS: Mutex<Option<NetworkOptions>> = Mutex::new(None);
 
 fn registry() -> &'static HandleRegistry {
     static REG: OnceLock<HandleRegistry> = OnceLock::new();
@@ -279,7 +286,7 @@ pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeStart<'loca
             }
         };
 
-        let params = match ServerParams::from_strings(&bind_ip_str, port, secret_str, &virtual_ip_str)
+        let mut params = match ServerParams::from_strings(&bind_ip_str, port, secret_str, &virtual_ip_str)
         {
             Ok(p) => p,
             Err(e) => {
@@ -287,6 +294,8 @@ pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeStart<'loca
                 return 0;
             }
         };
+
+        params.options = OPTIONS.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default();
 
         let callbacks: Arc<dyn ServerCallbacks> = Arc::new(JniCallbacks {
             jvm,
@@ -304,6 +313,23 @@ pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeStart<'loca
     }));
 
     result.unwrap_or(0)
+}
+
+/// Counts for each connection that begins after it, on a running server too.
+#[no_mangle]
+pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeSetOptions<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    tuned_link: jboolean,
+    long_queue: jboolean,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let options = NetworkOptions { tuned_link: tuned_link != JNI_FALSE, long_queue: long_queue != JNI_FALSE };
+        *OPTIONS.lock().unwrap_or_else(|e| e.into_inner()) = Some(options);
+        for server in registry().all() {
+            server.set_options(options);
+        }
+    }));
 }
 
 #[no_mangle]

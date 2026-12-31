@@ -5,8 +5,11 @@ const reply = (body: string, status = 200): typeof fetch => async () => new Resp
 
 describe("transport mode", () => {
   it("reads the mode selected on the phone", async () => {
-    expect(await fetchPhoneSetup(reply('{"transport":"ws"}'))).toEqual({ mode: "ws", page: null });
-    expect(await fetchPhoneSetup(reply('{"transport":"wt","page":"index-a.js"}'))).toEqual({ mode: "wt", page: "index-a.js" });
+    expect(await fetchPhoneSetup(reply('{"transport":"ws"}'))).toEqual({ mode: "ws", page: null, flags: new Set() });
+    expect(await fetchPhoneSetup(reply('{"transport":"wt","page":"index-a.js"}'))).toEqual({ mode: "wt", page: "index-a.js", flags: new Set() });
+    // A flag that this page does not know, from a newer app, changes nothing.
+    expect((await fetchPhoneSetup(reply('{"transport":"wt","flags":["outage","warp"]}')))?.flags).toEqual(new Set(["outage"]));
+    expect((await fetchPhoneSetup(reply('{"transport":"wt","flags":"outage"}')))?.flags).toEqual(new Set());
   });
 
   it("returns null when the page is not served by the phone", async () => {

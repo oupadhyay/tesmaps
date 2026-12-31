@@ -27,6 +27,7 @@ class WebTransportBridge(
             callback: NativeCallback,
         ): Long
 
+        fun setOptions(tunedLink: Boolean, longQueue: Boolean) = Unit
         fun stop(handle: Long)
         fun sendVideo(handle: Long, frameBytes: ByteArray, isKeyframe: Boolean): Boolean
         fun sendAudio(handle: Long, frameBytes: ByteArray): Boolean
@@ -43,6 +44,7 @@ class WebTransportBridge(
         callback: NativeCallback,
     ): Long
 
+    external fun nativeSetOptions(tunedLink: Boolean, longQueue: Boolean)
     external fun nativeStop(handle: Long)
     external fun nativeSendVideo(handle: Long, frameBytes: ByteArray, isKeyframe: Boolean): Boolean
     external fun nativeSendAudio(handle: Long, frameBytes: ByteArray): Boolean
@@ -73,6 +75,20 @@ class WebTransportBridge(
         } catch (t: UnsatisfiedLinkError) {
             callback.onServerError("JNI nativeStart failed: ${t.message}")
             0L
+        }
+    }
+
+    /**
+     * [tunedLink]: the rules of `link.rs` instead of QUIC's usual ones. [longQueue]: room for 3 s of video instead of
+     * 1 s. Counts for every server of this app, from the next connection of a car on.
+     */
+    fun setOptions(tunedLink: Boolean, longQueue: Boolean) {
+        if (backend != null) return backend.setOptions(tunedLink, longQueue)
+        if (!isNativeLoaded) return
+        try {
+            nativeSetOptions(tunedLink, longQueue)
+        } catch (_: UnsatisfiedLinkError) {
+            // Without the native library there is no server either.
         }
     }
 

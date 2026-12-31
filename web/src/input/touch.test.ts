@@ -3,7 +3,7 @@ import { TouchController } from "./touch.ts";
 
 type Listener = (event: unknown) => void;
 
-function setup() {
+function setup(sendsAtOnce = true) {
   const listeners = new Map<string, Listener>();
   const surface = { addEventListener: (type: string, run: Listener) => listeners.set(type, run), setPointerCapture: () => {} };
   const sent: { action: number; x: number; at: number }[] = [];
@@ -15,10 +15,11 @@ function setup() {
       rectReads++;
       return { left: 0, top: 0, width: 65_535, height: 65_535 };
     },
-    onSendTouch: (action, _index, pointers) => sent.push({ action, x: pointers[0]!.xNorm, at: performance.now() })
+    onSendTouch: (action, _index, pointers) => sent.push({ action, x: pointers[0]!.xNorm, at: performance.now() }),
+    sendsAtOnce: () => sendsAtOnce
   });
   const fire = (type: string, x: number) =>
-    listeners.get(type)!({ pointerId: 1, pointerType: "touch", clientX: x, clientY: 0, timeStamp: performance.now(), preventDefault: () => {} });
+    listeners.get(type)!({ type, pointerId: 1, pointerType: "touch", clientX: x, clientY: 0, timeStamp: performance.now(), preventDefault: () => {} });
   return { touch, fire, sent, rectReads: () => rectReads };
 }
 
@@ -58,5 +59,25 @@ describe("TouchController", () => {
     fire("pointerup", 7);
     vi.advanceTimersByTime(50);
     expect(sent.map((s) => [s.action, s.x])).toEqual([[0, 0], [2, 5], [2, 7], [1, 7]]);
+  });
+
+  it("without the flag, sends only the last position of each refresh", () => {
+    let refresh: (() => void) | null = null;
+    vi.stubGlobal("requestAnimationFrame", (run: () => void) => ((refresh = run), 1));
+    vi.stubGlobal("cancelAnimationFrame", () => (refresh = null));
+    const { fire, sent } = setup(false);
+    fire("pointerdown", 0);
+    fire("pointerrawupdate", 5);
+    expect(refresh).toBeNull();
+    fire("pointermove", 6);
+    fire("pointermove", 7);
+    vi.advanceTimersByTime(50);
+    expect(sent).toHaveLength(1);
+    refresh!();
+    expect(sent.map((s) => [s.action, s.x])).toEqual([[0, 0], [2, 7]]);
+    fire("pointermove", 8);
+    refresh!();
+    expect(sent.at(-1)!.x).toBe(8);
+    vi.unstubAllGlobals();
   });
 });

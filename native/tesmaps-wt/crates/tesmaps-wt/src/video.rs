@@ -40,7 +40,7 @@ pub(crate) async fn send_video(
                 biased;
                 () = deliveries.wait() => deliveries.report(&report),
                 // Every frame wakes this task, so the first wait starts with the frame.
-                () = poll_fn(|cx| probes.poll_due(deliveries.any_open(), cx)) => probe(),
+                () = poll_fn(|cx| probes.poll_due(deliveries.any_open(), cx)), if link.has_probes() => probe(),
             }
         }
     };
@@ -227,6 +227,10 @@ mod tests {
     }
 
     async fn rig(bytes_per_ms: f64, seed: u64) -> Rig {
+        rig_with(bytes_per_ms, seed, true).await
+    }
+
+    async fn rig_with(bytes_per_ms: f64, seed: u64, tuned: bool) -> Rig {
         let air = Arc::new(Air {
             radio: Mutex::new(Radio { bytes_per_ms, loss: 0.0, away: None }),
             random: Mutex::new(seed),
@@ -238,7 +242,7 @@ mod tests {
             let socket = Socket { address, peer, inbox: inbox.clone(), outbox: outbox.clone(), air: air.clone() };
             Endpoint::new_with_abstract_socket(EndpointConfig::default(), server, Arc::new(socket), Arc::new(TokioRuntime)).unwrap()
         };
-        let (phone_config, car_config) = crate::server::test_configs(phone_at, transport_config());
+        let (phone_config, car_config) = crate::server::test_configs(phone_at, transport_config(tuned));
         let phone_end = end(phone_at, car_at, &to_phone, &to_car, Some(phone_config));
         let car_end = end(car_at, phone_at, &to_car, &to_phone, None);
         let connecting = car_end.connect_with(car_config, phone_at, "localhost").unwrap();
@@ -310,6 +314,28 @@ mod tests {
             times.sort_unstable();
             println!("loss {loss}: first frame, all frames: median {:?}, worst {:?}", times[10], times[19]);
             assert!(times[19].0 < limit * MS, "loss {loss}: {:?}", times[19]);
+        }
+    }
+
+    /// The switch must really bring the old behaviour back, or a comparison in the car would compare nothing.
+    #[tokio::test(start_paused = true)]
+    async fn without_the_tuned_link_all_video_goes_to_quic_at_once_and_no_probe_follows() {
+        for tuned in [true, false] {
+            let rig = rig_with(1000.0, 1, tuned).await;
+            assert!(rig.queue.push(vec![0; 1_000_000], true));
+            sleep(5 * MS).await;
+            let held = rig.queue.deliveries().in_quic();
+            assert_eq!(held > 128 * 1024, !tuned, "tuned {tuned}: QUIC has {held} bytes");
+
+            sleep(Duration::from_secs(5)).await;
+            assert_eq!(*rig.reported.lock().unwrap(), 1, "each frame is reported in both ways");
+
+            rig.air.radio.lock().unwrap().away = Some((Instant::now(), Instant::now() + Duration::from_secs(5)));
+            assert!(rig.queue.push(vec![0; 1000], false));
+            let before = rig.to_car.lock().unwrap().calls.1;
+            sleep(Duration::from_secs(2)).await;
+            let sent = rig.to_car.lock().unwrap().calls.1 - before;
+            assert_eq!(sent > 15, tuned, "tuned {tuned}: {sent} packets into the silence");
         }
     }
 

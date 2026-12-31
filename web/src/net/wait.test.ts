@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { waitForPhone, type PhoneSetup } from "./mode.ts";
 
-const SETUP: PhoneSetup = { mode: "wt", page: null };
+const SETUP: PhoneSetup = { mode: "wt", page: null, flags: new Set() };
 const after = (ms: number, value: PhoneSetup | null) => new Promise<PhoneSetup | null>((done) => setTimeout(() => done(value), ms));
 
 describe("waitForPhone", () => {

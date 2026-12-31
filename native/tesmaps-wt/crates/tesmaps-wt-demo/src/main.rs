@@ -426,6 +426,7 @@ async fn main() {
         virtual_ip: args.virtual_ip,
         epoch_provider: None,
         rollover_check_interval: Duration::from_secs(30),
+        options: Default::default(),
     };
 
     let server = Arc::new(

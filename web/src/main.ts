@@ -79,6 +79,7 @@ function bootstrap(): void {
     onSendTouch: (action, actionIndex, pointers) => {
       transport?.sendTouch(action, actionIndex, pointers);
     },
+    sendsAtOnce: () => transport?.hasFlag("touch") ?? false,
     onUserActivity: () => {
       page?.closePanel();
     }

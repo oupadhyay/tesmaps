@@ -33,6 +33,8 @@ Shows Android Auto (or a recorded clip) in a desktop browser, through the same c
   --udp <port>     send over WebTransport on this port, through the Rust server, as the phone does by default. Needs
                    JAVA_OPTS=-Djava.library.path=<folder of libtesmaps_wt.dylib>, see tools/perf/e2e.py
   --address <ip>   the address that the page connects to, which the certificate of --udp names (default 127.0.0.1)
+  --flags <a,b>    changes since 0.4.1 to turn on: flow net queue touch outage heartbeat, as in Tuning.kt. Default: all.
+                   A version from before the flags ignores them, except flow
   --no-flow        acknowledge each frame at once, so that Android Auto never waits for the link
   --max-fps <n>    pace Android Auto to this rate
 """
@@ -72,9 +74,12 @@ fun main(args: Array<String>) {
     val done = CountDownLatch(1)
     lateinit var source: Source
 
+    val flags = (option("--flags") ?: "flow,net,queue,touch,outage,heartbeat").split(',').filter(String::isNotEmpty)
     val udpPort = option("--udp")?.toInt()
     val address = option("--address") ?: "127.0.0.1"
     val bridge = WebTransportBridge()
+    // By name, because this runner is also built with versions that have no such switch. See tools/perf/e2e.py.
+    bridge.javaClass.methods.find { it.name == "setOptions" }?.invoke(bridge, "net" in flags, "queue" in flags)
     var udpServer = 0L
     lateinit var hub: WebSocketHub
     val overUdp = Link(
@@ -167,7 +172,7 @@ fun main(args: Array<String>) {
             identity,
             config,
             androidAuto!!.toInt(),
-            flow = "--no-flow" !in args,
+            flow = "flow" in flags && "--no-flow" !in args,
             maxFps = option("--max-fps")?.toInt(),
             ::send,
             done::countDown,
@@ -176,7 +181,10 @@ fun main(args: Array<String>) {
 
     val server = LocalWebServer(log = {}, webSockets = hub) { path ->
         if (path == TransportMode.CONFIG_PATH) {
-            (if (udpPort != null) TransportMode.WEBTRANSPORT else TransportMode.WEBSOCKET).configJson(TransportMode.pageBuild(File(web, "index.html").readText()))
+            val mode = if (udpPort != null) TransportMode.WEBTRANSPORT else TransportMode.WEBSOCKET
+            val config = mode.configJson(TransportMode.pageBuild(File(web, "index.html").readText())).decodeToString()
+            // The page takes only the names that it knows.
+            (config.removeSuffix("}") + flags.joinToString(",", ""","flags":[""", "]}") { "\"$it\"" }).toByteArray()
         } else {
             File(web, path).takeIf { it.isFile }?.readBytes()
         }

@@ -9,6 +9,8 @@ use tokio::sync::Notify;
 /// waiting out a Wi-Fi pause is better. With flow control Android Auto still sends about 8 fps while the car is silent,
 /// and the connection ends after 20 s of that: 168 frames with its window, so none is refused.
 pub const VIDEO_QUEUE_CAPACITY: usize = 180;
+/// One second, as in 0.4.1.
+pub const SHORT_VIDEO_QUEUE_CAPACITY: usize = 60;
 
 #[derive(Debug, Clone)]
 pub struct VideoPacket {

@@ -1,6 +1,6 @@
 use crate::link::{transport_config, LinkState, PROBE};
 use crate::video::send_video;
-use crate::video_queue::{VideoQueue, VIDEO_QUEUE_CAPACITY};
+use crate::video_queue::{VideoQueue, SHORT_VIDEO_QUEUE_CAPACITY, VIDEO_QUEUE_CAPACITY};
 use crate::wire::{
     read_control_frame, write_control_frame, MSG_TYPE_AUDIO_PCM, MSG_TYPE_CONTROL_JSON,
     MSG_TYPE_TOUCH_BINARY,
@@ -56,6 +56,21 @@ pub trait ServerCallbacks: Send + Sync + 'static {
     }
 }
 
+/// Changes since 0.4.1 that can be turned off, to compare them on the same drive. A connection keeps what it began with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkOptions {
+    /// See [`crate::link`].
+    pub tuned_link: bool,
+    /// Room for 3 s of video instead of 1 s.
+    pub long_queue: bool,
+}
+
+impl Default for NetworkOptions {
+    fn default() -> Self {
+        Self { tuned_link: true, long_queue: true }
+    }
+}
+
 pub struct ServerParams {
     pub bind_ip: IpAddr,
     pub port: u16,
@@ -63,6 +78,7 @@ pub struct ServerParams {
     pub virtual_ip: Ipv4Addr,
     pub epoch_provider: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     pub rollover_check_interval: Duration,
+    pub options: NetworkOptions,
 }
 
 impl ServerParams {
@@ -89,6 +105,7 @@ impl ServerParams {
             virtual_ip: parsed_virtual,
             epoch_provider: None,
             rollover_check_interval: DEFAULT_ROLLOVER_CHECK_INTERVAL,
+            options: NetworkOptions::default(),
         })
     }
 }
@@ -111,6 +128,7 @@ struct SharedState {
     next_session_id: AtomicU64,
     active_epoch: AtomicU64,
     total_dropped_video: AtomicU64,
+    options: watch::Sender<NetworkOptions>,
 }
 
 pub struct TesmapsServer {
@@ -167,7 +185,7 @@ impl TesmapsServer {
         let initial_cert = generate_cert(&params.secret, initial_epoch, params.virtual_ip)?;
         let identity = identity_from_cert(&initial_cert)?;
         let bind_addr = SocketAddr::new(params.bind_ip, params.port);
-        let wt_config = build_wt_server_config(bind_addr, identity);
+        let wt_config = build_wt_server_config(bind_addr, identity, params.options);
 
         let endpoint = {
             let _enter = handle.enter();
@@ -183,6 +201,7 @@ impl TesmapsServer {
             next_session_id: AtomicU64::new(1),
             active_epoch: AtomicU64::new(initial_epoch),
             total_dropped_video: AtomicU64::new(0),
+            options: watch::Sender::new(params.options),
         });
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -224,6 +243,11 @@ impl TesmapsServer {
 
     pub fn active_epoch(&self) -> u64 {
         self.shared.active_epoch.load(Ordering::Relaxed)
+    }
+
+    /// For the next connection. The current one goes on as it is.
+    pub fn set_options(&self, options: NetworkOptions) {
+        self.shared.options.send_if_modified(|current| std::mem::replace(current, options) != options);
     }
 
     pub fn dropped_video_frames(&self) -> u64 {
@@ -350,14 +374,14 @@ fn identity_from_cert(cert: &GeneratedCert) -> Result<Identity, ServerError> {
     ))
 }
 
-fn build_wt_server_config(bind_addr: SocketAddr, identity: Identity) -> ServerConfig {
+fn build_wt_server_config(bind_addr: SocketAddr, identity: Identity, options: NetworkOptions) -> ServerConfig {
     let mut config = ServerConfig::builder()
         .with_bind_address(bind_addr)
         .with_identity(identity)
         .build();
     config
         .quic_config_mut()
-        .transport_config(Arc::new(transport_config()));
+        .transport_config(Arc::new(transport_config(options.tuned_link)));
     config
 }
 
@@ -373,6 +397,7 @@ async fn run_accept_loop(
     callbacks: Arc<dyn ServerCallbacks>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let mut options = shared.options.subscribe();
     let mut rollover_tick = tokio::time::interval(rollover_interval);
     rollover_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Consume the immediate first tick so we wait one full interval before checking again.
@@ -385,6 +410,9 @@ async fn run_accept_loop(
                 if res.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
+            }
+            Ok(()) = options.changed() => {
+                load_certificate(&endpoint, bind_addr, &secret, virtual_ip, shared.active_epoch.load(Ordering::Relaxed), &shared, &*callbacks);
             }
             _ = rollover_tick.tick() => {
                 rotate_certificate(&endpoint, bind_addr, &secret, virtual_ip, epoch_provider(), &shared, &*callbacks);
@@ -436,22 +464,35 @@ fn rotate_certificate(
     shared: &SharedState,
     callbacks: &dyn ServerCallbacks,
 ) {
-    if epoch == shared.active_epoch.load(Ordering::Relaxed) {
-        return;
+    if epoch != shared.active_epoch.load(Ordering::Relaxed) {
+        load_certificate(endpoint, bind_addr, secret, virtual_ip, epoch, shared, callbacks);
     }
+}
+
+/// Gives new connections the certificate of `epoch` and the current options.
+fn load_certificate(
+    endpoint: &Endpoint<endpoint_side::Server>,
+    bind_addr: SocketAddr,
+    secret: &str,
+    virtual_ip: Ipv4Addr,
+    epoch: u64,
+    shared: &SharedState,
+    callbacks: &dyn ServerCallbacks,
+) {
+    let options = *shared.options.borrow();
     let loaded = generate_cert(secret, epoch, virtual_ip)
         .map_err(ServerError::from)
         .and_then(|cert| identity_from_cert(&cert))
         .map_err(|e| e.to_string())
         .and_then(|identity| {
             endpoint
-                .reload_config(build_wt_server_config(bind_addr, identity), false)
+                .reload_config(build_wt_server_config(bind_addr, identity, options), false)
                 .map_err(|e| e.to_string())
         });
     match loaded {
         Ok(()) => {
             shared.active_epoch.store(epoch, Ordering::Relaxed);
-            tracing::info!(epoch, virtual_ip = %virtual_ip, "loaded the WebTransport certificate of a new 13-day epoch");
+            tracing::info!(epoch, virtual_ip = %virtual_ip, ?options, "loaded the WebTransport certificate and options");
         }
         Err(e) => {
             let msg = format!("cannot load the certificate of epoch {epoch}: {e}");
@@ -494,7 +535,8 @@ async fn handle_incoming_session(
     let session_id = shared.next_session_id.fetch_add(1, Ordering::Relaxed);
     let (control_tx, control_rx) = mpsc::channel::<Vec<u8>>(CONTROL_CHANNEL_CAP);
     let (audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>(AUDIO_CHANNEL_CAP);
-    let video_queue = Arc::new(VideoQueue::new(VIDEO_QUEUE_CAPACITY));
+    let capacity = if shared.options.borrow().long_queue { VIDEO_QUEUE_CAPACITY } else { SHORT_VIDEO_QUEUE_CAPACITY };
+    let video_queue = Arc::new(VideoQueue::new(capacity));
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
 
     let new_session = Arc::new(ActiveSession {
@@ -730,7 +772,7 @@ pub(crate) fn test_configs(
     transport: wtransport::quinn::TransportConfig,
 ) -> (wtransport::quinn::ServerConfig, wtransport::quinn::ClientConfig) {
     let certs = tesmaps_cert::generate_epoch_window("TESMAPS1", current_epoch(), Ipv4Addr::LOCALHOST).unwrap();
-    let mut server = build_wt_server_config(phone, identity_from_cert(&certs[0]).unwrap());
+    let mut server = build_wt_server_config(phone, identity_from_cert(&certs[0]).unwrap(), NetworkOptions::default());
     server.quic_config_mut().transport_config(Arc::new(transport));
     let hashes = certs.iter().map(|c| wtransport::tls::Sha256Digest::new(c.sha256_hash));
     let client = wtransport::ClientConfig::builder()
@@ -799,6 +841,7 @@ mod tests {
             virtual_ip: Ipv4Addr::LOCALHOST,
             epoch_provider: Some(Arc::new(move || clock_clone.load(Ordering::SeqCst))),
             rollover_check_interval: Duration::from_millis(50),
+            options: NetworkOptions::default(),
         };
 
         let server =
@@ -933,6 +976,38 @@ mod tests {
         assert_eq!(cb.disconnected.load(Ordering::SeqCst), 2);
 
         conn3.close(VarInt::from_u32(0), b"done");
+        server.stop_async().await;
+    }
+
+    /// A page that connects after the switch gets the other behaviour, and the server stays up.
+    #[tokio::test]
+    async fn switched_options_count_from_the_next_connection_on() {
+        let params = ServerParams::from_strings("127.0.0.1", 0, "TESMAPS1".to_string(), "127.0.0.1").unwrap();
+        let server =
+            TesmapsServer::start_on_handle(tokio::runtime::Handle::current(), params, Arc::new(TestCallbacks::new())).unwrap();
+        let certs = tesmaps_cert::generate_epoch_window("TESMAPS1", current_epoch(), Ipv4Addr::LOCALHOST).unwrap();
+        let client = ClientConfig::builder()
+            .with_bind_default()
+            .with_server_certificate_hashes(certs.iter().map(|c| Sha256Digest::new(c.sha256_hash)))
+            .build();
+        let client = Endpoint::client(client).unwrap();
+        let url = format!("https://127.0.0.1:{}/wt", server.local_addr().port());
+
+        for tuned in [true, false, true] {
+            server.set_options(NetworkOptions { tuned_link: tuned, long_queue: tuned });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let page = client.connect(&url).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let session = server.shared.active_session.read().unwrap().clone().unwrap();
+            assert_eq!(LinkState::of(session.connection.quic_connection()).has_probes(), tuned);
+            // Without a page that reads, the first refused frame shows the size of the queue.
+            session.video_queue.push(vec![0; 40_000_000], true);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let accepted = (0..300).take_while(|_| server.send_video(vec![0; 10], false)).count();
+            assert_eq!(accepted, if tuned { VIDEO_QUEUE_CAPACITY } else { SHORT_VIDEO_QUEUE_CAPACITY });
+            page.close(VarInt::from_u32(0), b"done");
+        }
         server.stop_async().await;
     }
 

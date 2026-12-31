@@ -77,10 +77,11 @@ class SmokeTestForegroundService : Service() {
     private val webSockets = WebSocketHub(
         callback = LinkCallback(TransportMode.WEBSOCKET),
         log = { Log.d(TAG, it) },
+        videoCapacity = { if (Flag.LONG_QUEUE in TesmapsRuntime.tuning.value) WebSocketHub.LONG_VIDEO_QUEUE else WebSocketHub.SHORT_VIDEO_QUEUE },
     ) { WebSocketHub.authToken(activePairingCode) }
     private val webServer = LocalWebServer(log = { Log.d(TAG, it) }, webSockets = webSockets) { path ->
         if (path == TransportMode.CONFIG_PATH) {
-            TesmapsRuntime.store(this).getTransportMode().configJson(pageBuild)
+            TesmapsRuntime.store(this).getTransportMode().configJson(pageBuild, TesmapsRuntime.tuning.value.pageFlags)
         } else {
             webAsset(path)
         }
@@ -132,7 +133,7 @@ class SmokeTestForegroundService : Service() {
     private lateinit var videoBoost: VideoBoost
 
     private val credits by lazy {
-        VideoCredits({ TesmapsRuntime.tuning.value.flowControl }, telemetry.counters.videoDelivery)
+        VideoCredits({ Flag.FLOW in TesmapsRuntime.tuning.value }, telemetry.counters.videoDelivery)
     }
     private val heatRule = HeatRule()
 
@@ -470,6 +471,8 @@ class SmokeTestForegroundService : Service() {
             if (!serverRunning.get()) return@launch
 
             startWebClientServer()
+            // Its own collector may not have run yet.
+            TesmapsRuntime.tuning.value.let { wtBridge.setOptions(tunedLink = Flag.NETWORK in it, longQueue = Flag.LONG_QUEUE in it) }
             val handle = wtBridge.start(
                 bindIp = WT_BIND_IP,
                 port = WT_PORT,
@@ -1127,13 +1130,14 @@ class SmokeTestForegroundService : Service() {
         }
 
         serviceScope.launch {
-            var flowControl = TesmapsRuntime.tuning.value.flowControl
+            var flowControl = Flag.FLOW in TesmapsRuntime.tuning.value
             TesmapsRuntime.tuning.collect { tuning ->
-                telemetry.counters.flowControl.set(if (tuning.flowControl) 1L else 0L)
+                telemetry.counters.flowControl.set(if (Flag.FLOW in tuning) 1L else 0L)
+                wtBridge.setOptions(tunedLink = Flag.NETWORK in tuning, longQueue = Flag.LONG_QUEUE in tuning)
                 applyMaxFps(tuning)
                 // Android Auto learns its window when a session starts, so the old behaviour needs a new one.
-                if (tuning.flowControl != flowControl) switchVideoSource()
-                flowControl = tuning.flowControl
+                if ((Flag.FLOW in tuning) != flowControl) switchVideoSource()
+                flowControl = Flag.FLOW in tuning
             }
         }
 

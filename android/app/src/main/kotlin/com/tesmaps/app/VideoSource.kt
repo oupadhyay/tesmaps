@@ -109,7 +109,7 @@ class AndroidAutoSource(
 ) : VideoSource {
     private val stopped = CountDownLatch(1)
     private val sequence = AtomicInteger()
-    private val flowControl = tuning().flowControl
+    private val flowControl = Flag.FLOW in tuning()
 
     @Volatile private var session: AapSession? = null
     @Volatile private var maxFps = config.fps
@@ -196,7 +196,7 @@ class AndroidAutoSource(
         microphone = microphone,
         nightMode = night,
         flowControl = flowControl,
-        readHook = { socket -> QuickAck(quickAckOption(socket)) { tuning().quickAck } },
+        readHook = { socket -> QuickAck(quickAckOption(socket)) { Flag.QUICK_ACK in tuning() } },
     )
 
     override fun stop() {

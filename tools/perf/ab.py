@@ -5,8 +5,10 @@ Compares states of the phone: power by rail, CPU by process, temperature, and wh
   ab.py run move still still move              streams a moving and a still map, ABBA
   ab.py run idle                               the app is not running
   ab.py run wait                               the app is started, no car has connected yet
-  ab.py run quickack-off quickack-on quickack-on quickack-off    switches of 0.5.0 and newer, with a moving 1080p map
+  ab.py run quickack-off quickack-on quickack-on quickack-off    one change since 0.4.1, with a moving 1080p map
   ab.py run flow-off flow-on flow-on flow-off
+  ab.py run net-off net-on net-on net-off      the same for: flow quickack net queue touch outage heartbeat (needs 0.5.1)
+  ab.py run all-off all-on all-on all-off      0.4.1's behaviour against all changes together
   ab.py run fps60 fps30 fps30 fps60            the same for the frame rate, and hint-off hint-on hint-efficient
   ab.py outage flow-off flow-on                real Android Auto, but the link is gone for 1 s, 5 s and 15 s
   ab.py show <file>.json                       prints a table again
@@ -33,25 +35,26 @@ import power
 
 HERE = Path(__file__).resolve().parent
 RECEIVER = f"{phone.APP}/.DebugTuningReceiver"
+# Must be those of Flag in Tuning.kt: the changes since 0.4.1. All are off by default.
+FLAGS = ("flow", "quickack", "net", "queue", "touch", "outage", "heartbeat")
 # Must be the defaults of Tuning.kt. The app stores a switch, so a forgotten one would come along on the next drive.
-DEFAULTS = {"flow": "on", "cap": "off", "hint": "on", "fps": "0", "quickack": "on"}
-SWITCHES = {f"{name}-{value}": (name, value) for name, values in
-            {"flow": ("on", "off"), "cap": ("on", "off"), "hint": ("on", "off", "efficient"), "quickack": ("on", "off")}.items()
-            for value in values}
-SWITCHES |= {"fps60": ("fps", "0"), "fps45": ("fps", "45"), "fps30": ("fps", "30"), "fps20": ("fps", "20")}
+DEFAULTS = {flag: "off" for flag in FLAGS} | {"cap": "off", "hint": "off", "fps": "0"}
+SWITCHES = {f"{name}-{value}": {name: value} for name in (*FLAGS, "cap", "hint") for value in ("on", "off")}
+SWITCHES |= {"hint-efficient": {"hint": "efficient"}, "all-off": {}, "all-on": {flag: "on" for flag in FLAGS}}
+SWITCHES |= {f"fps{fps}": {"fps": str(fps % 60)} for fps in (60, 45, 30, 20)}
 APP_STOPPED, APP_WAITS = "idle", "wait"
 STATES = [APP_STOPPED, APP_WAITS, "move", "still", *SWITCHES]
 
 
 def switch(state=None):
     """Sets one switch and all others to their defaults, so that two states never differ by more than one."""
-    want = DEFAULTS | dict([SWITCHES[state]] if state else [])
-    extras = " ".join(f"{'--ei' if k == 'fps' else '--es'} {k} {v}" for k, v in want.items())
+    want = DEFAULTS | (SWITCHES[state] if state else {})
+    extras = " ".join(f"--es {k} {v}" for k, v in want.items())
     answer = phone.shell(f"am broadcast -n {RECEIVER} {extras}", check=False)
     got = dict(pair.split("=") for pair in re.findall(r"\w+=[\w.]+", answer.partition("data=")[2]))
     wrong = [k for k, v in want.items() if got.get(k) != v]
     if wrong:
-        raise SystemExit(f"The app did not take {', '.join(wrong)}. Is it a debug build of 0.5.0 or newer?\n{answer.strip()}")
+        raise SystemExit(f"The app did not take {', '.join(wrong)}. Is it a debug build of 0.5.1 or newer?\n{answer.strip()}")
     print("  switches: " + " ".join(f"{k}={v}" for k, v in got.items()))
 
 
@@ -129,7 +132,7 @@ def step(state, index, args, first_skin):
     if state not in (APP_STOPPED, APP_WAITS):
         if state in SWITCHES:
             switch(state)
-            if state.startswith("flow"):
+            if state.startswith(("flow", "all")):
                 time.sleep(4)  # Its window needs a new session with Android Auto. The others work at once.
         process, out = car(args.settle + args.seconds + 15, name, "--still" if state == "still" else "--move")
     time.sleep(args.settle)

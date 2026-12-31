@@ -9,10 +9,19 @@ const FETCH_TIMEOUT_MS = 2000;
 /** A lost first packet is repeated by TCP only after 1 s, so a new request finds a link that is back sooner. */
 const ASK_EVERY_MS = 300;
 
+/**
+ * Changes since 0.4.1 that the phone's app turns on. Must match the page's part of `Flag` in Tuning.kt. An older app
+ * sends none, and then the page behaves as before.
+ */
+export type PageFlag = "touch" | "outage" | "heartbeat";
+const PAGE_FLAGS: readonly PageFlag[] = ["touch", "outage", "heartbeat"];
+export const NO_FLAGS: ReadonlySet<PageFlag> = new Set();
+
 export interface PhoneSetup {
   readonly mode: TransportMode;
   /** Version of the page that the phone serves, see `pageBuild`. Null from an older app. */
   readonly page: string | null;
+  readonly flags: ReadonlySet<PageFlag>;
 }
 
 /**
@@ -26,10 +35,15 @@ export async function fetchPhoneSetup(fetchImpl: typeof fetch = fetch): Promise<
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
     });
     if (!resp.ok) return null;
-    const setup = (await resp.json()) as { transport?: unknown; page?: unknown } | null;
+    const setup = (await resp.json()) as { transport?: unknown; page?: unknown; flags?: unknown } | null;
     const mode = setup?.transport;
     if (mode !== "ws" && mode !== "wt") return null;
-    return { mode, page: typeof setup?.page === "string" ? setup.page : null };
+    const sent: readonly unknown[] = Array.isArray(setup?.flags) ? setup.flags : [];
+    return {
+      mode,
+      page: typeof setup?.page === "string" ? setup.page : null,
+      flags: new Set(PAGE_FLAGS.filter((flag) => sent.includes(flag)))
+    };
   } catch {
     return null;
   }

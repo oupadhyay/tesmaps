@@ -70,6 +70,8 @@ def sources(target):
 
 
 def build(target):
+    """[target] is a commit or a worktree, and may end with the flags to turn on: HEAD@net,touch or HEAD@ for none."""
+    target, has_flags, flags = target.partition("@")
     name, tree = sources(target)
     env = os.environ | {"JAVA_HOME": JAVA, "ANDROID_HOME": SDK, "CARGO_TARGET_DIR": str(phone.out_dir("cargo-target"))}
 
@@ -96,7 +98,7 @@ def build(target):
     shutil.copytree(ROOT / "tools/desktop-runner", tree / "tools/desktop-runner", dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns("build"))
     step("kotlin", ["./gradlew", "-q", ":desktop-runner:installDist", "--max-workers=3"], tree)
-    return name, tree
+    return (f"{name}@{flags or 'none'}" if has_flags else name), tree, flags if has_flags else None
 
 
 CLOCK_DRIFT_MS = 50
@@ -146,14 +148,15 @@ def wait_for(text, log, seconds=20):
     raise SystemExit(f"'{text}' never came, see {log}")
 
 
-def run(name, tree, args, radio, seed, outages=(), seconds=None):
+def run(name, tree, flags, args, radio, seed, outages=(), seconds=None):
     seconds = seconds or args.seconds
     stamp = time.strftime("%H%M%S")
     folder = phone.out_dir("e2e") / f"{time.strftime('%Y%m%d')}-{stamp}-{name}-{radio}{seed}{'-outage' if outages else ''}"
     folder.mkdir(parents=True)
     fake, udp_car, udp_phone, tcp_car, tcp_phone = (args.port_base + n for n in (10, 20, 21, 30, 31))
     clip = subprocess.run([sys.executable, HERE / "make-clip.py"], check=True, capture_output=True, text=True).stdout.split(":")[0].strip()
-    runner_args = [*(["--no-flow"] if args.no_flow else []), *(["--max-fps", args.max_fps] if args.max_fps else [])]
+    runner_args = [*(["--no-flow"] if args.no_flow else []), *(["--max-fps", args.max_fps] if args.max_fps else []),
+                   *(["--flags", flags] if flags is not None else [])]
     with Rig() as rig:
         rig.start([sys.executable, HERE / "fake-aa.py", "--port", fake, "--clip", clip, "--window", args.window, "--log", folder / "source.jsonl"],
                   folder / "source.log")
@@ -328,25 +331,25 @@ def main():
     if args.command == "build":
         return
     if args.command == "run":
-        name, tree = built[0]
-        result = run(name, tree, args, args.radio[0], args.seed, args.outage)
+        name, tree, flags = built[0]
+        result = run(name, tree, flags, args, args.radio[0], args.seed, args.outage)
         show({f"{name} {args.radio[0]} {args.seed}": [result]})
         for r in result["recover"]:
             print(f"radio away {r['away']} ms: fresh picture after {r['fresh']} ms, steady after {r['steady']} ms")
         print(result["folder"])
     elif args.command == "compare":
         for radio in args.radio:
-            columns = {name: [] for name, _ in built}
+            columns = {name: [] for name, *_ in built}
             for i, seed in enumerate(args.seeds):
-                for name, tree in built if i % 2 == 0 else built[::-1]:  # AB BA AB, so that a slow minute hits both.
-                    columns[name].append(run(name, tree, args, radio, seed))
+                for name, tree, flags in built if i % 2 == 0 else built[::-1]:  # AB BA AB, so that a slow minute hits both.
+                    columns[name].append(run(name, tree, flags, args, radio, seed))
                     print(".", end="", flush=True)
             print(f"\n\nradio '{radio}', seeds {args.seeds}, {args.seconds:g} s each, window '{args.window}'\n")
             show(columns)
     else:
         rows = []
-        for name, tree in built:
-            result = run(name, tree, args, "clean", 1, ["10:1", "25:5", "45:15"], seconds=80)
+        for name, tree, flags in built:
+            result = run(name, tree, flags, args, "clean", 1, ["10:1", "25:5", "45:15"], seconds=80)
             rows += [[name, r["away"], r["fresh"], r["steady"]] for r in result["recover"]]
             rows.append([f"{name}: {result['restarts']} restarts, {result['notDrawnPct']:.1f}% not drawn", "", "", ""])
         phone.table(rows, ["", "link gone, ms", "fresh picture after, ms", "steady after, ms"])

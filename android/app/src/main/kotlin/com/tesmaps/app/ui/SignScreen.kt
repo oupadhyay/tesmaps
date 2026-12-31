@@ -59,6 +59,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.tesmaps.app.CarWait
+import com.tesmaps.app.Flag
 import com.tesmaps.app.PairingCodeGenerator
 import com.tesmaps.app.SmokeTestUiState
 import com.tesmaps.app.StageHealth
@@ -81,7 +82,7 @@ class SignActions(
     val selectResolution: (VideoPreset) -> Unit = {},
     val selectTransport: (TransportMode) -> Unit = {},
     val selectSource: (VideoSourceKind) -> Unit = {},
-    val setFlowControl: (Boolean) -> Unit = {},
+    val setFlag: (Flag, Boolean) -> Unit = { _, _ -> },
     val changeVoicePause: (Int) -> Unit = {},
     val testWebAudio: () -> Unit = {},
     val testBluetoothAudio: () -> Unit = {},
@@ -323,7 +324,7 @@ private fun ConnectedPanel(state: SmokeTestUiState, actions: SignActions, openDe
 private fun SourceAndConnection(state: SmokeTestUiState, openDetails: () -> Unit) =
     Choices("Show" to state.videoSource.label, "Connection" to state.transportMode.short, openDetails)
 
-private enum class Setting { SOURCE, CONNECTION, RESOLUTION, ADDRESS }
+private enum class Setting { SOURCE, CONNECTION, RESOLUTION, ADDRESS, FLAGS }
 
 @Composable
 private fun DetailsPanel(state: SmokeTestUiState, version: String, actions: SignActions) {
@@ -355,7 +356,13 @@ private fun DetailsPanel(state: SmokeTestUiState, version: String, actions: Sign
                     }
                 }
             }
-            ButtonRow("Match the car’s connection", if (state.flowControl) "On" else "Off") { actions.setFlowControl(!state.flowControl) }
+            // Several can be on, so choosing one does not close the list.
+            SettingRow("Try changes", if (state.flags.isEmpty()) "All off" else "${state.flags.size} on", open == Setting.FLAGS, { toggle(Setting.FLAGS) }, close = "Done") {
+                Flag.entries.forEach { flag ->
+                    val on = flag in state.flags
+                    Option("${flag.label}: ${if (on) "on" else "off"}", on) { actions.setFlag(flag, !on) }
+                }
+            }
             DetailRow("Pause before voice prompts") {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     RowButton("−") { actions.changeVoicePause((state.hfpPaddingMs - PAUSE_STEP_MS).coerceAtLeast(HfpScoAudioManager.MIN_PADDING_MS)) }
@@ -528,8 +535,15 @@ private fun RowButton(text: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun SettingRow(name: String, value: String, open: Boolean, onToggle: () -> Unit, options: @Composable () -> Unit) {
-    ButtonRow(name, if (open) "Cancel" else value, onToggle)
+private fun SettingRow(
+    name: String,
+    value: String,
+    open: Boolean,
+    onToggle: () -> Unit,
+    close: String = "Cancel",
+    options: @Composable () -> Unit,
+) {
+    ButtonRow(name, if (open) close else value, onToggle)
     if (open) Column(Modifier.padding(bottom = 8.dp), Arrangement.spacedBy(6.dp)) { options() }
 }
 

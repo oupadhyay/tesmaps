@@ -1,23 +1,50 @@
 package com.tesmaps.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TuningTest {
+    private fun settings(vararg pairs: Pair<String, String>): (String) -> String? = mapOf(*pairs)::get
+
     @Test
-    fun changesOnlyWhatIsGivenAndValid() {
-        val tuning = Tuning().with(flow = "off", cap = null, hint = "efficient", fps = null)
-        assertEquals(Tuning(flowControl = false, performanceHint = PerformanceHint.EFFICIENT), tuning)
-        assertEquals(tuning, tuning.with(flow = "maybe", cap = "", hint = "fast", fps = 500))
-        assertEquals("flow=off cap=off hint=efficient fps=0 quickack=on", tuning.toString())
+    fun everythingIsOffByDefault() {
+        assertEquals(
+            "flow=off quickack=off net=off queue=off touch=off outage=off heartbeat=off cap=off hint=off fps=0",
+            Tuning().toString(),
+        )
     }
 
     @Test
-    fun switchesQuickAcknowledgements() {
-        val on = Tuning(quickAck = false).with(flow = null, cap = null, hint = null, fps = null, quickack = "on")
-        assertEquals(Tuning(quickAck = true), on)
-        assertEquals(on, on.with(flow = null, cap = null, hint = null, fps = null))
-        assertEquals(Tuning(quickAck = false), on.with(flow = null, cap = null, hint = null, fps = null, quickack = "off"))
+    fun changesOnlyWhatIsGivenAndValid() {
+        val tuning = Tuning().with(settings("net" to "on", "touch" to "on", "hint" to "efficient"))
+        assertEquals(Tuning(setOf(Flag.NETWORK, Flag.TOUCH), performanceHint = PerformanceHint.EFFICIENT), tuning)
+        assertEquals(tuning, tuning.with(settings("net" to "maybe", "cap" to "", "hint" to "fast", "fps" to "500")))
+        assertEquals(tuning.with(Flag.NETWORK, false), tuning.with(settings("net" to "off")))
+    }
+
+    @Test
+    fun eachFlagCanBeSwitchedByItself() {
+        for (flag in Flag.entries) {
+            val on = Tuning().with(settings(flag.id to "on"))
+            assertEquals(setOf(flag), on.flags)
+            assertEquals(Tuning(), on.with(settings(flag.id to "off")))
+        }
+    }
+
+    @Test
+    fun whatIsStoredComesBackTheSame() {
+        val tuning = Tuning(setOf(Flag.FLOW, Flag.OUTAGE), heatCap = true, performanceHint = PerformanceHint.ON, fpsLimit = 30)
+        assertEquals(tuning, Tuning().with(tuning.settings()::get))
+    }
+
+    @Test
+    fun thePageGetsOnlyItsOwnFlags() {
+        assertEquals(listOf("touch", "outage", "heartbeat"), Tuning(Flag.entries.toSet()).pageFlags)
+        assertEquals(emptyList<String>(), Tuning(setOf(Flag.NETWORK)).pageFlags)
+        assertTrue(Flag.NETWORK in Tuning(setOf(Flag.NETWORK)))
+        assertFalse(Flag.FLOW in Tuning(setOf(Flag.NETWORK)))
     }
 
     @Test

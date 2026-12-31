@@ -255,6 +255,13 @@ try {
   await chrome.evaluate("window.__car.draws.length = 0; window.__car.downs.length = 0");
   const startMs = Date.now();
   const until = startMs + seconds * 1000;
+  // Asks for a new keyframe n times while the map moves. Each one restarts Android Auto's video, so gapMax shows if one of them hangs.
+  const keyframes = Number(option("--keyframes", "0"));
+  let asked = 0;
+  const asking = keyframes && setInterval(async () => {
+    if (asked >= keyframes) return clearInterval(asking);
+    if (await chrome.evaluate(`(() => { const b = [...document.querySelectorAll("button")].find((b) => /refresh/i.test(b.id + b.className + b.textContent)); b?.click(); return !!b; })()`)) asked++;
+  }, (seconds * 1000) / (keyframes + 2));
   if (has("--taps")) await tap(chrome, size, until);
   else if (has("--move") || (phone && !has("--still"))) await moveMap(chrome, size, until);
   await sleep(Math.max(0, until - Date.now()));
@@ -264,7 +271,7 @@ try {
   const result = {
     startMs, seconds: spent, ...summary(draws, spent),
     cpuMsPerSecond: Object.fromEntries(Object.entries(after).map(([k, v]) => [k, Math.round(((v - (before[k] ?? 0)) / spent) * 1000)])),
-    draws, downs
+    ...(keyframes ? { keyframesAsked: asked } : {}), draws, downs
   };
   const out = option("--out");
   if (out) {

@@ -4,6 +4,8 @@ import type { TransportMode } from "./mode.ts";
 export const STALL_MS = 5000;
 /** The browser suspends timers of hidden pages and sleeping computers. Time that passed then proves nothing. */
 const SUSPENDED_MS = 3000;
+/** The same for TCP without the `outage` flag. */
+export const TCP_STALL_MS = 8000;
 /** After this long without data the page asks whether the link is still there, and again at each check. */
 const QUIET_MS = 500;
 /** Silence for this long is an outage, or a link that no longer works. The page's own server can tell which. */
@@ -30,7 +32,11 @@ export class LinkWatch {
   private missingSince: number | null = null;
   private answeredAt: number | null = null;
 
-  constructor(now: number) {
+  /** [giveUpMs]: end the connection after this much silence, without asking the phone. That is what 0.4.1 did. */
+  constructor(
+    now: number,
+    private readonly giveUpMs = DEAD_MS
+  ) {
     this.lastRxAt = now;
     this.lastCheckAt = now;
   }
@@ -79,7 +85,7 @@ export class LinkWatch {
       this.missingSince = null;
     }
     if (this.answeredAt !== null && now - this.answeredAt >= GRACE_MS) return "went silent";
-    if (now - this.lastRxAt >= DEAD_MS) return "went silent";
+    if (now - this.lastRxAt >= this.giveUpMs) return "went silent";
     if (this.missingSince !== null && now - this.missingSince >= STALL_MS) return "video stopped arriving";
     return null;
   }

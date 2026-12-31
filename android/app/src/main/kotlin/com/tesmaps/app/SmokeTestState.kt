@@ -39,7 +39,7 @@ data class SmokeTestUiState(
     val videoPreset: VideoPreset = VideoPreset.DEFAULT,
     val transportMode: TransportMode = TransportMode.WEBTRANSPORT,
     val videoSource: VideoSourceKind = VideoSourceKind.TEST_PATTERN,
-    val flowControl: Boolean = true,
+    val flags: Set<Flag> = emptySet(),
     val hfpPaddingMs: Int = HfpScoAudioManager.DEFAULT_PADDING_MS,
     val isServerRunning: Boolean = false,
     val isNativeLibraryLoaded: Boolean = WebTransportBridge.isNativeLoaded,
@@ -125,7 +125,7 @@ object TesmapsRuntime {
                         videoPreset = video,
                         transportMode = store.getTransportMode(),
                         videoSource = store.getVideoSource(),
-                        flowControl = _tuning.value.flowControl,
+                        flags = _tuning.value.flags,
                         hfpPaddingMs = pad,
                         isNativeLibraryLoaded = WebTransportBridge.isNativeLoaded,
                         certSummary = queryCertSummary(code, resolvedIp),
@@ -155,7 +155,7 @@ object TesmapsRuntime {
     fun setTuning(context: Context, tuning: Tuning) {
         store(context).setTuning(tuning)
         _tuning.value = tuning
-        updateState { it.copy(flowControl = tuning.flowControl) }
+        updateState { it.copy(flags = tuning.flags) }
         telemetry(context).recordEvent("tuning", tuning.toString())
     }
 

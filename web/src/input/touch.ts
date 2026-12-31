@@ -34,6 +34,8 @@ export interface TouchControllerOptions {
     pointers: readonly TouchPointer[]
   ) => void;
   readonly onUserActivity?: () => void;
+  /** Send a movement when it happens, at most every 8 ms. Otherwise once for each refresh of the screen, as 0.4.1 did. */
+  readonly sendsAtOnce?: () => boolean;
 }
 
 function clamp01(v: number): number {
@@ -53,6 +55,8 @@ export class TouchController {
   private readonly dotElements = new Map<number, HTMLDivElement>();
   private moveDirty = false;
   private moveTimer: ReturnType<typeof setTimeout> | null = null;
+  private moveRafId: number | null = null;
+  private readonly sendsAtOnce: () => boolean;
   private lastMoveSentAt = Number.NEGATIVE_INFINITY;
   /** Where the picture was when the first finger came down. Reading it for every move would force a layout. */
   private displayRect: DisplayRect | null = null;
@@ -102,6 +106,8 @@ export class TouchController {
   private readonly onPointerMove = (ev: PointerEvent) => {
     const entry = this.active.get(ev.pointerId);
     if (!entry) return;
+    const atOnce = this.sendsAtOnce();
+    if (!atOnce && ev.type === "pointerrawupdate") return;
     ev.preventDefault();
     // The same movement comes twice: at once as a raw update, and as a move just before the next refresh.
     if (ev.clientX === entry.clientX && ev.clientY === entry.clientY) return;
@@ -114,6 +120,10 @@ export class TouchController {
     entry.clientY = ev.clientY;
 
     this.moveDirty = true;
+    if (!atOnce) {
+      this.moveRafId ??= requestAnimationFrame(() => this.flushPendingMove());
+      return this.renderDots();
+    }
     const waitMs = this.lastMoveSentAt + MOVE_INTERVAL_MS - performance.now();
     if (waitMs <= 0) this.flushPendingMove();
     else this.moveTimer ??= setTimeout(() => this.flushPendingMove(), waitMs);
@@ -161,6 +171,7 @@ export class TouchController {
     this.getDisplayRect = options.getDisplayRect;
     this.onSendTouch = options.onSendTouch;
     this.onUserActivity = options.onUserActivity;
+    this.sendsAtOnce = options.sendsAtOnce ?? (() => false);
 
     this.surface.addEventListener("pointerdown", this.onPointerDown);
     this.surface.addEventListener("pointerrawupdate", this.onPointerMove as EventListener);
@@ -233,6 +244,8 @@ export class TouchController {
   private cancelMoveTimer(): void {
     if (this.moveTimer !== null) clearTimeout(this.moveTimer);
     this.moveTimer = null;
+    if (this.moveRafId !== null) cancelAnimationFrame(this.moveRafId);
+    this.moveRafId = null;
   }
 
   private emit(action: TouchAction, actionIndex: number, list: readonly ActiveTouch[]): void {

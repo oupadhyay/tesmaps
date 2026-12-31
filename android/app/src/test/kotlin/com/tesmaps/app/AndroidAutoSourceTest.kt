@@ -42,20 +42,23 @@ class AndroidAutoSourceTest {
 
     @Test
     fun flowControlReachesTheSession() {
-        assertEquals(true, session().read("flowControl"))
-        tuning = Tuning(flowControl = false)
         assertEquals(false, session().read("flowControl"))
+        tuning = Tuning(setOf(Flag.FLOW))
+        assertEquals(true, session().read("flowControl"))
     }
 
     @Test
     fun quickAcknowledgementsFollowTheSwitchAfterEachRead() {
         @Suppress("UNCHECKED_CAST")
         val hook = (session().read("readHook") as (Socket) -> AapSession.ReadHook)(Socket())
+        hook.afterRead()
+        assertEquals("off by default", emptyList<String>(), calls)
+        tuning = Tuning(setOf(Flag.QUICK_ACK))
         hook.afterRead(); hook.afterRead()
         assertEquals(listOf("set", "set"), calls)
-        tuning = Tuning(quickAck = false)
+        tuning = Tuning()
         hook.afterRead()
-        tuning = Tuning(quickAck = true)
+        tuning = Tuning(setOf(Flag.QUICK_ACK))
         hook.afterRead(); hook.close(); hook.afterRead()
         assertEquals(listOf("set", "set", "set", "close"), calls)
     }

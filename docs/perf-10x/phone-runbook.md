@@ -59,12 +59,34 @@ Perhaps also one `sudo route` command on the Mac, if it does not reach the app. 
 | 17 | `python3 tools/perf/ab.py outage flow-off flow-on` | 4 min | No |
 | 18 | `python3 tools/perf/ab.py run fps60 fps30 fps30 fps60` | 12 min | No |
 | 19 | `python3 tools/perf/ab.py run hint-off hint-on hint-efficient hint-efficient hint-on hint-off` | 18 min | No |
-| 20 | `python3 tools/perf/ab.py reset` | 1 s | No. Puts back flow on, cap off, hint on, fps 0, quickack on |
+| 20 | `python3 tools/perf/ab.py reset` | 1 s | No. Turns all switches off |
 
 With little time: 1, 2, 4, 7, 12, 13, 14, 15, 17, 20. Step 7 decides about flow control, 12 and 15 are before and after.
 
 The app stores the switches, so they outlive a restart. Each `ab.py` run puts them back at its end, also after an error,
 unless the cable is out. So after an interrupted run: `ab.py reset`.
+
+## One change at a time (0.5.1 and newer)
+
+Each change since 0.4.1 that can be felt has a flag, and **all are off by default**, which is how 0.4.1 behaves. In the
+app: details > **Try changes**. From this Mac: `python3 tools/perf/ab.py run net-off net-on net-on net-off`.
+
+| Flag | On | Counts from |
+|---|---|---|
+| `flow` | Android Auto gets its acknowledgement when the car has the frame, so it pauses when the link is slow | At once, restarts the picture |
+| `quickack` | The phone acknowledges Android Auto's data at once | At once |
+| `net` | Own congestion control, limit for video in QUIC, probes while the car is silent (`link.rs`) | The car's next connection |
+| `queue` | 180 frames may wait instead of 60 | The car's next connection |
+| `touch` | A finger movement goes out when it happens, not at the next screen refresh | The car's next connection |
+| `outage` | The page keeps its connection through an outage and reconnects sooner | The car's next connection |
+| `heartbeat` | A packet of one byte from the page every 50 ms, in every other minute | The car's next connection |
+| `hint` | Android's performance hint for the video threads: `on` or `efficient`. Only from the Mac | At once |
+
+`all-on` and `all-off` compare everything together. A flag may stay on by default only after it helped here, on the phone.
+Without a flag, because they only save work or fix a fault: fewer copies in the video path, the drive log in batches, one
+network thread instead of two, and one start of Android Auto with the page's own picture.
+
+Without the phone, on this Mac: `python3 tools/perf/e2e.py compare 5210d32 HEAD@ HEAD@net` (0.4.1, all off, only `net`).
 
 ## Quick ACKs: what each result means
 

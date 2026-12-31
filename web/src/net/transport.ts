@@ -18,9 +18,18 @@ import {
   type TouchPointer,
   type VideoPacket
 } from "../protocol/wire.ts";
-import { LinkWatch, TransportChooser } from "./fallback.ts";
+import { DEAD_MS, LinkWatch, STALL_MS, TCP_STALL_MS, TransportChooser } from "./fallback.ts";
 import { Heartbeat, HEARTBEAT_MS, isHeartbeatOn } from "./heartbeat.ts";
-import { fetchCodeAccepted, waitForPhone, webSocketAuthToken, webSocketUrl, type TransportMode } from "./mode.ts";
+import {
+  fetchCodeAccepted,
+  fetchPhoneSetup,
+  NO_FLAGS,
+  waitForPhone,
+  webSocketAuthToken,
+  webSocketUrl,
+  type PageFlag,
+  type TransportMode
+} from "./mode.ts";
 import { buildWebTransportUrl } from "./storage.ts";
 
 export type TransportState =
@@ -67,12 +76,16 @@ export interface TransportCallbacks {
 
 /** The first new attempt starts at once. The later ones find a phone that comes back within a second. */
 const RECONNECT_DELAYS_MS = [0, 500, 500, 1000] as const;
+/** Without the `outage` flag. */
+const OLD_RECONNECT_DELAYS_MS = [1000, 1500, 2500, 4000, 5000] as const;
 /** The phone is probably off or away, so ask less often. */
 const RECONNECT_SLOWLY_AFTER = 60;
 const RECONNECT_SLOWLY_MS = 5000;
 const PING_INTERVAL_MS = 2000;
 /** Also the time between two pings while nothing arrives. */
 const WATCH_INTERVAL_MS = 250;
+/** Without the `outage` flag. */
+const OLD_WATCH_INTERVAL_MS = 1000;
 const CONNECT_TIMEOUT_MS = 8000;
 /** For a new connection right after the phone answered over TCP: UDP that works needs only two round trips. */
 const RECOVERY_TIMEOUT_MS = 2500;
@@ -99,6 +112,8 @@ export class TesmapsTransport {
   private linkWatch: LinkWatch | null = null;
   private watchTimer: number | null = null;
   private isAskingPhone = false;
+  /** What the phone has turned on. Kept while it does not answer. */
+  private flags: ReadonlySet<PageFlag> = NO_FLAGS;
   private heartbeat: Heartbeat | null = null;
   private controlWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private generation = 0;
@@ -133,6 +148,10 @@ export class TesmapsTransport {
 
   isConnected(): boolean {
     return this.status.state === "connected" && (this.controlWriter !== null || this.socket !== null);
+  }
+
+  hasFlag(flag: PageFlag): boolean {
+    return this.flags.has(flag);
   }
 
   /** Milliseconds between two heartbeats now, or 0. For the telemetry. */
@@ -173,7 +192,7 @@ export class TesmapsTransport {
 
   /** Trigger immediate retry if currently waiting on reconnect timer (e.g., on visibility/online). */
   nudgeReconnect(): void {
-    if (this.isConnected()) this.sendPing();
+    if (this.hasFlag("outage") && this.isConnected()) this.sendPing();
     if (this.autoReconnect && this.status.state === "reconnecting" && this.config) {
       this.clearReconnectTimer();
       void this.openConnection();
@@ -225,9 +244,10 @@ export class TesmapsTransport {
     }
 
     // Asked before every attempt, so a switch in the phone app also reaches a client that lost its link.
-    const setup = await waitForPhone(ASK_PHONE_MS);
+    const setup = await (this.hasFlag("outage") ? waitForPhone(ASK_PHONE_MS) : fetchPhoneSetup());
     if (gen !== this.generation) return;
-    const isBlind = this.reconnectAttempt % BLIND_ATTEMPT_EVERY === 0;
+    if (setup) this.flags = setup.flags;
+    const isBlind = !this.hasFlag("outage") || this.reconnectAttempt % BLIND_ATTEMPT_EVERY === 0;
     if (!setup && this.chooser.phoneServesPage && this.reconnectAttempt > 0 && !isBlind) {
       this.handleSessionEnded(gen, "The phone does not answer");
       return;
@@ -247,7 +267,7 @@ export class TesmapsTransport {
 
   private startConnectTimer(gen: number): void {
     this.clearConnectTimer();
-    const isRecovery = this.reconnectAttempt > 0 && this.status.phoneAnswered;
+    const isRecovery = this.hasFlag("outage") && this.reconnectAttempt > 0 && this.status.phoneAnswered;
     this.connectTimer = window.setTimeout(
       () => this.handleConnectFailed(gen, "Connection timed out"),
       isRecovery ? RECOVERY_TIMEOUT_MS : CONNECT_TIMEOUT_MS
@@ -399,7 +419,7 @@ export class TesmapsTransport {
 
       this.startPingLoop(gen);
       this.startLinkWatch(gen);
-      this.heartbeat = Heartbeat.start(wt.datagrams);
+      if (this.hasFlag("heartbeat")) this.heartbeat = Heartbeat.start(wt.datagrams);
       this.callbacks.onConnected();
 
       void this.readControlStream(gen, bidi.readable);
@@ -589,18 +609,20 @@ export class TesmapsTransport {
   }
 
   private startLinkWatch(gen: number): void {
-    const watch = new LinkWatch(performance.now());
+    const isPatient = this.hasFlag("outage");
+    const watch = new LinkWatch(performance.now(), isPatient ? DEAD_MS : this.mode === "wt" ? STALL_MS : TCP_STALL_MS);
     this.linkWatch = watch;
     this.watchTimer = window.setInterval(() => {
       if (gen !== this.generation) return;
       const now = performance.now();
       const stall = watch.check(now);
       if (stall) return this.handleStall(gen, stall);
+      if (!isPatient) return;
       // The answer to one of these brings the stream back as soon as the radio is back: the phone sees that packets
       // arrive again, and need not wait for its own next attempt.
       if (watch.isQuiet(now)) this.sendPing();
       if (watch.isSilent(now)) void this.askPhone(watch);
-    }, WATCH_INTERVAL_MS);
+    }, isPatient ? WATCH_INTERVAL_MS : OLD_WATCH_INTERVAL_MS);
   }
 
   private async askPhone(watch: LinkWatch): Promise<void> {
@@ -612,7 +634,7 @@ export class TesmapsTransport {
   }
 
   private handleStall(gen: number, reason: string): void {
-    if (this.mode === "wt" && reason !== "went silent") return this.handleConnectFailed(gen, reason);
+    if (this.mode === "wt" && (reason !== "went silent" || !this.hasFlag("outage"))) return this.handleConnectFailed(gen, reason);
     // The phone is there, so a new connection works at once, while this one would still wait for its next attempt.
     this.chooser.onSilent(this.mode, reason, performance.now());
     this.handleSessionEnded(gen, reason);
@@ -622,7 +644,7 @@ export class TesmapsTransport {
   private handleConnectFailed(gen: number, reason: string): void {
     if (gen !== this.generation) return;
     // Without an answer from the phone, a failed attempt says nothing about the transport.
-    const isOutage = this.chooser.phoneServesPage && this.status.state !== "connected" && !this.status.phoneAnswered;
+    const isOutage = this.hasFlag("outage") && this.chooser.phoneServesPage && this.status.state !== "connected" && !this.status.phoneAnswered;
     const leavesUdp = !isOutage && this.chooser.onFailed(this.mode, reason) && this.mode === "wt";
     this.handleSessionEnded(gen, reason, leavesUdp ? 0 : undefined);
     void this.checkCode();
@@ -663,8 +685,9 @@ export class TesmapsTransport {
     }
 
     this.reconnectAttempt += 1;
-    const delayIdx = Math.min(this.reconnectAttempt - 1, RECONNECT_DELAYS_MS.length - 1);
-    const usualMs = this.reconnectAttempt > RECONNECT_SLOWLY_AFTER ? RECONNECT_SLOWLY_MS : RECONNECT_DELAYS_MS[delayIdx]!;
+    const delays = this.hasFlag("outage") ? RECONNECT_DELAYS_MS : OLD_RECONNECT_DELAYS_MS;
+    const delayIdx = Math.min(this.reconnectAttempt - 1, delays.length - 1);
+    const usualMs = this.reconnectAttempt > RECONNECT_SLOWLY_AFTER ? RECONNECT_SLOWLY_MS : delays[delayIdx]!;
     const delayMs = retryMs ?? usualMs;
 
     this.emitStatus({

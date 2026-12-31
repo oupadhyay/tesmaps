@@ -28,10 +28,12 @@ class FakeSocket {
 
 describe("TesmapsTransport over TCP", () => {
   let phoneThere = true;
+  let flags: string[] = [];
 
   beforeEach(() => {
     vi.useFakeTimers();
     phoneThere = true;
+    flags = ["outage"];
     FakeSocket.all = [];
     FakeSocket.answers = true;
     vi.stubGlobal("window", globalThis);
@@ -39,7 +41,7 @@ describe("TesmapsTransport over TCP", () => {
     vi.stubGlobal("WebSocket", FakeSocket);
     vi.stubGlobal("fetch", (url: string) =>
       phoneThere
-        ? Promise.resolve({ ok: true, json: () => Promise.resolve(url.includes("code") ? { ok: true } : { transport: "ws" }) })
+        ? Promise.resolve({ ok: true, json: () => Promise.resolve(url.includes("code") ? { ok: true } : { transport: "ws", flags }) })
         : new Promise(() => {})
     );
   });
@@ -82,6 +84,26 @@ describe("TesmapsTransport over TCP", () => {
     phoneThere = true;
     await vi.advanceTimersByTimeAsync(1400);
     expect(FakeSocket.all).toHaveLength(2);
+  });
+
+  it.each([
+    { flag: "outage", atOnce: 2 },
+    { flag: "touch", atOnce: 1 }
+  ])("with only '$flag' on, $atOnce connections 2.4 s after the phone is back", async ({ flag, atOnce }) => {
+    flags = [flag];
+    const transport = connect();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(transport.hasFlag("outage")).toBe(flag === "outage");
+    FakeSocket.answers = false;
+    phoneThere = false;
+    await vi.advanceTimersByTimeAsync(3000);
+    phoneThere = true;
+    await vi.advanceTimersByTimeAsync(2400);
+    expect(FakeSocket.all).toHaveLength(atOnce);
+
+    // Without the flag it waits for 8 s of silence and then another second, as 0.4.1 did.
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(FakeSocket.all.length).toBeGreaterThanOrEqual(2);
   });
 
   it("does not come back after another page took the stream", async () => {

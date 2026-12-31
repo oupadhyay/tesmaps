@@ -106,24 +106,14 @@ class PairingStore(context: Context) {
         prefs.edit().putString(KEY_VIDEO_SOURCE, source.id).apply()
     }
 
-    fun getTuning(): Tuning = Tuning().with(
-        flow = prefs.getString(KEY_FLOW_CONTROL, null),
-        cap = prefs.getString(KEY_HEAT_CAP, null),
-        hint = prefs.getString(KEY_PERFORMANCE_HINT, null),
-        fps = prefs.getInt(KEY_FPS_LIMIT, 0),
-        quickack = prefs.getString(KEY_QUICK_ACK, null),
-    )
+    fun getTuning(): Tuning = Tuning().with { prefs.getString(KEY_TUNING + it, null) }
 
     /** Stores only what differs from the default, so that a better default in a later version takes effect. */
     fun setTuning(tuning: Tuning) {
-        val default = Tuning()
-        prefs.edit()
-            .putString(KEY_FLOW_CONTROL, (if (tuning.flowControl) "on" else "off").takeIf { tuning.flowControl != default.flowControl })
-            .putString(KEY_HEAT_CAP, (if (tuning.heatCap) "on" else "off").takeIf { tuning.heatCap != default.heatCap })
-            .putString(KEY_PERFORMANCE_HINT, tuning.performanceHint.id.takeIf { tuning.performanceHint != default.performanceHint })
-            .putInt(KEY_FPS_LIMIT, tuning.fpsLimit)
-            .putString(KEY_QUICK_ACK, (if (tuning.quickAck) "on" else "off").takeIf { tuning.quickAck != default.quickAck })
-            .apply()
+        val default = Tuning().settings()
+        val edit = prefs.edit()
+        for ((name, value) in tuning.settings()) edit.putString(KEY_TUNING + name, value.takeIf { it != default[name] })
+        edit.apply()
     }
 
     fun getHfpPaddingMs(): Int =
@@ -147,11 +137,8 @@ class PairingStore(context: Context) {
         private const val KEY_VIDEO_PRESET_CHOSEN = "video_preset_chosen_here"
         private const val KEY_TRANSPORT = "transport"
         private const val KEY_VIDEO_SOURCE = "video_source"
-        private const val KEY_FLOW_CONTROL = "flow_control"
-        private const val KEY_HEAT_CAP = "heat_cap"
-        private const val KEY_PERFORMANCE_HINT = "performance_hint"
-        private const val KEY_FPS_LIMIT = "fps_limit"
-        private const val KEY_QUICK_ACK = "quick_ack"
+        /** With the setting's name behind it. 0.5.0 used other names, so what was stored there no longer counts. */
+        private const val KEY_TUNING = "tuning_"
         private const val KEY_HFP_PADDING_MS = "hfp_padding_ms"
     }
 }

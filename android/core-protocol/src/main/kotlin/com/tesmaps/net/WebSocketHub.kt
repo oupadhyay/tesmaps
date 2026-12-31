@@ -34,6 +34,8 @@ interface ClientCallback {
 class WebSocketHub(
     private val callback: ClientCallback,
     private val log: (String) -> Unit = {},
+    /** Frames that may wait for the car. Asked for each new connection. */
+    private val videoCapacity: () -> Int = { LONG_VIDEO_QUEUE },
     private val token: () -> String?,
 ) {
     private val lock = Any()
@@ -113,7 +115,7 @@ class WebSocketHub(
         private val monitor = Object()
         private val control = ArrayDeque<ByteArray>()
         private val audio = ArrayDeque<ByteArray>()
-        private val video = VideoBacklog(VIDEO_CAPACITY)
+        private val video = VideoBacklog(videoCapacity())
         private var closed = false
         private var replaced = false
         private val writeBuffer = ByteArray(WRITE_BUFFER_BYTES)
@@ -266,7 +268,9 @@ class WebSocketHub(
         const val CLOSE_REPLACED = 4001
         private const val CLOSE_TIMEOUT_MS = 1_000L
         /** Three seconds at 60 fps. Must match `VIDEO_QUEUE_CAPACITY` in the native library, which explains it. */
-        private const val VIDEO_CAPACITY = 180
+        const val LONG_VIDEO_QUEUE = 180
+        /** Must match `SHORT_VIDEO_QUEUE_CAPACITY` in the native library. */
+        const val SHORT_VIDEO_QUEUE = 60
         private const val AUDIO_CAPACITY = 32
         private const val CONTROL_CAPACITY = 64
         private const val MAX_MESSAGE_BYTES = 1L shl 20

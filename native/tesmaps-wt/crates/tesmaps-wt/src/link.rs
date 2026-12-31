@@ -30,13 +30,15 @@ const PAUSE: Duration = Duration::from_millis(20);
 /// the whole internet would cost a second when the car connects.
 const INITIAL_RTT: Duration = Duration::from_millis(100);
 
-pub(crate) fn transport_config() -> TransportConfig {
+/// `tuned`: with everything in this file. Otherwise QUIC's usual rules, as in 0.4.1.
+pub(crate) fn transport_config(tuned: bool) -> TransportConfig {
     let mut config = TransportConfig::default();
     config
         .keep_alive_interval(Some(Duration::from_secs(5)))
-        .max_idle_timeout(Some(IdleTimeout::try_from(Duration::from_secs(20)).expect("20 s is a valid timeout")))
-        .initial_rtt(INITIAL_RTT)
-        .congestion_controller_factory(Arc::new(HotspotConfig));
+        .max_idle_timeout(Some(IdleTimeout::try_from(Duration::from_secs(20)).expect("20 s is a valid timeout")));
+    if tuned {
+        config.initial_rtt(INITIAL_RTT).congestion_controller_factory(Arc::new(HotspotConfig));
+    }
     config
 }
 
@@ -53,6 +55,7 @@ fn probe_interval(silence: Duration) -> Duration {
 /// What the congestion controller of a connection knows and the video needs.
 pub(crate) struct LinkState {
     video_limit: AtomicU64,
+    has_probes: bool,
     start: Instant,
     /// The last acknowledgement, in us after `start`.
     heard_us: AtomicU64,
@@ -62,12 +65,17 @@ impl LinkState {
     pub(crate) fn of(connection: &Connection) -> Arc<Self> {
         match connection.congestion_state().into_any().downcast::<Hotspot>() {
             Ok(controller) => controller.state,
-            Err(_) => Arc::new(Self::new(Instant::now())),
+            // QUIC's own controller. It limits the video by itself, and nothing tells the probes what was heard.
+            Err(_) => Arc::new(Self { video_limit: AtomicU64::new(u64::MAX), has_probes: false, ..Self::new(Instant::now()) }),
         }
     }
 
     fn new(start: Instant) -> Self {
-        Self { video_limit: AtomicU64::new(MAX_VIDEO), start, heard_us: AtomicU64::new(0) }
+        Self { video_limit: AtomicU64::new(MAX_VIDEO), has_probes: true, start, heard_us: AtomicU64::new(0) }
+    }
+
+    pub(crate) fn has_probes(&self) -> bool {
+        self.has_probes
     }
 
     /// Bytes of video that may be with QUIC at the same time.
