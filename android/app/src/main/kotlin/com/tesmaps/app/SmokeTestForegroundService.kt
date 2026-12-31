@@ -68,22 +68,33 @@ class SmokeTestForegroundService : Service() {
     private val clientConnected = AtomicBoolean(false)
     private val serverRunning = AtomicBoolean(false)
     // The server that the current client connected through; it can differ from the selected mode during a switch.
-    private val activeLink = AtomicReference<TransportMode?>(null)
+    private val activeLink = ActiveLink { credits }
     private val lastDropIdrMs = AtomicLong(0L)
     /** Sequence number of the last frame accepted for the current client, or -1. */
     private val lastSentVideoSeq = AtomicInteger(-1)
     /** The send queue refused a frame and waits for a keyframe. */
     @Volatile
     private var sendQueueBroken = false
-    private val webSockets = WebSocketHub(
-        callback = LinkCallback(TransportMode.WEBSOCKET),
-        log = { Log.d(TAG, it) },
-    ) { WebSocketHub.authToken(activePairingCode) }
-    private val webServer = LocalWebServer(log = { Log.d(TAG, it) }, webSockets = webSockets) { path ->
-        if (path == TransportMode.CONFIG_PATH) {
-            TesmapsRuntime.store(this).getTransportMode().configJson(pageBuild)
-        } else {
-            webAsset(path)
+    private val wsCallback by lazy { LinkCallback(TransportMode.WEBSOCKET) }
+    private val webSockets by lazy {
+        WebSocketHub(
+            callback = wsCallback,
+            log = { Log.d(TAG, it) },
+            videoCapacity = {
+                if (Flag.LONG_QUEUE in TesmapsRuntime.tuning.value) WebSocketHub.LONG_VIDEO_QUEUE
+                else WebSocketHub.SHORT_VIDEO_QUEUE
+            },
+            onVideoDelivered = wsCallback::onVideoDelivered,
+        ) { WebSocketHub.authToken(activePairingCode) }
+    }
+    private val webServer by lazy {
+        LocalWebServer(log = { Log.d(TAG, it) }, webSockets = webSockets) { path ->
+            if (path == TransportMode.CONFIG_PATH) {
+                TesmapsRuntime.store(this).getTransportMode()
+                    .configJson(pageBuild, TesmapsRuntime.tuning.value.pageFlags)
+            } else {
+                webAsset(path)
+            }
         }
     }
 
@@ -131,6 +142,11 @@ class SmokeTestForegroundService : Service() {
     private var nightMode = true
 
     private lateinit var videoBoost: VideoBoost
+    private val credits by lazy {
+        VideoCredits({ Flag.FLOW in TesmapsRuntime.tuning.value }, telemetry.counters.videoDelivery)
+    }
+    @Volatile
+    private var heatRule = HeatRule()
     private val thermalGovernor = ThermalGovernor(
         initialPreset = VideoPreset.DEFAULT,
         clockMs = SystemClock::elapsedRealtime,
@@ -148,22 +164,23 @@ class SmokeTestForegroundService : Service() {
     }
 
     private val carWaitJob = AtomicReference<Job?>(null)
+    private var heatJob: Job? = null
     private var thermalTickJob: Job? = null
     private var webAudioJob: Job? = null
     private var hfpJob: Job? = null
     private var micJob: Job? = null
     private var isInForeground: Boolean = false
 
-    private inner class LinkCallback(private val link: TransportMode) : WebTransportBridge.NativeCallback {
-        override fun onClientConnected(remoteAddr: String) {
-            Log.i(TAG, "Tesla client connected over ${link.id}: $remoteAddr")
-            activeLink.set(link)
+    private inner class LinkCallback(private val link: TransportMode) :
+        LinkListener(link, activeLink, log = { Log.i(TAG, it) }) {
+        override fun onCarConnected(remoteAddr: String) {
             lastSentVideoSeq.set(-1)
             sendQueueBroken = false
             clientConnected.set(true)
             carWaitJob.getAndSet(null)?.cancel()
             telemetry.counters.clientConnected.set(1L)
             telemetry.counters.link.set(link.linkName)
+            telemetry.counters.videoInFlight.set(0L)
             telemetry.recordEvent("client_connected", link.linkName)
 
             TesmapsRuntime.updateState {
@@ -206,13 +223,11 @@ class SmokeTestForegroundService : Service() {
             startStreamForCar()
         }
 
-        override fun onClientDisconnected(reason: String) {
-            Log.i(TAG, "Tesla client disconnected from ${link.id}: $reason")
-            // After a transport switch, the old link times out while the new one is already streaming.
-            if (!activeLink.compareAndSet(link, null)) return
+        override fun onCarGone(reason: String) {
             clientConnected.set(false)
             telemetry.counters.clientConnected.set(0L)
             telemetry.counters.link.set(null)
+            telemetry.counters.videoInFlight.set(0L)
             telemetry.recordEvent("client_disconnected", "${link.linkName} $reason")
 
             TesmapsRuntime.updateState {
@@ -229,6 +244,10 @@ class SmokeTestForegroundService : Service() {
             }
         }
 
+        override fun onDeliveryUpdated() {
+            telemetry.counters.videoInFlight.set(credits.inFlight.toLong())
+        }
+
         override fun onControlMessage(jsonUtf8: ByteArray) {
             telemetry.counters.controlMessagesReceived.incrementAndGet()
             val msg = try {
@@ -241,6 +260,12 @@ class SmokeTestForegroundService : Service() {
 
             when (msg) {
                 is WireFormat.ControlMessage.Ping -> {
+                    val stalled = activeLink.onCarAlive(link)
+                    telemetry.counters.videoInFlight.set(credits.inFlight.toLong())
+                    if (stalled && Flag.FLOW in TesmapsRuntime.tuning.value) {
+                        telemetry.counters.flowStalls.incrementAndGet()
+                        telemetry.recordEvent("flow_control", "stalled: no delivery report for ${VideoCredits.STALL_MS} ms")
+                    }
                     sendControlMessage(
                         WireFormat.ControlMessage.Pong(
                             ts = msg.ts,
@@ -428,7 +453,14 @@ class SmokeTestForegroundService : Service() {
         telemetry.counters.videoHeight.set(activeVideoPreset.height.toLong())
         telemetry.counters.videoTargetFps.set(activeVideoPreset.fps.toLong())
         telemetry.counters.thermalStatus.set(thermalStatus.toLong())
+        val initialTuning = TesmapsRuntime.tuning.value
+        telemetry.counters.flowControl.set(if (Flag.FLOW in initialTuning) 1L else 0L)
         telemetry.start()
+        telemetry.recordEvent("tuning", initialTuning.toString())
+        heatRule = HeatRule()
+        applyMaxFps(initialTuning)
+        heatJob?.cancel()
+        heatJob = serviceScope.launch { watchHeat() }
         synchronized(encoderLock) {
             thermalGovernor.reset(activeVideoPreset)
         }
@@ -486,6 +518,8 @@ class SmokeTestForegroundService : Service() {
             if (!serverRunning.get()) return@launch
 
             startWebClientServer()
+            // Apply current QUIC flags before start; the collector may not have run yet.
+            wtBridge.setOptions(TesmapsRuntime.tuning.value.toNetworkOptions())
             val handle = wtBridge.start(
                 bindIp = WT_BIND_IP,
                 port = WT_PORT,
@@ -552,10 +586,12 @@ class SmokeTestForegroundService : Service() {
         serverRunning.set(false)
         clientConnected.set(false)
         carWaitJob.getAndSet(null)?.cancel()
+        heatJob?.cancel()
+        heatJob = null
         thermalTickJob?.cancel()
         thermalTickJob = null
         webServer.stop()
-        activeLink.set(null)
+        activeLink.clear()
 
         webAudioJob?.cancel()
         hfpJob?.cancel()
@@ -564,6 +600,8 @@ class SmokeTestForegroundService : Service() {
         hfpScoManager.stopAndRelease()
 
         stopVideoEncoder()
+        credits.onLinkChanged()
+        telemetry.counters.videoInFlight.set(0L)
 
         val handle = wtHandle.getAndSet(0L)
         if (handle != 0L) {
@@ -667,7 +705,9 @@ class SmokeTestForegroundService : Service() {
         val source = when (kind) {
             VideoSourceKind.TEST_PATTERN -> SyntheticH264Encoder(
                 preset = preset,
-                onEncodedWireFrame = ::onEncodedFrame,
+                onEncodedWireFrame = { frame, isKeyframe ->
+                    onEncodedFrameSlice(frame, 0, frame.size, isKeyframe, SYNTHETIC_PRODUCER)
+                },
                 onError = { msg ->
                     telemetry.recordEvent("encoder_error", msg)
                     TesmapsRuntime.updateState { it.copy(videoStage = StageHealth.ERROR, statusDetail = msg) }
@@ -677,17 +717,18 @@ class SmokeTestForegroundService : Service() {
                 identityDir = TesmapsRuntime.headUnitIdentityDir(this),
                 config = config,
                 microphone = PhoneMicrophone(this) { event, detail -> telemetry.recordEvent(event, detail) },
-                onEncodedWireFrame = ::onEncodedFrame,
                 onStatus = { msg, health ->
                     telemetry.recordEvent("android_auto", msg)
                     TesmapsRuntime.updateState { it.copy(videoStage = health, statusDetail = msg) }
                 },
                 onTouchSent = telemetry.counters.touchDelays::add,
                 night = nightMode,
+                tuning = { TesmapsRuntime.tuning.value },
                 onEncodedWireFrameSlice = ::onEncodedFrameSlice,
             )
         }
         encoder = source
+        source.setMaxFps(TesmapsRuntime.tuning.value.maxFps(heatRule.fps))
         if (!source.start()) {
             encoder = null
         } else if (kind == VideoSourceKind.TEST_PATTERN) {
@@ -695,17 +736,51 @@ class SmokeTestForegroundService : Service() {
         }
     }
 
-    private fun onEncodedFrame(wireFrame: ByteArray, isKeyframe: Boolean) =
-        onEncodedFrameSlice(wireFrame, 0, wireFrame.size, isKeyframe)
+    /** Reads thermal headroom while a car is connected, logs [HeatRule], and enforces only when `heatCap` is on. */
+    private suspend fun watchHeat() {
+        val power = getSystemService(PowerManager::class.java)
+        while (serverRunning.get()) {
+            if (clientConnected.get()) {
+                val headroom = runCatching { power.getThermalHeadroom(0) }.getOrDefault(Float.NaN)
+                telemetry.counters.thermalHeadroom.set(headroom)
+                val rule = heatRule
+                val before = rule.fps
+                val asked = rule.update(SystemClock.elapsedRealtime(), thermalStatus, headroom)
+                telemetry.counters.heatRuleFps.set(asked.toLong())
+                if (asked != before) {
+                    val used = if (TesmapsRuntime.tuning.value.heatCap) "used" else "only watched"
+                    telemetry.recordEvent("heat_rule", "$asked fps at level $thermalStatus, headroom $headroom, $used")
+                    applyMaxFps(TesmapsRuntime.tuning.value)
+                }
+            }
+            delay(HeatRule.INTERVAL_MS)
+        }
+    }
 
-    private fun onEncodedFrameSlice(buffer: ByteArray, offset: Int, length: Int, isKeyframe: Boolean) {
+    private fun applyMaxFps(tuning: Tuning) {
+        val fps = tuning.maxFps(heatRule.fps)
+        telemetry.counters.maxFps.set(fps.toLong())
+        encoder?.setMaxFps(fps)
+    }
+
+    private fun onEncodedFrameSlice(
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+        isKeyframe: Boolean,
+        producer: VideoProducer,
+    ) {
         telemetry.counters.videoFramesEncoded.incrementAndGet()
-        if (!clientConnected.get()) return
+        if (!clientConnected.get()) {
+            producer.onVideoDelivered(1)
+            return
+        }
         telemetry.counters.frameGaps.mark()
-        videoBoost.onFrame(allowed = VideoBoost.isAllowed(thermalStatus))
-        if (sendVideoSlice(buffer, offset, length, isKeyframe)) {
+        videoBoost.onFrame(TesmapsRuntime.tuning.value.performanceHint, thermalStatus)
+        if (activeLink.send(producer) { link -> sendVideoSlice(link, buffer, offset, length, isKeyframe) }) {
             lastSentVideoSeq.set(WireFormat.videoSeq(buffer, offset))
             sendQueueBroken = false
+            telemetry.counters.videoInFlight.set(credits.inFlight.toLong())
             telemetry.counters.videoFramesSent.incrementAndGet()
             telemetry.counters.videoBytesSent.addAndGet(length.toLong())
             if (isKeyframe) telemetry.counters.videoKeyframesSent.incrementAndGet()
@@ -728,13 +803,18 @@ class SmokeTestForegroundService : Service() {
         }
     }
 
-    private fun sendVideoSlice(buffer: ByteArray, offset: Int, length: Int, isKeyframe: Boolean): Boolean = when (activeLink.get()) {
+    private fun sendVideoSlice(
+        link: TransportMode,
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+        isKeyframe: Boolean,
+    ): Boolean = when (link) {
         TransportMode.WEBSOCKET -> webSockets.sendVideoSlice(buffer, offset, length, isKeyframe)
         TransportMode.WEBTRANSPORT -> wtBridge.sendVideoSlice(wtHandle.get(), buffer, offset, length, isKeyframe)
-        null -> false
     }
 
-    private fun sendAudio(frame: ByteArray): Boolean = when (activeLink.get()) {
+    private fun sendAudio(frame: ByteArray): Boolean = when (activeLink.mode) {
         TransportMode.WEBSOCKET -> webSockets.sendAudio(frame)
         TransportMode.WEBTRANSPORT -> wtBridge.sendAudio(wtHandle.get(), frame)
         null -> false
@@ -744,14 +824,17 @@ class SmokeTestForegroundService : Service() {
     private fun requestIdrAfterDrop() {
         val now = SystemClock.elapsedRealtime()
         val last = lastDropIdrMs.get()
-        if (now - last >= DROP_IDR_INTERVAL_MS && lastDropIdrMs.compareAndSet(last, now)) encoder?.requestIdr()
+        if (now - last >= DROP_IDR_INTERVAL_MS && lastDropIdrMs.compareAndSet(last, now)) {
+            telemetry.counters.videoRestarts.incrementAndGet()
+            encoder?.requestIdr()
+        }
     }
 
     /** Tells a connected client to reconnect. A client that lost its link reads the new mode on its next retry. */
     private fun switchTransport() {
         val mode = TesmapsRuntime.store(this).getTransportMode()
         telemetry.recordEvent("transport_selected", mode.id)
-        if (activeLink.get() != mode) {
+        if (activeLink.mode != mode) {
             sendControlMessage(
                 WireFormat.ControlMessage.Config(width = null, height = null, fps = null, transport = mode.id)
             )
@@ -772,12 +855,13 @@ class SmokeTestForegroundService : Service() {
         videoBoost.stop()
     }
 
-    /** Evaluates thermal status and applies any preset transition atomically under [encoderLock]. */
+    /** Evaluates thermal status and applies any preset transition atomically under [encoderLock] when [Flag.THERMAL_GOV] is on. */
     private fun evaluateThermalGovernor() {
+        if (!isThermalGovernorActive(TesmapsRuntime.tuning.value)) return
         if (!streamWanted()) return
         serviceScope.launch {
             synchronized(encoderLock) {
-                if (!streamWanted()) return@synchronized
+                if (!isThermalGovernorActive(TesmapsRuntime.tuning.value) || !streamWanted()) return@synchronized
                 val decision = thermalGovernor.evaluate(thermalStatus) ?: return@synchronized
                 telemetry.recordEvent(
                     "thermal_governor",
@@ -793,6 +877,30 @@ class SmokeTestForegroundService : Service() {
         }
     }
 
+    /** Resets governor timers on enable, or restores the user's target preset if turned off while stepped down. */
+    private fun onThermalGovernorFlagChanged(enabled: Boolean) {
+        serviceScope.launch {
+            synchronized(encoderLock) {
+                if (enabled) {
+                    thermalGovernor.reset(activeVideoPreset)
+                } else {
+                    val target = thermalGovernor.targetPreset
+                    val wasSteppedDown = thermalGovernor.isSteppedDown
+                    thermalGovernor.reset(target)
+                    if (wasSteppedDown && streamWanted() && target != activeVideoPreset) {
+                        telemetry.recordEvent("thermal_governor", "disabled restoring ${activeVideoPreset.id}->${target.id}")
+                        applyPictureSwitchLocked(
+                            preset = target,
+                            viewport = activeViewport,
+                            persistPreset = false,
+                            sendPresetToClient = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     /**
      * Handles an automatic browser `client_config` (connect, reconnect, or resize) atomically under
      * [encoderLock] without bumping a thermally throttled stream back up or overwriting `localStorage`.
@@ -804,7 +912,12 @@ class SmokeTestForegroundService : Service() {
     ) {
         serviceScope.launch {
             synchronized(encoderLock) {
-                val effectivePreset = thermalGovernor.onClientConfig(pagePreset)
+                val effectivePreset = if (isThermalGovernorActive(TesmapsRuntime.tuning.value)) {
+                    thermalGovernor.onClientConfig(pagePreset)
+                } else {
+                    thermalGovernor.reset(pagePreset)
+                    pagePreset
+                }
                 // Always persist the user's preferred ceiling, never a transient thermal step-down.
                 TesmapsRuntime.store(this@SmokeTestForegroundService).setVideoPreset(pagePreset)
                 applyPictureSwitchLocked(
@@ -1199,6 +1312,32 @@ class SmokeTestForegroundService : Service() {
         }
 
         serviceScope.launch {
+            var prevAapFlags = aapSessionInitFlags(TesmapsRuntime.tuning.value)
+            var prevThermalGov = isThermalGovernorActive(TesmapsRuntime.tuning.value)
+            TesmapsRuntime.tuning.collect { tuning ->
+                telemetry.counters.flowControl.set(if (Flag.FLOW in tuning) 1L else 0L)
+                wtBridge.setOptions(tuning.toNetworkOptions())
+                applyMaxFps(tuning)
+
+                val nextAapFlags = aapSessionInitFlags(tuning)
+                // Android Auto negotiates window, flow-control ACK mode, and TLS cipher at session init.
+                // Flag.QUICK_ACK takes effect immediately with zero restart.
+                if (nextAapFlags != prevAapFlags) {
+                    prevAapFlags = nextAapFlags
+                    if (TesmapsRuntime.store(this@SmokeTestForegroundService).getVideoSource() == VideoSourceKind.ANDROID_AUTO) {
+                        switchVideoSource()
+                    }
+                }
+
+                val nextThermalGov = isThermalGovernorActive(tuning)
+                if (nextThermalGov != prevThermalGov) {
+                    prevThermalGov = nextThermalGov
+                    onThermalGovernorFlagChanged(nextThermalGov)
+                }
+            }
+        }
+
+        serviceScope.launch {
             TesmapsRuntime.screenVisible.flatMapLatest { visible ->
                 if (visible) telemetry.latestSample.filterNotNull() else emptyFlow()
             }.collect { sample ->
@@ -1217,7 +1356,7 @@ class SmokeTestForegroundService : Service() {
     private fun sendControlMessage(message: WireFormat.ControlMessage) {
         if (!clientConnected.get()) return
         val bytes = WireFormat.encodeControlMessage(message)
-        val sent = when (activeLink.get()) {
+        val sent = when (activeLink.mode) {
             TransportMode.WEBSOCKET -> webSockets.sendControl(bytes)
             TransportMode.WEBTRANSPORT -> wtBridge.sendControl(wtHandle.get(), bytes)
             null -> false
@@ -1416,6 +1555,16 @@ class SmokeTestForegroundService : Service() {
         private const val THERMAL_TICK_INTERVAL_MS = 5_000L
         private const val WT_BIND_IP = "0.0.0.0"
         const val WT_PORT = 4433
+
+        /** The synthetic encoder keeps its own pace, even when the car stops reading. */
+        private val SYNTHETIC_PRODUCER = VideoProducer {}
+        /** AAP flags negotiated only at session init (toggling any of these restarts Android Auto). */
+        internal val AAP_SESSION_INIT_FLAGS: Set<Flag> = setOf(Flag.FLOW, Flag.AAP_WINDOW, Flag.AES128)
+
+        internal fun aapSessionInitFlags(tuning: Tuning): Set<Flag> =
+            tuning.flags.filterTo(mutableSetOf()) { it in AAP_SESSION_INIT_FLAGS }
+
+        internal fun isThermalGovernorActive(tuning: Tuning): Boolean = Flag.THERMAL_GOV in tuning
 
         const val ACTION_START = "com.tesmaps.app.action.START"
         const val ACTION_STOP = "com.tesmaps.app.action.STOP"

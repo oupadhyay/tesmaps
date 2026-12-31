@@ -28,6 +28,13 @@ interface ClientCallback {
 class WebSocketHub(
     private val callback: ClientCallback,
     private val log: (String) -> Unit = {},
+    /** Frames that may wait for the car. Asked for each new connection. Defaults to 60 (0.4.1). */
+    private val videoCapacity: () -> Int = { SHORT_VIDEO_QUEUE },
+    /**
+     * Called on a network thread when accepted video frames have left the phone or been evicted.
+     * Kept as a constructor callback so [ClientCallback] stays source-compatible with `core-net`.
+     */
+    private val onVideoDelivered: (Int) -> Unit = {},
     private val token: () -> String?,
 ) {
     private val lock = Any()
@@ -54,6 +61,8 @@ class WebSocketHub(
     /** Completes the upgrade on [socket] and serves it until it closes. [raw] is the TCP socket below TLS. */
     internal fun serve(raw: Socket, socket: Socket, input: InputStream, head: RequestHead) {
         raw.tcpNoDelay = true
+        // What the kernel holds counts as delivered, so keep the send buffer bounded to a few frames.
+        runCatching { raw.sendBufferSize = SEND_BUFFER_BYTES }
         runCatching { raw.trafficClass = DSCP_AF41 }
         val out = socket.getOutputStream()
         val key = head.headers["sec-websocket-key"]
@@ -128,18 +137,27 @@ class WebSocketHub(
     private class ControlItem(val opcode: Int, val payload: ByteArray)
 
     private inner class Session(private val raw: Socket, private val out: OutputStream) {
+        private val capacity = videoCapacity().coerceAtLeast(1)
+        private val maxPoolSlots = capacity + 4
+
         // Guarded by [monitor].
         private val monitor = Object()
         private val control = ArrayDeque<ControlItem>()
         private val audio = ArrayDeque<ByteArray>()
-        private val video = ArrayDeque<VideoSlot>(VIDEO_CAPACITY)
-        private val videoPool = ArrayDeque<VideoSlot>(VIDEO_CAPACITY + 4)
+        private val video = ArrayDeque<VideoSlot>(capacity)
+        private val videoPool = ArrayDeque<VideoSlot>(maxPoolSlots)
         private var waitingForKeyframe = false
         private var closed = false
         private var replaced = false
 
         // Writer-thread-only reusable single-write buffer for control, audio, and unpooled frames.
         private var txBuf = ByteArray(4096)
+
+        private fun reportDelivered(frames: Int) {
+            if (frames <= 0) return
+            // The frames of a replaced or closed client do not count for the new one.
+            if (active === this) onVideoDelivered(frames)
+        }
 
         fun offer(message: ByteArray, isAudio: Boolean): Boolean = synchronized(monitor) {
             if (isAudio) {
@@ -160,18 +178,25 @@ class WebSocketHub(
             true
         }
 
-        fun offerVideo(frame: ByteArray, isKeyframe: Boolean): Boolean = synchronized(monitor) {
-            if (closed) return false
-            if (isKeyframe) {
-                if (video.size >= VIDEO_CAPACITY || waitingForKeyframe) clearVideoLocked()
-                waitingForKeyframe = false
-            } else if (waitingForKeyframe || video.size >= VIDEO_CAPACITY) {
-                waitingForKeyframe = true
-                return false
+        fun offerVideo(frame: ByteArray, isKeyframe: Boolean): Boolean {
+            val evicted: Int
+            synchronized(monitor) {
+                if (closed) return false
+                evicted = if (isKeyframe) {
+                    val cleared = if (video.size >= capacity || waitingForKeyframe) clearVideoLocked() else 0
+                    waitingForKeyframe = false
+                    cleared
+                } else if (waitingForKeyframe || video.size >= capacity) {
+                    waitingForKeyframe = true
+                    return false
+                } else {
+                    0
+                }
+                video.add(VideoSlot(frame, frame.size, pooled = false))
+                monitor.notifyAll()
             }
-            video.add(VideoSlot(frame, frame.size, pooled = false))
-            monitor.notifyAll()
-            true
+            if (evicted > 0) reportDelivered(evicted)
+            return true
         }
 
         fun offerVideoSlice(buffer: ByteArray, offset: Int, length: Int, isKeyframe: Boolean): Boolean {
@@ -179,7 +204,7 @@ class WebSocketHub(
             // 1. Check capacity & grab a pooled slot under lock (O(1), no copy while holding lock).
             val recycled: VideoSlot? = synchronized(monitor) {
                 if (closed) return false
-                if (!isKeyframe && (waitingForKeyframe || video.size >= VIDEO_CAPACITY)) {
+                if (!isKeyframe && (waitingForKeyframe || video.size >= capacity)) {
                     waitingForKeyframe = true
                     return false
                 }
@@ -203,35 +228,43 @@ class WebSocketHub(
             }
 
             // 3. Enqueue under lock; recycle immediately if state changed during copy.
+            val evicted: Int
             synchronized(monitor) {
                 if (closed) {
                     recycleSlotLocked(slot)
                     return false
                 }
-                if (isKeyframe) {
-                    if (video.size >= VIDEO_CAPACITY || waitingForKeyframe) clearVideoLocked()
+                evicted = if (isKeyframe) {
+                    val cleared = if (video.size >= capacity || waitingForKeyframe) clearVideoLocked() else 0
                     waitingForKeyframe = false
-                } else if (waitingForKeyframe || video.size >= VIDEO_CAPACITY) {
+                    cleared
+                } else if (waitingForKeyframe || video.size >= capacity) {
                     waitingForKeyframe = true
                     recycleSlotLocked(slot)
                     return false
+                } else {
+                    0
                 }
                 video.add(slot)
                 monitor.notifyAll()
-                return true
             }
+            if (evicted > 0) reportDelivered(evicted)
+            return true
         }
 
-        private fun clearVideoLocked() {
+        private fun clearVideoLocked(): Int {
+            var evicted = 0
             while (true) {
                 val dropped = video.poll() ?: break
                 recycleSlotLocked(dropped)
+                evicted++
             }
+            return evicted
         }
 
         private fun recycleSlotLocked(slot: VideoSlot) {
             if (!slot.pooled) return
-            if (videoPool.size < MAX_POOL_SLOTS && slot.buf.size <= MAX_POOLED_BUFFER_BYTES) {
+            if (videoPool.size < maxPoolSlots && slot.buf.size <= MAX_POOLED_BUFFER_BYTES) {
                 slot.length = 0
                 videoPool.add(slot)
             }
@@ -301,6 +334,7 @@ class WebSocketHub(
                         } else {
                             writeCopiedFrame(OP_BINARY, slot.buf)
                         }
+                        reportDelivered(1)
                     } else {
                         break
                     }
@@ -437,9 +471,11 @@ class WebSocketHub(
         /** Must match `WS_CLOSE_REPLACED` in the web client. */
         const val CLOSE_REPLACED = 4001
         private const val CLOSE_TIMEOUT_MS = 1_000L
-        /** One second at 60 fps. Must match `VIDEO_QUEUE_CAPACITY` in the native library, which explains it. */
-        private const val VIDEO_CAPACITY = 60
-        private const val MAX_POOL_SLOTS = VIDEO_CAPACITY + 4
+        /** One second at 60 fps (0.4.1 default). Must match `SHORT_VIDEO_QUEUE_CAPACITY` in native. */
+        const val SHORT_VIDEO_QUEUE = 60
+        /** Three seconds at 60 fps (`Flag.LONG_QUEUE`). Must match `LONG_VIDEO_QUEUE_CAPACITY` in native. */
+        const val LONG_VIDEO_QUEUE = 180
+        private const val SEND_BUFFER_BYTES = 64 * 1024
         private const val MAX_POOLED_BUFFER_BYTES = 512 * 1024
         private const val AUDIO_CAPACITY = 32
         private const val CONTROL_CAPACITY = 64

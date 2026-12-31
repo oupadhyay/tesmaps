@@ -2,11 +2,15 @@ package com.tesmaps.telemetry
 
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Debug
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineScope
@@ -65,6 +69,12 @@ class TelemetryRecorder(
             var prevSent = counters.videoFramesSent.get()
             var prevVideoBytes = counters.videoBytesSent.get()
             var prevSampleTimeMs = SystemClock.elapsedRealtime()
+            var prevCpuMs = Process.getElapsedCpuTime()
+            var prevAllocated = javaAllocatedBytes()
+            val clkTck = runCatching { Os.sysconf(OsConstants._SC_CLK_TCK) }.getOrDefault(100L).coerceAtLeast(1L)
+            val threads = ThreadCpu(msPerTick = 1000.0 / clkTck)
+            threads.sinceLastCall()
+            var threadsAtMs = prevSampleTimeMs
 
             while (isActive) {
                 delay(SAMPLE_INTERVAL_MS)
@@ -86,14 +96,30 @@ class TelemetryRecorder(
                 prevSent = curSent
                 prevVideoBytes = curVideoBytes
 
+                val cpuMs = Process.getElapsedCpuTime()
+                val allocated = javaAllocatedBytes()
+
                 val sample = collectSample(
                     encFps = encFps,
                     sentFps = sentFps,
                     bitrateKbps = bitrateKbps,
                     uptimeSec = (nowElapsed - sessionStartElapsedMs) / 1000L,
+                    cpuMsPerSec = (cpuMs - prevCpuMs) / elapsedSec,
+                    allocKbPerSec = ((allocated - prevAllocated) / 1024 / elapsedSec).toInt(),
                 )
+                prevCpuMs = cpuMs
+                prevAllocated = allocated
                 _latestSample.value = sample
                 log.append(sample.toJson())
+
+                if (nowElapsed - threadsAtMs >= THREADS_INTERVAL_MS) {
+                    val seconds = ((nowElapsed - threadsAtMs).coerceAtLeast(1L)) / 1000.0
+                    threadsAtMs = nowElapsed
+                    val used = threads.sinceLastCall()
+                    log.append(TelemetryJson.event("cpu_threads", data = buildJsonObject {
+                        used.forEach { (name, ms) -> put(name, round2(ms / seconds)) }
+                    }))
+                }
             }
         }
     }
@@ -138,17 +164,31 @@ class TelemetryRecorder(
         sentFps: Int,
         bitrateKbps: Int,
         uptimeSec: Long,
+        cpuMsPerSec: Double,
+        allocKbPerSec: Int,
     ): TelemetrySample {
         val rt = Runtime.getRuntime()
         val jvmUsedMb = (rt.totalMemory() - rt.freeMemory()) / BYTES_PER_MB
         val jvmMaxMb = rt.maxMemory() / BYTES_PER_MB
         val memory = currentMemory()
 
-        val batteryPct = batteryManager
-            ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-            ?.takeIf { it in 0..100 }
+        // Android keeps the last battery report, so one sticky lookup covers pct, charging, voltage, and temperature.
+        val battery = runCatching {
+            appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
+        val batteryScale = battery?.getIntExtra(BatteryManager.EXTRA_SCALE, 100)?.coerceAtLeast(1) ?: 100
+        val batteryPct = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            ?.takeIf { it >= 0 }
+            ?.let { it * 100 / batteryScale }
+            ?: batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 0..100 }
             ?: -1
-        val batteryCharging = batteryManager?.isCharging ?: false
+        val batteryCharging = if (battery != null) {
+            battery.getIntExtra(BatteryManager.EXTRA_STATUS, 0) == BatteryManager.BATTERY_STATUS_CHARGING
+        } else {
+            batteryManager?.isCharging ?: false
+        }
+        val batteryCurrentUa = batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+            ?.takeIf { it != Int.MIN_VALUE && it != 0 }
         val screenOn = powerManager?.isInteractive ?: true
         val dozeMode = powerManager?.isDeviceIdleMode ?: false
 
@@ -191,8 +231,24 @@ class TelemetryRecorder(
             thermalStatus = counters.thermalStatus.get().toInt(),
             link = counters.link.get(),
             phoneWifiBand = phoneWifiBand(),
+            thermalHeadroom = counters.thermalHeadroom.get().takeUnless { it.isNaN() }?.let { round2(it.toDouble()) },
+            batteryCurrentMa = batteryCurrentUa?.let { it / 1000 },
+            batteryVoltageMv = battery?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)?.takeIf { it > 0 },
+            batteryTempC = battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)?.takeIf { it != 0 }?.let { it / 10.0 },
+            cpuMsPerSec = round2(cpuMsPerSec),
+            javaAllocKbPerSec = allocKbPerSec,
+            flowControl = counters.flowControl.get() != 0L,
+            videoInFlight = counters.videoInFlight.get().toInt(),
+            videoDeliveryMs = counters.videoDelivery.drain(),
+            flowStallsTotal = counters.flowStalls.get(),
+            videoRestartsTotal = counters.videoRestarts.get(),
+            maxFps = counters.maxFps.get().toInt(),
+            heatRuleFps = counters.heatRuleFps.get().toInt(),
         )
     }
+
+    private fun javaAllocatedBytes(): Long =
+        runCatching { Debug.getRuntimeStat("art.gc.bytes-allocated")?.toLongOrNull() }.getOrNull() ?: 0L
 
     private class Memory(val atElapsedMs: Long, val nativeHeapMb: Double, val pssMb: Double, val rssMb: Double)
 
@@ -263,6 +319,7 @@ class TelemetryRecorder(
         private const val TAG = "TelemetryRecorder"
         private const val SAMPLE_INTERVAL_MS = 5_000L
         private const val MEMORY_INTERVAL_MS = 60_000L
+        private const val THREADS_INTERVAL_MS = 60_000L
         private const val BYTES_PER_MB = 1024.0 * 1024.0
         private val SMAPS_ROLLUP_FILE = File("/proc/self/smaps_rollup")
 

@@ -1,6 +1,7 @@
 package com.tesmaps.app.ui
 
 import com.tesmaps.app.CarLink
+import com.tesmaps.app.Flag
 import com.tesmaps.app.SmokeTestUiState
 import com.tesmaps.app.StageHealth
 import com.tesmaps.app.VideoPreset
@@ -65,5 +66,18 @@ class SignStateTest {
             assertTrue(abs(x) <= 4 && abs(y) <= 4)
             assertNotEquals(burnInShift(step), burnInShift(step + 1))
         }
+    }
+
+    @Test
+    fun uiStateDefaultsToAllFlagsOffAndVideoPresetsHaveDistinctLabels() {
+        assertEquals(emptySet<Flag>(), SmokeTestUiState().flags)
+        val labels = VideoPreset.entries.map { it.label }
+        assertEquals(listOf("1080p60", "720p60", "720p30"), labels)
+        assertEquals(labels.size, labels.toSet().size)
+
+        var toggled: Pair<Flag, Boolean>? = null
+        val actions = SignActions(setFlag = { flag, on -> toggled = flag to on })
+        actions.setFlag(Flag.QUICK_ACK, true)
+        assertEquals(Flag.QUICK_ACK to true, toggled)
     }
 }

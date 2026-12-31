@@ -8,8 +8,11 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.DataInputStream
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.WebSocket
@@ -17,17 +20,23 @@ import java.nio.ByteBuffer
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicInteger
 
 class WebSocketHubTest {
 
     private val events = LinkedBlockingQueue<String>()
+    private val delivered = AtomicInteger()
+    @Volatile
+    private var configuredCapacity = WebSocketHub.SHORT_VIDEO_QUEUE
     private val hub = WebSocketHub(
-        object : ClientCallback {
+        callback = object : ClientCallback {
             override fun onClientConnected(remoteAddr: String) { events.add("connected") }
             override fun onClientDisconnected(reason: String) { events.add("disconnected: $reason") }
             override fun onControlMessage(jsonUtf8: ByteArray) { events.add("json ${jsonUtf8.size}") }
             override fun onTouchEvent(touchBytes: ByteArray) { events.add("touch ${touchBytes.size}") }
         },
+        videoCapacity = { configuredCapacity },
+        onVideoDelivered = { frames -> delivered.addAndGet(frames) },
     ) { WebSocketHub.authToken("TESMAPS1") }
     private val server = LocalWebServer(webSockets = hub) { null }
 
@@ -191,5 +200,102 @@ class WebSocketHubTest {
 
         ws.sendClose(WebSocket.NORMAL_CLOSURE, "").get(5, SECONDS)
         assertEquals("disconnected: closed by client", nextEvent())
+    }
+
+    /** A page behind a link that carries nothing until the test reads. */
+    private fun connectWithoutReading(): Socket {
+        val socket = Socket()
+        socket.receiveBufferSize = 4 * 1024
+        socket.connect(InetSocketAddress("127.0.0.1", server.port))
+        socket.getOutputStream().write(
+            (
+                "GET /ws?auth=${WebSocketHub.authToken("TESMAPS1")} HTTP/1.1\r\nUpgrade: websocket\r\n" +
+                    "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: abc\r\n\r\n"
+                ).toByteArray(),
+        )
+        assertEquals("connected", nextEvent())
+        return socket
+    }
+
+    private fun waitForDelivered(count: Int) {
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (delivered.get() < count && System.nanoTime() < deadline) Thread.sleep(5)
+        Thread.sleep(50) // Allow any unexpected extra callback to surface.
+        assertEquals(count, delivered.get())
+    }
+
+    @Test
+    fun reportsEachAcceptedFrameAndSliceOnceAfterLeavingPhone() {
+        val client = Client()
+        val ws = connect(client, "TESMAPS1")
+        assertEquals("connected", nextEvent())
+
+        // Mix sendVideo and sendVideoSlice; every accepted frame must report delivery exactly once.
+        val sliceBuf = ByteArray(1024) { it.toByte() }.also { it[16] = WireFormat.TYPE_VIDEO.toByte() }
+        repeat(5) { idx ->
+            assertTrue(hub.sendVideoSlice(sliceBuf, 16, 512, isKeyframe = idx == 0))
+            assertEquals(512, client.received.poll(5, SECONDS)?.size)
+        }
+        repeat(3) {
+            val frame = ByteArray(300) { it.toByte() }.also { it[0] = WireFormat.TYPE_VIDEO.toByte() }
+            assertTrue(hub.sendVideo(frame, isKeyframe = false))
+            assertEquals(300, client.received.poll(5, SECONDS)?.size)
+        }
+        waitForDelivered(8)
+
+        ws.sendClose(WebSocket.NORMAL_CLOSURE, "").get(5, SECONDS)
+        assertEquals("disconnected: closed by client", nextEvent())
+    }
+
+    @Test
+    fun reportsFramesThatAKeyframeEvictsOnStalledLink() {
+        configuredCapacity = WebSocketHub.SHORT_VIDEO_QUEUE
+        connectWithoutReading().use { page ->
+            // Fill the socket buffer + queue until a delta is refused.
+            val frame = ByteArray(32_000) { it.toByte() }.also { it[0] = WireFormat.TYPE_VIDEO.toByte() }
+            var accepted = 0
+            while (accepted < 200 && hub.sendVideoSlice(frame, 0, frame.size, isKeyframe = accepted == 0)) {
+                accepted++
+            }
+            assertTrue("Expected queue to saturate on stalled socket, accepted=$accepted", accepted in 2..199)
+            Thread.sleep(100)
+            val before = delivered.get()
+            assertTrue("Expected stalled frames still queued (before=$before accepted=$accepted)", before < accepted)
+
+            // Sending a keyframe evicts the queued deltas and immediately reports them as delivered/evicted.
+            assertTrue(hub.sendVideoSlice(frame, 0, frame.size, isKeyframe = true))
+            val afterEvict = delivered.get()
+            assertTrue("Expected eviction delivery callbacks (before=$before after=$afterEvict accepted=$accepted)", afterEvict > before)
+
+            // Drain HTTP upgrade response headers (\r\n\r\n) and queued video frames cleanly.
+            page.soTimeout = 5_000
+            val input = DataInputStream(page.getInputStream().buffered())
+            var headerTail = 0
+            while (headerTail != 0x0D0A0D0A) {
+                val b = input.read()
+                if (b < 0) break
+                headerTail = (headerTail shl 8) or (b and 0xFF)
+            }
+            val drainBuf = ByteArray(32_000)
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (delivered.get() < accepted + 1 && System.nanoTime() < deadline) {
+                val avail = input.available()
+                if (avail > 0) input.read(drainBuf, 0, minOf(avail, drainBuf.size)) else Thread.sleep(5)
+            }
+            waitForDelivered(accepted + 1)
+        }
+    }
+
+    @Test
+    fun videoCapacityRespectsLongQueueSettingPerConnection() {
+        configuredCapacity = WebSocketHub.LONG_VIDEO_QUEUE
+        connectWithoutReading().use {
+            val frame = ByteArray(32_000) { it.toByte() }.also { it[0] = WireFormat.TYPE_VIDEO.toByte() }
+            var accepted = 0
+            while (accepted < 400 && hub.sendVideoSlice(frame, 0, frame.size, isKeyframe = accepted == 0)) {
+                accepted++
+            }
+            assertTrue("Expected > ${WebSocketHub.SHORT_VIDEO_QUEUE} accepted with LONG_VIDEO_QUEUE, got $accepted", accepted >= WebSocketHub.LONG_VIDEO_QUEUE)
+        }
     }
 }

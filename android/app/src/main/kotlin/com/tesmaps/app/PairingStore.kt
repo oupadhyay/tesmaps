@@ -13,6 +13,7 @@ object PairingCodeGenerator {
     // Unambiguous Crockford-like uppercase alphabet (excludes 0/O and 1/I for car typing)
     private const val ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     private val random = SecureRandom()
+    private val NOT_CODE = Regex("[^A-Z0-9]")
 
     fun generate(): String {
         val chars = CharArray(CODE_LENGTH)
@@ -27,7 +28,7 @@ object PairingCodeGenerator {
      * `secret.trim().uppercase().replace(/[^A-Z0-9]/g, "")`.
      */
     fun normalize(raw: String): String =
-        raw.trim().uppercase().replace(Regex("[^A-Z0-9]"), "")
+        raw.trim().uppercase().replace(NOT_CODE, "")
 
     fun formatForDisplay(code: String): String {
         val clean = normalize(code)
@@ -39,9 +40,10 @@ object PairingCodeGenerator {
     }
 }
 
-class PairingStore(context: Context) {
-    private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+class PairingStore internal constructor(private val prefs: SharedPreferences) {
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+    )
 
     fun getOrCreatePairingCode(): String {
         val existing = prefs.getString(KEY_PAIRING_CODE, null)
@@ -105,6 +107,19 @@ class PairingStore(context: Context) {
         prefs.edit().putString(KEY_VIDEO_SOURCE, source.id).apply()
     }
 
+    fun getTuning(): Tuning = Tuning().with { prefs.getString(KEY_TUNING + it, null) }
+
+    /** Stores only what differs from the default, so that a better default in a later version takes effect. */
+    fun setTuning(tuning: Tuning) {
+        val default = Tuning().settings()
+        val edit = prefs.edit()
+        for ((name, value) in tuning.settings()) {
+            val diff = value.takeIf { it != default[name] }
+            if (diff != null) edit.putString(KEY_TUNING + name, diff) else edit.remove(KEY_TUNING + name)
+        }
+        edit.apply()
+    }
+
     fun getHfpPaddingMs(): Int =
         prefs.getInt(KEY_HFP_PADDING_MS, HfpScoAudioManager.DEFAULT_PADDING_MS)
             .coerceIn(HfpScoAudioManager.MIN_PADDING_MS, HfpScoAudioManager.MAX_PADDING_MS)
@@ -126,6 +141,8 @@ class PairingStore(context: Context) {
         private const val KEY_VIDEO_PRESET_CHOSEN = "video_preset_chosen_here"
         private const val KEY_TRANSPORT = "transport"
         private const val KEY_VIDEO_SOURCE = "video_source"
+        /** Prefixed to each [Tuning] setting key. Only non-default overrides are persisted. */
+        private const val KEY_TUNING = "tuning_"
         private const val KEY_HFP_PADDING_MS = "hfp_padding_ms"
     }
 }

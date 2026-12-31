@@ -71,6 +71,7 @@ class MainActivity : ComponentActivity() {
             selectResolution = ::handleSelectVideoPreset,
             selectTransport = ::handleSelectTransport,
             selectSource = ::handleSelectVideoSource,
+            setFlag = { flag, on -> TesmapsRuntime.setTuning(this, TesmapsRuntime.tuning.value.with(flag, on)) },
             changeVoicePause = ::handleChangeHfpPadding,
             testWebAudio = { SmokeTestForegroundService.sendAction(this, SmokeTestForegroundService.ACTION_TEST_WEBAUDIO) },
             testBluetoothAudio = ::handleTestHfpSco,

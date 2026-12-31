@@ -59,6 +59,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.tesmaps.app.CarWait
+import com.tesmaps.app.Flag
 import com.tesmaps.app.PairingCodeGenerator
 import com.tesmaps.app.SmokeTestUiState
 import com.tesmaps.app.StageHealth
@@ -81,6 +82,7 @@ class SignActions(
     val selectResolution: (VideoPreset) -> Unit = {},
     val selectTransport: (TransportMode) -> Unit = {},
     val selectSource: (VideoSourceKind) -> Unit = {},
+    val setFlag: (Flag, Boolean) -> Unit = { _, _ -> },
     val changeVoicePause: (Int) -> Unit = {},
     val testWebAudio: () -> Unit = {},
     val testBluetoothAudio: () -> Unit = {},
@@ -322,7 +324,7 @@ private fun ConnectedPanel(state: SmokeTestUiState, actions: SignActions, openDe
 private fun SourceAndConnection(state: SmokeTestUiState, openDetails: () -> Unit) =
     Choices("Show" to state.videoSource.label, "Connection" to state.transportMode.short, openDetails)
 
-private enum class Setting { SOURCE, CONNECTION, RESOLUTION, ADDRESS }
+private enum class Setting { SOURCE, CONNECTION, RESOLUTION, ADDRESS, FLAGS }
 
 @Composable
 private fun DetailsPanel(state: SmokeTestUiState, version: String, actions: SignActions) {
@@ -351,6 +353,21 @@ private fun DetailsPanel(state: SmokeTestUiState, version: String, actions: Sign
                     VirtualIpPreset.entries.forEach {
                         val note = if (it.requiresVpn && it != VirtualIpPreset.DEFAULT) " (Android blocks it)" else ""
                         Option(it.short + note, it == state.virtualIpPreset) { open = null; actions.selectAddress(it) }
+                    }
+                }
+            }
+            // Several can be on, so choosing one does not close the list.
+            SettingRow(
+                "Try changes",
+                if (state.flags.isEmpty()) "All off" else "${state.flags.size} on",
+                open == Setting.FLAGS,
+                { toggle(Setting.FLAGS) },
+                close = "Done",
+            ) {
+                Flag.entries.forEach { flag ->
+                    val on = flag in state.flags
+                    Option("${flag.label}: ${if (on) "on" else "off"}", on, role = Role.Checkbox) {
+                        actions.setFlag(flag, !on)
                     }
                 }
             }
@@ -526,13 +543,20 @@ private fun RowButton(text: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun SettingRow(name: String, value: String, open: Boolean, onToggle: () -> Unit, options: @Composable () -> Unit) {
-    ButtonRow(name, if (open) "Cancel" else value, onToggle)
+private fun SettingRow(
+    name: String,
+    value: String,
+    open: Boolean,
+    onToggle: () -> Unit,
+    close: String = "Cancel",
+    options: @Composable () -> Unit,
+) {
+    ButtonRow(name, if (open) close else value, onToggle)
     if (open) Column(Modifier.padding(bottom = 8.dp), Arrangement.spacedBy(6.dp)) { options() }
 }
 
 @Composable
-private fun Option(text: String, selected: Boolean, onClick: () -> Unit) {
+private fun Option(text: String, selected: Boolean, role: Role = Role.RadioButton, onClick: () -> Unit) {
     val sign = LocalSign.current
     val shape = RoundedCornerShape(10.dp)
     Box(
@@ -541,7 +565,7 @@ private fun Option(text: String, selected: Boolean, onClick: () -> Unit) {
             .heightIn(min = 48.dp)
             .clip(shape)
             .border(2.dp, if (selected) sign.legend else sign.edge, shape)
-            .clickable(role = Role.RadioButton, onClick = onClick)
+            .clickable(role = role, onClick = onClick)
             .padding(start = 14.dp, end = 14.dp, top = 3.dp),
         Alignment.CenterStart,
     ) { Label(text, SignType.RowValue) }

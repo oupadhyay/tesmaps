@@ -267,11 +267,19 @@ class ThermalGovernorTest {
     }
 
     @Test
+    fun thermalGovernorIsInactiveWhenFlagIsOffFor041Parity() {
+        assertFalse(SmokeTestForegroundService.isThermalGovernorActive(Tuning()))
+        assertFalse(SmokeTestForegroundService.isThermalGovernorActive(Tuning(setOf(Flag.FLOW, Flag.BBR, Flag.PACER))))
+        assertTrue(SmokeTestForegroundService.isThermalGovernorActive(Tuning(setOf(Flag.THERMAL_GOV))))
+    }
+
+    @Test
     fun androidAutoSourceDeliverVideoBufferFramesInPlaceWithZeroCopy() {
         var deliveredBuf: ByteArray? = null
         var deliveredOffset = -1
         var deliveredLength = -1
         var deliveredKeyframe = false
+        var deliveredProducer: VideoProducer? = null
 
         val source = AndroidAutoSource(
             identityDir = File("/nonexistent"),
@@ -283,11 +291,12 @@ class ThermalGovernorTest {
             onStatus = { _, _ -> },
             onTouchSent = {},
             night = true,
-            onEncodedWireFrameSlice = { buf, off, len, kf ->
+            onEncodedWireFrameSlice = { buf, off, len, kf, producer ->
                 deliveredBuf = buf
                 deliveredOffset = off
                 deliveredLength = len
                 deliveredKeyframe = kf
+                deliveredProducer = producer
             },
         )
 
@@ -295,11 +304,13 @@ class ThermalGovernorTest {
         val headroom = 24 // >= WireFormat.VIDEO_HEADER_SIZE (16)
         val sharedBuffer = ByteArray(headroom + payload.size)
         System.arraycopy(payload, 0, sharedBuffer, headroom, payload.size)
+        val producer = VideoProducer {}
 
-        source.deliverVideoBuffer(sharedBuffer, headroom, payload.size, timestampUs = 987_654L, isKeyframe = true)
+        source.deliverVideoBuffer(sharedBuffer, headroom, payload.size, timestampUs = 987_654L, isKeyframe = true, producer = producer)
 
         // Must pass the EXACT same backing array (zero-copy) at offset = headroom - 16.
         assertSame(sharedBuffer, deliveredBuf)
+        assertSame(producer, deliveredProducer)
         assertEquals(headroom - WireFormat.VIDEO_HEADER_SIZE, deliveredOffset)
         assertEquals(WireFormat.VIDEO_HEADER_SIZE + payload.size, deliveredLength)
         assertTrue(deliveredKeyframe)

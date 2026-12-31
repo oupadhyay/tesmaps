@@ -95,4 +95,64 @@ class TelemetrySerializationTest {
         assertNull(TelemetryRecorder.readSmapsRollupMb(malformed))
         assertNull(TelemetryRecorder.readSmapsRollupMb(folder.root.resolve("does_not_exist")))
     }
+
+    @Test
+    fun sampleIncludesFlowControlDeliveryLatencyAndThermalCpuFieldsWithSafeDefaults() {
+        val sample = TelemetrySample(
+            tsMs = 1_700_000_000_000L,
+            uptimeSec = 60L,
+            jvmHeapUsedMb = 20.0,
+            jvmHeapMaxMb = 256.0,
+            nativeHeapMb = 10.0,
+            pssMb = 45.0,
+            rssMb = 60.0,
+            videoEncodedFps = 60,
+            videoSentFps = 60,
+            videoFramesDroppedTotal = 0L,
+            videoKeyframesTotal = 2L,
+            videoBitrateKbps = 6500,
+            videoWidth = 1920,
+            videoHeight = 1080,
+            audioFramesTotal = 0L,
+            idrRequestsTotal = 0L,
+            touchEventsTotal = 0L,
+            hfpScoSetupMs = -1L,
+            micStartupMs = -1L,
+            micRmsDbfs = -96.0,
+            batteryPct = 80,
+            batteryCharging = false,
+            screenOn = false,
+            dozeMode = false,
+            wakeLockHeld = true,
+            wifiLockHeld = true,
+            vpnActive = false,
+            wtServerActive = true,
+            clientConnected = true,
+            scoActive = false,
+            thermalHeadroom = 0.85,
+            batteryCurrentMa = -450,
+            batteryVoltageMv = 4120,
+            batteryTempC = 37.5,
+            cpuMsPerSec = 142.3,
+            javaAllocKbPerSec = 512,
+            flowControl = true,
+            videoInFlight = 3,
+            videoDeliveryMs = DurationStats.Summary(count = 300, p50 = 12.4, p95 = 24.8, max = 41.0),
+            flowStallsTotal = 1L,
+            videoRestartsTotal = 2L,
+            maxFps = 30,
+            heatRuleFps = 30,
+        )
+        val line = sample.toJson().toString()
+        assertTrue(line.contains("\"flowControl\":true"))
+        assertTrue(line.contains("\"videoInFlight\":3"))
+        assertTrue(line.contains("\"videoDeliveryMs\""))
+        assertTrue(line.contains("\"p95\":24.8"))
+        assertTrue(line.contains("\"flowStallsTotal\":1"))
+        assertTrue(line.contains("\"videoRestartsTotal\":2"))
+        assertTrue(line.contains("\"maxFps\":30"))
+        assertTrue(line.contains("\"heatRuleFps\":30"))
+        assertTrue(line.contains("\"cpuMsPerSec\":142.3"))
+        assertTrue(line.contains("\"thermalHeadroom\":0.85"))
+    }
 }

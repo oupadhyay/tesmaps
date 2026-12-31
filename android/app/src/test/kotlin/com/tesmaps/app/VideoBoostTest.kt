@@ -66,4 +66,55 @@ class VideoBoostTest {
         policy.reset()
         assertTrue(policy.shouldReport(1_100_000L))
     }
+
+    @Test
+    fun allFourPerformanceHintModesEnforceExactThermalCadenceAndTargetSemantics() {
+        // 1. OFF: never allowed, never reports, zero target.
+        for (thermal in 0..4) {
+            assertFalse(VideoBoost.isAllowed(PerformanceHint.OFF, thermal))
+            assertEquals(PerformanceHint.OFF, VideoBoostPolicy.effectiveMode(PerformanceHint.OFF, thermal))
+        }
+        assertEquals(0L, VideoBoostPolicy.targetNs(PerformanceHint.OFF))
+        assertFalse(VideoBoostPolicy.preferPowerEfficiency(PerformanceHint.OFF))
+        assertFalse(VideoBoostPolicy().shouldReport(1_000_000L, PerformanceHint.OFF))
+
+        // 2. ON (legacy 0.4.1): allowed for NONE(0) and LIGHT(1), stops at MODERATE(2)+, 3 ms target, reports every frame.
+        assertTrue(VideoBoost.isAllowed(PerformanceHint.ON, 0))
+        assertTrue(VideoBoost.isAllowed(PerformanceHint.ON, 1))
+        assertFalse(VideoBoost.isAllowed(PerformanceHint.ON, 2))
+        assertFalse(VideoBoost.isAllowed(PerformanceHint.ON, 3))
+        assertEquals(PerformanceHint.ON, VideoBoostPolicy.effectiveMode(PerformanceHint.ON, 1))
+        assertEquals(PerformanceHint.OFF, VideoBoostPolicy.effectiveMode(PerformanceHint.ON, 2))
+        assertEquals(3_000_000L, VideoBoostPolicy.targetNs(PerformanceHint.ON))
+        assertFalse(VideoBoostPolicy.preferPowerEfficiency(PerformanceHint.ON))
+        val onPolicy = VideoBoostPolicy()
+        var onReports = 0
+        repeat(120) { if (onPolicy.shouldReport(1_000_000L, PerformanceHint.ON)) onReports++ }
+        assertEquals(120, onReports)
+        assertFalse(onPolicy.shouldReport(0L, PerformanceHint.ON))
+        assertFalse(onPolicy.shouldReport(VideoBoostPolicy.MAX_WORK_NS + 1L, PerformanceHint.ON))
+
+        // 3. DECIMATED: allowed only at NONE(0), stops at LIGHT(1)+, 6 ms target, no power-efficiency flag.
+        assertTrue(VideoBoost.isAllowed(PerformanceHint.DECIMATED, 0))
+        assertFalse(VideoBoost.isAllowed(PerformanceHint.DECIMATED, 1))
+        assertEquals(6_000_000L, VideoBoostPolicy.targetNs(PerformanceHint.DECIMATED))
+        assertFalse(VideoBoostPolicy.preferPowerEfficiency(PerformanceHint.DECIMATED))
+
+        // 4. EFFICIENT: Android 15+ power-efficiency flag + decimated cadence + LIGHT(1) cutoff + 6 ms target.
+        assertTrue(VideoBoost.isAllowed(PerformanceHint.EFFICIENT, 0))
+        assertFalse(VideoBoost.isAllowed(PerformanceHint.EFFICIENT, 1))
+        assertEquals(PerformanceHint.EFFICIENT, VideoBoostPolicy.effectiveMode(PerformanceHint.EFFICIENT, 0))
+        assertEquals(PerformanceHint.OFF, VideoBoostPolicy.effectiveMode(PerformanceHint.EFFICIENT, 1))
+        assertEquals(6_000_000L, VideoBoostPolicy.targetNs(PerformanceHint.EFFICIENT))
+        assertTrue(VideoBoostPolicy.preferPowerEfficiency(PerformanceHint.EFFICIENT))
+        val efficientPolicy = VideoBoostPolicy()
+        var efficientReports = 0
+        repeat(3600) { frame ->
+            if (efficientPolicy.shouldReport(900_000L + (frame % 3) * 100_000L, PerformanceHint.EFFICIENT)) {
+                efficientReports++
+            }
+        }
+        assertTrue("Expected <= 240 IPCs/min in EFFICIENT mode, got $efficientReports", efficientReports <= 240)
+        assertTrue("Expected >= 150 IPCs/min in EFFICIENT mode, got $efficientReports", efficientReports >= 150)
+    }
 }
