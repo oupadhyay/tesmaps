@@ -71,19 +71,17 @@ class AndroidAutoSourceTest {
     fun quickAcknowledgementsFollowTheSwitchLiveAfterEachRead() {
         val hook = session().readOptions().readHook!!.invoke(Socket())
         hook.afterRead()
-        assertEquals("off by default", emptyList<String>(), calls)
+        assertEquals("on by default (Flag.QUICK_ACK in DEFAULT_FLAGS)", listOf("set"), calls)
+
+        tuning = Tuning.ALL_OFF
+        hook.afterRead()
+        assertEquals(listOf("set"), calls)
 
         tuning = Tuning(setOf(Flag.QUICK_ACK))
         hook.afterRead()
         hook.afterRead()
-        assertEquals(listOf("set", "set"), calls)
+        assertEquals(listOf("set", "set", "set"), calls)
 
-        tuning = Tuning()
-        hook.afterRead()
-        assertEquals(listOf("set", "set"), calls)
-
-        tuning = Tuning(setOf(Flag.QUICK_ACK))
-        hook.afterRead()
         hook.close()
         hook.afterRead()
         assertEquals(listOf("set", "set", "set", "close"), calls)

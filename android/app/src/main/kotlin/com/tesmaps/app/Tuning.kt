@@ -26,9 +26,11 @@ enum class PerformanceHint(val id: String) {
 /**
  * Independent behavioral/algorithmic feature flags since 0.4.1.
  *
- * All flags default to OFF so that `Tuning()` behaves like 0.4.1. Pure efficiency wins that do not
- * change protocol, timing, or policy semantics (zero-copy buffers, Annex-B scan, pooled WebSocket,
- * fast PrivacyFilter, `/proc/self/smaps_rollup`, cached WebGL2) stay always enabled.
+ * The 6 flags proven on live Pixel 9 Pro XL hotspot testing ([Tuning.DEFAULT_FLAGS]) default to ON;
+ * opt-in/unproven flags remain OFF by default, and [Tuning.ALL_OFF] reproduces exact 0.4.1 policy.
+ * Pure efficiency wins that do not change protocol, timing, or policy semantics (zero-copy buffers,
+ * Annex-B scan, pooled WebSocket, fast PrivacyFilter, `/proc/self/smaps_rollup`, cached WebGL2)
+ * stay always enabled.
  */
 enum class Flag(
     /** Identifier used by [Tuning.with], telemetry logs, `transport.json`, and `PairingStore`. */
@@ -86,10 +88,11 @@ enum class Flag(
 }
 
 /**
- * Runtime-tunable behavioral flags & thermal controls. All flags off == 0.4.1 behavior.
+ * Runtime-tunable behavioral flags & thermal controls.
+ * Defaults to [DEFAULT_FLAGS] (the 6 hardware-proven improvements); use [ALL_OFF] for 0.4.1 parity.
  */
 data class Tuning(
-    val flags: Set<Flag> = emptySet(),
+    val flags: Set<Flag> = DEFAULT_FLAGS,
     /** Follow `HeatRule` 30 fps ACK-pacing cap when hot. Off: log only. */
     val heatCap: Boolean = false,
     val performanceHint: PerformanceHint = PerformanceHint.OFF,
@@ -164,6 +167,19 @@ data class Tuning(
         private const val CAP = "cap"
         private const val HINT = "hint"
         private const val FPS = "fps"
+
+        /** Behavioral flags proven on live Pixel 9 Pro XL hotspot validation (`0` freezes, `98.7–99.7%` drawn). */
+        val DEFAULT_FLAGS: Set<Flag> = setOf(
+            Flag.QUICK_ACK,
+            Flag.BBR,
+            Flag.TOUCH,
+            Flag.DATAGRAM_TOUCH,
+            Flag.PACER,
+            Flag.BURST_DRAIN,
+        )
+
+        /** Exact 0.4.1 behavioral baseline (all 14 behavioral flags and thermal controls off). */
+        val ALL_OFF: Tuning = Tuning(flags = emptySet())
 
         private fun onOff(on: Boolean) = if (on) "on" else "off"
         private fun switch(text: String?): Boolean? = when (text) {

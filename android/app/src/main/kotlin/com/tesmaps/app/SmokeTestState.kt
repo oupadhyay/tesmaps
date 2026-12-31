@@ -39,7 +39,7 @@ data class SmokeTestUiState(
     val videoPreset: VideoPreset = VideoPreset.DEFAULT,
     val transportMode: TransportMode = TransportMode.WEBTRANSPORT,
     val videoSource: VideoSourceKind = VideoSourceKind.TEST_PATTERN,
-    val flags: Set<Flag> = emptySet(),
+    val flags: Set<Flag> = Tuning.DEFAULT_FLAGS,
     val hfpPaddingMs: Int = HfpScoAudioManager.DEFAULT_PADDING_MS,
     val isServerRunning: Boolean = false,
     val isNativeLibraryLoaded: Boolean = WebTransportBridge.isNativeLoaded,

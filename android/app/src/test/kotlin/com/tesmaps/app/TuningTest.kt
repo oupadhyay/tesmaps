@@ -12,41 +12,70 @@ class TuningTest {
     private fun settings(vararg pairs: Pair<String, String>): (String) -> String? = mapOf(*pairs)::get
 
     @Test
-    fun allFourteenFlagsAndControlsDefaultToOffFor041Parity() {
+    fun defaultTuningEnablesSixProvenFlagsAndAllOffMatches041Parity() {
         val default = Tuning()
         assertEquals(14, Flag.entries.size)
-        assertTrue(default.flags.isEmpty())
+        assertEquals(
+            setOf(
+                Flag.QUICK_ACK,
+                Flag.BBR,
+                Flag.TOUCH,
+                Flag.DATAGRAM_TOUCH,
+                Flag.PACER,
+                Flag.BURST_DRAIN,
+            ),
+            default.flags,
+        )
         assertFalse(default.heatCap)
         assertEquals(PerformanceHint.OFF, default.performanceHint)
         assertEquals(0, default.fpsLimit)
-        assertEquals(emptyList<String>(), default.pageFlags)
+        assertEquals(listOf("touch", "datagram_touch", "pacer", "burst_drain"), default.pageFlags)
 
+        assertEquals(
+            WebTransportBridge.NetworkOptions(
+                congestionMode = WebTransportBridge.CongestionMode.BBR,
+                longQueue = false,
+                datagramTouch = true,
+            ),
+            default.toNetworkOptions(),
+        )
+
+        val defaultAap = default.toAapOptions()
+        assertFalse(defaultAap.flowControl)
+        assertEquals(8, defaultAap.videoWindow)
+        assertFalse(defaultAap.preferAes128)
+        assertNull(defaultAap.readHook)
+
+        assertEquals(
+            "flow=off quickack=on aap_window=off aes128=off bbr=on net=off queue=off thermal_gov=off " +
+                "touch=on datagram_touch=on pacer=on burst_drain=on outage=off heartbeat=off " +
+                "cap=off hint=off fps=0",
+            default.toString(),
+        )
+
+        // ALL_OFF preserves exact 0.4.1 behavioral parity.
+        val allOff = Tuning.ALL_OFF
+        assertTrue(allOff.flags.isEmpty())
+        assertEquals(emptyList<String>(), allOff.pageFlags)
         assertEquals(
             WebTransportBridge.NetworkOptions(
                 congestionMode = WebTransportBridge.CongestionMode.CUBIC,
                 longQueue = false,
                 datagramTouch = false,
             ),
-            default.toNetworkOptions(),
+            allOff.toNetworkOptions(),
         )
-
-        val aap = default.toAapOptions()
-        assertFalse(aap.flowControl)
-        assertEquals(8, aap.videoWindow)
-        assertFalse(aap.preferAes128)
-        assertNull(aap.readHook)
-
         assertEquals(
             "flow=off quickack=off aap_window=off aes128=off bbr=off net=off queue=off thermal_gov=off " +
                 "touch=off datagram_touch=off pacer=off burst_drain=off outage=off heartbeat=off " +
                 "cap=off hint=off fps=0",
-            default.toString(),
+            allOff.toString(),
         )
     }
 
     @Test
     fun bbrAndNetworkAreMutuallyExclusiveInBothDirections() {
-        val bbr = Tuning().with(Flag.BBR, true)
+        val bbr = Tuning.ALL_OFF.with(Flag.BBR, true)
         assertTrue(Flag.BBR in bbr)
         assertFalse(Flag.NETWORK in bbr)
         assertEquals(WebTransportBridge.CongestionMode.BBR, bbr.toNetworkOptions().congestionMode)
@@ -67,7 +96,10 @@ class TuningTest {
         val cubic = backToBbr.with(Flag.BBR, false)
         assertEquals(WebTransportBridge.CongestionMode.CUBIC, cubic.toNetworkOptions().congestionMode)
 
-        // Broadcast setting overrides preserve mutual exclusion too.
+        // Broadcast setting overrides preserve mutual exclusion from default (BBR ON) too.
+        val fromDefaultToNet = Tuning().with(settings("net" to "on"))
+        assertTrue(Flag.NETWORK in fromDefaultToNet)
+        assertFalse(Flag.BBR in fromDefaultToNet)
         val viaSettings = bbr.with(settings("net" to "on"))
         assertEquals(setOf(Flag.NETWORK), viaSettings.flags)
         val viaSettingsBack = viaSettings.with(settings("bbr" to "on"))
@@ -102,7 +134,7 @@ class TuningTest {
 
     @Test
     fun changesOnlyWhatIsGivenAndValid() {
-        val tuning = Tuning().with(settings("net" to "on", "touch" to "on", "hint" to "efficient"))
+        val tuning = Tuning.ALL_OFF.with(settings("net" to "on", "touch" to "on", "hint" to "efficient"))
         assertEquals(Tuning(setOf(Flag.NETWORK, Flag.TOUCH), performanceHint = PerformanceHint.EFFICIENT), tuning)
         assertEquals(tuning, tuning.with(settings("net" to "maybe", "cap" to "", "hint" to "fast", "fps" to "500", "fps" to "4")))
         assertEquals(tuning.with(Flag.NETWORK, false), tuning.with(settings("net" to "off")))
@@ -120,9 +152,9 @@ class TuningTest {
     @Test
     fun eachFlagCanBeSwitchedByItself() {
         for (flag in Flag.entries) {
-            val on = Tuning().with(settings(flag.id to "on"))
+            val on = Tuning.ALL_OFF.with(settings(flag.id to "on"))
             assertEquals(setOf(flag), on.flags)
-            assertEquals(Tuning(), on.with(settings(flag.id to "off")))
+            assertEquals(Tuning.ALL_OFF, on.with(settings(flag.id to "off")))
         }
     }
 
@@ -183,10 +215,10 @@ class TuningTest {
         val backing = LinkedHashMap<String, Any?>()
         val store = PairingStore(InMemorySharedPreferences(backing))
 
-        // Empty store yields exact 0.4.1 default Tuning().
+        // Empty store yields default Tuning() (the 6 proven flags ON).
         assertEquals(Tuning(), store.getTuning())
 
-        // Storing a customized Tuning persists only non-default entries.
+        // Storing a customized Tuning persists only entries that differ from default (including turning defaults OFF).
         val custom = Tuning(
             flags = setOf(Flag.FLOW, Flag.QUICK_ACK, Flag.BBR, Flag.THERMAL_GOV, Flag.DATAGRAM_TOUCH, Flag.HEARTBEAT),
             heatCap = true,
@@ -198,10 +230,10 @@ class TuningTest {
         assertEquals(
             setOf(
                 "tuning_flow",
-                "tuning_quickack",
-                "tuning_bbr",
                 "tuning_thermal_gov",
-                "tuning_datagram_touch",
+                "tuning_touch",
+                "tuning_pacer",
+                "tuning_burst_drain",
                 "tuning_heartbeat",
                 "tuning_cap",
                 "tuning_hint",
@@ -209,6 +241,10 @@ class TuningTest {
             ),
             backing.keys,
         )
+        assertEquals("off", backing["tuning_touch"])
+        assertEquals("off", backing["tuning_pacer"])
+        assertEquals("off", backing["tuning_burst_drain"])
+        assertEquals("on", backing["tuning_flow"])
 
         // Turning everything back to default removes persisted tuning keys.
         store.setTuning(Tuning())
