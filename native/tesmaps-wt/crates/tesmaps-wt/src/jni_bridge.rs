@@ -1,19 +1,23 @@
 //! JNI bridge exporting the `WebTransportBridge` native methods for Android (`libtesmaps_wt.so`).
-//! Uses a read-optimized `RwLock` handle table and zero-copy pooled `GetByteArrayRegion` slices.
+//!
+//! Combines a read-optimized `RwLock<Vec>` handle table, zero-copy pooled `GetByteArrayRegion`
+//! video slices, cached `JMethodID` callback dispatch over daemon-attached network threads, and
+//! live `nativeSetOptions` updates preserved across server restarts.
 
 use crate::cert_info_json;
-use crate::server::{ServerCallbacks, ServerParams, TesmapsServer};
-use jni::objects::{GlobalRef, JByteArray, JObject, JString, JValue};
-use jni::sys::{jboolean, jbyte, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use crate::server::{CongestionMode, NetworkOptions, ServerCallbacks, ServerParams, TesmapsServer};
+use jni::objects::{GlobalRef, JByteArray, JMethodID, JObject, JString, JValue};
+use jni::signature::{Primitive, ReturnType};
+use jni::sys::{jboolean, jbyte, jint, jlong, jstring, jvalue, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Low-contention handle table for active [`TesmapsServer`] instances.
 ///
 /// Android runs at most 1-2 server instances concurrently, so a small `RwLock<Vec<...>>` avoids
-/// both exclusive Mutex serialization on 60Hz hot sends and per-lookup hashing overhead.
+/// both exclusive Mutex serialization on 60 Hz hot sends and per-lookup hashing overhead.
 struct HandleRegistry {
     next_id: AtomicI64,
     servers: RwLock<Vec<(i64, Arc<TesmapsServer>)>>,
@@ -45,6 +49,11 @@ impl HandleRegistry {
             .find_map(|(k, v)| if *k == id { Some(Arc::clone(v)) } else { None })
     }
 
+    fn all(&self) -> Vec<Arc<TesmapsServer>> {
+        let guard = self.servers.read().unwrap_or_else(|e| e.into_inner());
+        guard.iter().map(|(_, v)| Arc::clone(v)).collect()
+    }
+
     fn remove(&self, id: i64) -> Option<Arc<TesmapsServer>> {
         if id <= 0 {
             return None;
@@ -55,12 +64,31 @@ impl HandleRegistry {
     }
 }
 
+/// Last [`NetworkOptions`] chosen by the app; applied to all running servers and any future start.
+static OPTIONS: Mutex<NetworkOptions> = Mutex::new(NetworkOptions {
+    congestion_mode: CongestionMode::Cubic,
+    long_queue: false,
+    datagram_touch: false,
+});
+
 fn registry() -> &'static HandleRegistry {
     static REG: OnceLock<HandleRegistry> = OnceLock::new();
     REG.get_or_init(HandleRegistry::new)
 }
 
-/// Validates slice bounds `(offset, length)` against a Java byte array length without integer overflow.
+/// Updates the global [`NetworkOptions`] and propagates them to every live server in `reg`.
+fn apply_global_options(reg: &HandleRegistry, options: NetworkOptions) {
+    *OPTIONS.lock().unwrap_or_else(|e| e.into_inner()) = options;
+    for server in reg.all() {
+        server.set_options(options);
+    }
+}
+
+fn current_global_options() -> NetworkOptions {
+    *OPTIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Validates slice bounds `(offset, length)` against a Java byte array length without overflow.
 #[inline]
 fn validate_slice_bounds(array_len: i32, offset: i32, length: i32) -> Option<(usize, usize)> {
     if array_len < 0 || offset < 0 || length < 0 {
@@ -76,79 +104,170 @@ fn validate_slice_bounds(array_len: i32, offset: i32, length: i32) -> Option<(us
     Some((off, len))
 }
 
+/// Cached `NativeCallback` method IDs looked up once at `nativeStart` to eliminate per-call
+/// reflective lookups on 60 Hz delivery and touch callbacks.
+struct Methods {
+    client_connected: JMethodID,
+    client_disconnected: JMethodID,
+    control_message: JMethodID,
+    touch_event: JMethodID,
+    server_error: JMethodID,
+    video_delivered: JMethodID,
+}
+
+impl Methods {
+    fn of(env: &mut JNIEnv<'_>, callback: &JObject<'_>) -> jni::errors::Result<Self> {
+        const STRING: &str = "(Ljava/lang/String;)V";
+        const BYTES: &str = "([B)V";
+        let class = env.get_object_class(callback)?;
+        let mut find = |name: &str, signature: &str| env.get_method_id(&class, name, signature);
+        Ok(Self {
+            client_connected: find("onClientConnected", STRING)?,
+            client_disconnected: find("onClientDisconnected", STRING)?,
+            control_message: find("onControlMessage", BYTES)?,
+            touch_event: find("onTouchEvent", BYTES)?,
+            server_error: find("onServerError", STRING)?,
+            video_delivered: find("onVideoDelivered", "(I)V")?,
+        })
+    }
+}
+
 struct JniCallbacks {
     jvm: JavaVM,
+    /// Keeps the Java callback object and its class loaded so `methods` stay valid.
     callback: GlobalRef,
+    methods: Methods,
 }
 
 impl JniCallbacks {
-    fn call_string_method(&self, method: &str, value: &str) {
-        let Ok(mut env) = self.jvm.attach_current_thread() else {
+    /// Attaches the calling network thread as a JVM daemon once (avoiding attach/detach churn on
+    /// every 60 Hz callback) and restores the `tesmaps-wt` kernel thread name overwritten by ART.
+    fn with_env(&self, call: impl FnOnce(&mut JNIEnv<'_>) -> jni::errors::Result<()>) {
+        let Ok(mut env) = self.jvm.attach_current_thread_as_daemon() else {
             return;
         };
-        let _ = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
-            let jstr = env.new_string(value)?;
-            let arg = JObject::from(jstr);
-            let call_res = env.call_method(
-                self.callback.as_obj(),
+        keep_thread_name();
+        if let Err(e) = call(&mut env) {
+            tracing::warn!("JNI callback failed: {e}");
+        }
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    }
+
+    fn call(
+        &self,
+        env: &mut JNIEnv<'_>,
+        method: JMethodID,
+        argument: jvalue,
+    ) -> jni::errors::Result<()> {
+        // SAFETY: `Methods::of` resolved each method on `self.callback`'s class, and every caller
+        // passes the exact single argument matching its JNI signature.
+        unsafe {
+            env.call_method_unchecked(
+                &self.callback,
                 method,
-                "(Ljava/lang/String;)V",
-                &[JValue::Object(&arg)],
-            );
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
-            }
-            if let Err(e) = call_res {
-                tracing::warn!(method, "JNI callback failed: {e}");
-            }
-            Ok(())
+                ReturnType::Primitive(Primitive::Void),
+                &[argument],
+            )
+        }
+        .map(|_| ())
+    }
+
+    fn call_string(&self, method: JMethodID, value: &str) {
+        self.with_env(|env| {
+            env.with_local_frame(4, |env| {
+                let argument = env.new_string(value)?;
+                self.call(env, method, JValue::Object(&argument).as_jni())
+            })
         });
     }
 
-    fn call_bytes_method(&self, method: &str, bytes: &[u8]) {
-        let Ok(mut env) = self.jvm.attach_current_thread() else {
-            return;
-        };
-        let _ = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
-            let jarr = env.byte_array_from_slice(bytes)?;
-            let arg = JObject::from(jarr);
-            let call_res = env.call_method(
-                self.callback.as_obj(),
-                method,
-                "([B)V",
-                &[JValue::Object(&arg)],
-            );
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
-            }
-            if let Err(e) = call_res {
-                tracing::warn!(method, "JNI callback failed: {e}");
-            }
-            Ok(())
+    fn call_bytes(&self, method: JMethodID, bytes: &[u8]) {
+        self.with_env(|env| {
+            env.with_local_frame(4, |env| {
+                let argument = env.byte_array_from_slice(bytes)?;
+                self.call(env, method, JValue::Object(&argument).as_jni())
+            })
         });
     }
 }
 
 impl ServerCallbacks for JniCallbacks {
     fn on_client_connected(&self, remote_addr: &str) {
-        self.call_string_method("onClientConnected", remote_addr);
+        self.call_string(self.methods.client_connected, remote_addr);
     }
 
     fn on_client_disconnected(&self, reason: &str) {
-        self.call_string_method("onClientDisconnected", reason);
+        self.call_string(self.methods.client_disconnected, reason);
     }
 
     fn on_control_message(&self, json_utf8: &[u8]) {
-        self.call_bytes_method("onControlMessage", json_utf8);
+        self.call_bytes(self.methods.control_message, json_utf8);
     }
 
     fn on_touch_event(&self, touch_bytes: &[u8]) {
-        self.call_bytes_method("onTouchEvent", touch_bytes);
+        self.call_bytes(self.methods.touch_event, touch_bytes);
     }
 
     fn on_server_error(&self, message: &str) {
-        self.call_string_method("onServerError", message);
+        self.call_string(self.methods.server_error, message);
     }
+
+    fn on_video_delivered(&self, frames: u32) {
+        let argument = JValue::Int(frames.try_into().unwrap_or(jint::MAX)).as_jni();
+        self.with_env(|env| self.call(env, self.methods.video_delivered, argument));
+    }
+}
+
+/// Restores `/proc/self/task/*/comm` to `"tesmaps-wt"` after ART renames newly attached daemon
+/// threads to `"Thread-N"`, so ADPF hints and CPU telemetry keep finding the network thread.
+// Android uses OS-key TLS fallback, where `const { ... }` inside `thread_local!` still expands
+// through a helper closure that trips clippy::missing_const_for_thread_local.
+#[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
+fn keep_thread_name() {
+    #[cfg(target_os = "android")]
+    {
+        thread_local!(static NAMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        let is_ours = std::thread::current().name() == Some(crate::server::THREAD_NAME);
+        if is_ours && !NAMED.replace(true) {
+            // SAFETY: NUL-terminated static C string; PR_SET_NAME only updates the calling thread.
+            unsafe {
+                let _ = libc::prctl(
+                    libc::PR_SET_NAME,
+                    c"tesmaps-wt".as_ptr() as libc::c_ulong,
+                    0usize,
+                    0usize,
+                    0usize,
+                );
+            }
+        }
+    }
+}
+
+/// Copies a Java byte array into an owned `Vec<u8>` without pre-zeroing the buffer.
+fn read_bytes(env: &JNIEnv<'_>, array: &JByteArray<'_>) -> jni::errors::Result<Vec<u8>> {
+    let length = env.get_array_length(array)?;
+    if length <= 0 {
+        return Ok(Vec::new());
+    }
+    let mut bytes: Vec<u8> = Vec::with_capacity(length as usize);
+    let raw = env.get_raw();
+    // SAFETY: `bytes` has capacity for `length` bytes and JNI writes `[0..length)` in bounds.
+    unsafe {
+        let get = (**raw)
+            .GetByteArrayRegion
+            .ok_or(jni::errors::Error::JNIEnvMethodNotFound(
+                "GetByteArrayRegion",
+            ))?;
+        get(raw, array.as_raw(), 0, length, bytes.as_mut_ptr().cast());
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return Err(jni::errors::Error::JavaException);
+        }
+        bytes.set_len(length as usize);
+    }
+    Ok(bytes)
 }
 
 fn read_jstring(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Result<String, String> {
@@ -278,6 +397,14 @@ pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeStart<'loca
                 return 0;
             }
         };
+        let methods = match Methods::of(&mut env, &callback) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = env.exception_clear();
+                notify_error_direct(&mut env, &callback, &format!("callback method missing: {e}"));
+                return 0;
+            }
+        };
 
         let params = match ServerParams::from_strings(&bind_ip_str, port, secret_str, &virtual_ip_str)
         {
@@ -288,12 +415,14 @@ pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeStart<'loca
             }
         };
 
+        let options = current_global_options();
         let callbacks: Arc<dyn ServerCallbacks> = Arc::new(JniCallbacks {
             jvm,
             callback: global_cb,
+            methods,
         });
 
-        match TesmapsServer::start_owned(params, callbacks) {
+        match TesmapsServer::start_owned_with_options(params, options, callbacks) {
             Ok(server) => registry().insert(Arc::new(server)) as jlong,
             Err(e) => {
                 notify_error_direct(&mut env, &callback, &e.to_string());
@@ -303,6 +432,26 @@ pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeStart<'loca
     }));
 
     result.unwrap_or(0)
+}
+
+/// Applies behavioral QUIC options to all running servers (for subsequent connections) and stores
+/// them globally for any server started later.
+#[no_mangle]
+pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeSetOptions<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    congestion_mode: jint,
+    long_queue: jboolean,
+    datagram_touch: jboolean,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let options = NetworkOptions {
+            congestion_mode: CongestionMode::from_code(congestion_mode),
+            long_queue: long_queue != JNI_FALSE,
+            datagram_touch: datagram_touch != JNI_FALSE,
+        };
+        apply_global_options(registry(), options);
+    }));
 }
 
 #[no_mangle]
@@ -372,7 +521,7 @@ pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeSendAudio<'
         if !server.has_active_session() {
             return JNI_FALSE;
         }
-        let Ok(bytes) = env.convert_byte_array(frame_bytes) else {
+        let Ok(bytes) = read_bytes(&env, &frame_bytes) else {
             let _ = env.exception_clear();
             return JNI_FALSE;
         };
@@ -402,7 +551,7 @@ pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeSendControl
         if !server.has_active_session() {
             return JNI_FALSE;
         }
-        let Ok(bytes) = env.convert_byte_array(json_utf8) else {
+        let Ok(bytes) = read_bytes(&env, &json_utf8) else {
             let _ = env.exception_clear();
             return JNI_FALSE;
         };
@@ -438,6 +587,15 @@ pub extern "system" fn Java_com_tesmaps_net_WebTransportBridge_nativeGetCertInfo
 mod tests {
     use super::*;
 
+    struct NoopCallbacks;
+    impl ServerCallbacks for NoopCallbacks {
+        fn on_client_connected(&self, _: &str) {}
+        fn on_client_disconnected(&self, _: &str) {}
+        fn on_control_message(&self, _: &[u8]) {}
+        fn on_touch_event(&self, _: &[u8]) {}
+        fn on_server_error(&self, _: &str) {}
+    }
+
     #[test]
     fn slice_bounds_validation_checks_negatives_and_overflow() {
         assert_eq!(validate_slice_bounds(100, 0, 100), Some((0, 100)));
@@ -458,11 +616,37 @@ mod tests {
     }
 
     #[test]
-    fn handle_registry_lookup_and_removal() {
+    fn handle_registry_lookup_all_and_global_options_propagation() {
         let reg = HandleRegistry::new();
         assert!(reg.get(0).is_none());
         assert!(reg.get(-5).is_none());
         assert!(reg.get(1).is_none());
+        assert!(reg.all().is_empty());
         assert!(reg.remove(0).is_none());
+
+        let params =
+            ServerParams::from_strings("127.0.0.1", 0, "TESMAPS1".into(), "127.0.0.1").unwrap();
+        let server = Arc::new(TesmapsServer::start_owned(params, Arc::new(NoopCallbacks)).unwrap());
+        let id = reg.insert(Arc::clone(&server));
+        assert_eq!(reg.all().len(), 1);
+        assert!(reg.get(id).is_some());
+
+        let updated = NetworkOptions {
+            congestion_mode: CongestionMode::Hotspot,
+            long_queue: true,
+            datagram_touch: true,
+        };
+        apply_global_options(&reg, updated);
+        assert_eq!(current_global_options(), updated);
+        assert_eq!(server.options(), updated);
+
+        // Restore 0.4.1 default so global OPTIONS does not leak across tests.
+        apply_global_options(&reg, NetworkOptions::default());
+        assert_eq!(current_global_options(), NetworkOptions::default());
+        assert_eq!(server.options(), NetworkOptions::default());
+
+        let removed = reg.remove(id).unwrap();
+        removed.stop();
+        assert!(reg.all().is_empty());
     }
 }

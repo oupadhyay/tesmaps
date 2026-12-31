@@ -11,4 +11,5 @@
     public void onControlMessage(byte[]);
     public void onTouchEvent(byte[]);
     public void onServerError(java.lang.String);
+    public void onVideoDelivered(int);
 }

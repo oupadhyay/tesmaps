@@ -184,4 +184,122 @@ class WebTransportBridgeTest {
         assertFalse(bridge.sendVideoSlice(42L, buf, Int.MAX_VALUE, 1, true))
         assertEquals(2, directCalls)
     }
+
+    @Test
+    fun congestionModeCodesAndDefaultNetworkOptionsMatch041() {
+        assertEquals(0, WebTransportBridge.CongestionMode.CUBIC.code)
+        assertEquals("cubic", WebTransportBridge.CongestionMode.CUBIC.id)
+        assertEquals(1, WebTransportBridge.CongestionMode.BBR.code)
+        assertEquals("bbr", WebTransportBridge.CongestionMode.BBR.id)
+        assertEquals(2, WebTransportBridge.CongestionMode.HOTSPOT.code)
+        assertEquals("hotspot", WebTransportBridge.CongestionMode.HOTSPOT.id)
+
+        assertEquals(WebTransportBridge.CongestionMode.CUBIC, WebTransportBridge.CongestionMode.fromCode(0))
+        assertEquals(WebTransportBridge.CongestionMode.BBR, WebTransportBridge.CongestionMode.fromCode(1))
+        assertEquals(WebTransportBridge.CongestionMode.HOTSPOT, WebTransportBridge.CongestionMode.fromCode(2))
+        assertEquals(WebTransportBridge.CongestionMode.CUBIC, WebTransportBridge.CongestionMode.fromCode(-1))
+        assertEquals(WebTransportBridge.CongestionMode.CUBIC, WebTransportBridge.CongestionMode.fromCode(99))
+
+        val defaults = WebTransportBridge.NetworkOptions()
+        assertEquals(WebTransportBridge.CongestionMode.CUBIC, defaults.congestionMode)
+        assertFalse(defaults.longQueue)
+        assertFalse(defaults.datagramTouch)
+    }
+
+    @Test
+    fun setOptionsDelegatesToBackendAndDegradesGracefullyWithoutNativeLib() {
+        // Without native lib, setOptions must be a safe no-op.
+        val unloadedBridge = WebTransportBridge()
+        unloadedBridge.setOptions(
+            WebTransportBridge.NetworkOptions(
+                congestionMode = WebTransportBridge.CongestionMode.HOTSPOT,
+                longQueue = true,
+                datagramTouch = true,
+            ),
+        )
+
+        val recorded = mutableListOf<WebTransportBridge.NetworkOptions>()
+        val backend = object : WebTransportBridge.Backend {
+            override fun start(
+                bindIp: String,
+                port: Int,
+                secret: String,
+                virtualIp: String,
+                callback: WebTransportBridge.NativeCallback,
+            ): Long = 1L
+
+            override fun stop(handle: Long) = Unit
+            override fun setOptions(options: WebTransportBridge.NetworkOptions) {
+                recorded.add(options)
+            }
+
+            override fun sendVideo(handle: Long, frameBytes: ByteArray, isKeyframe: Boolean): Boolean = true
+            override fun sendAudio(handle: Long, frameBytes: ByteArray): Boolean = true
+            override fun sendControl(handle: Long, jsonUtf8: ByteArray): Boolean = true
+            override fun getCertInfoJson(secret: String, virtualIp: String): String = "{}"
+        }
+
+        val bridge = WebTransportBridge(backend = backend)
+        val cases = listOf(
+            WebTransportBridge.NetworkOptions(),
+            WebTransportBridge.NetworkOptions(WebTransportBridge.CongestionMode.BBR, longQueue = true, datagramTouch = true),
+            WebTransportBridge.NetworkOptions(WebTransportBridge.CongestionMode.HOTSPOT, longQueue = true, datagramTouch = false),
+        )
+        cases.forEach { bridge.setOptions(it) }
+        assertEquals(cases, recorded)
+    }
+
+    @Test
+    fun nativeCallbackOnVideoDeliveredSupportsDefaultNoopAndOverrides() {
+        var deliveredTotal = 0
+        val defaultCallback = object : WebTransportBridge.NativeCallback {
+            override fun onClientConnected(remoteAddr: String) = Unit
+            override fun onClientDisconnected(reason: String) = Unit
+            override fun onControlMessage(jsonUtf8: ByteArray) = Unit
+            override fun onTouchEvent(touchBytes: ByteArray) = Unit
+            override fun onServerError(message: String) = Unit
+        }
+        // Default method must be callable without crashing.
+        defaultCallback.onVideoDelivered(5)
+
+        val trackingBackend = object : WebTransportBridge.Backend {
+            override fun start(
+                bindIp: String,
+                port: Int,
+                secret: String,
+                virtualIp: String,
+                callback: WebTransportBridge.NativeCallback,
+            ): Long {
+                callback.onVideoDelivered(3)
+                callback.onVideoDelivered(4)
+                return 9L
+            }
+
+            override fun stop(handle: Long) = Unit
+            override fun sendVideo(handle: Long, frameBytes: ByteArray, isKeyframe: Boolean): Boolean = true
+            override fun sendAudio(handle: Long, frameBytes: ByteArray): Boolean = true
+            override fun sendControl(handle: Long, jsonUtf8: ByteArray): Boolean = true
+            override fun getCertInfoJson(secret: String, virtualIp: String): String = "{}"
+        }
+
+        val bridge = WebTransportBridge(backend = trackingBackend)
+        val handle = bridge.start(
+            bindIp = "0.0.0.0",
+            port = 4433,
+            secret = "TESMAPS1",
+            virtualIp = "9.9.0.1",
+            callback = object : WebTransportBridge.NativeCallback {
+                override fun onClientConnected(remoteAddr: String) = Unit
+                override fun onClientDisconnected(reason: String) = Unit
+                override fun onControlMessage(jsonUtf8: ByteArray) = Unit
+                override fun onTouchEvent(touchBytes: ByteArray) = Unit
+                override fun onServerError(message: String) = Unit
+                override fun onVideoDelivered(frames: Int) {
+                    deliveredTotal += frames
+                }
+            },
+        )
+        assertEquals(9L, handle)
+        assertEquals(7, deliveredTotal)
+    }
 }

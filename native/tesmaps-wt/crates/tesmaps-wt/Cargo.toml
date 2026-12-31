@@ -24,3 +24,6 @@ wtransport = { version = "0.7", default-features = false, features = ["ring", "q
 
 [target.'cfg(target_os = "android")'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "rt-multi-thread", "test-util"] }

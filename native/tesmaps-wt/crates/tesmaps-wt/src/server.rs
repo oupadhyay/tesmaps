@@ -1,14 +1,15 @@
-//! WebTransport (HTTP/3 + QUIC) server for tesmaps with BBR congestion control,
-//! low-latency UDP socket tuning, zero-copy pooled video streaming, and unreliable
-//! datagram touch reception alongside the reliable control bidirectional stream.
+//! WebTransport (HTTP/3 + QUIC) server for tesmaps with selectable congestion control
+//! (`Cubic`, `Bbr`, `Hotspot`), flag-gated video queue capacity (`60` vs `180`) and datagram
+//! touch reception, zero-copy pooled video streaming, and exact-once delivery callbacks.
 
 use crate::bbr::TesmapsBbrConfig;
-use crate::video_queue::{VideoQueue, VIDEO_QUEUE_CAPACITY};
+use crate::link::{LinkState, PROBE};
+use crate::video::send_video;
+use crate::video_queue::{VideoQueue, LONG_VIDEO_QUEUE_CAPACITY, SHORT_VIDEO_QUEUE_CAPACITY};
 use crate::wire::{
-    is_valid_touch_datagram, write_control_frame_with_buf, write_video_frame_bytes,
+    is_heartbeat_datagram, is_valid_touch_datagram, write_control_frame_with_buf,
     ControlFrameReader, MSG_TYPE_AUDIO_PCM, MSG_TYPE_CONTROL_JSON, MSG_TYPE_TOUCH_BINARY,
 };
-use bytes::BytesMut;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -21,20 +22,23 @@ use wtransport::endpoint::endpoint_side;
 use wtransport::quinn;
 use wtransport::{Connection, Endpoint, Identity, ServerConfig, VarInt};
 
+pub const THREAD_NAME: &str = "tesmaps-wt";
 const CONTROL_CHANNEL_CAP: usize = 64;
 const AUDIO_CHANNEL_CAP: usize = 32;
-const DEFAULT_ROLLOVER_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// Each rollover timer wakeup burns idle power on Android; the deterministic certificate changes
+/// every 13 days, and incoming connections also check the current epoch on accept.
+const DEFAULT_ROLLOVER_CHECK_INTERVAL: Duration = Duration::from_secs(600);
 
-/// QUIC initial RTT estimate for Tesla cabin Wi-Fi (default 333ms is >20x too slow for loss/PTO).
-const QUIC_INITIAL_RTT: Duration = Duration::from_millis(15);
+/// QUIC initial RTT estimate for `CongestionMode::Bbr` on cabin Wi-Fi.
+const QUIC_BBR_INITIAL_RTT: Duration = Duration::from_millis(15);
 const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
-const QUIC_SEND_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
-const QUIC_STREAM_RECV_WINDOW_BYTES: u32 = 256 * 1024;
-const QUIC_CONN_RECV_WINDOW_BYTES: u32 = 1024 * 1024;
-const QUIC_DATAGRAM_BUFFER_BYTES: usize = 64 * 1024;
+const QUIC_BBR_SEND_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
+const QUIC_BBR_STREAM_RECV_WINDOW_BYTES: u32 = 256 * 1024;
+const QUIC_BBR_CONN_RECV_WINDOW_BYTES: u32 = 1024 * 1024;
+const QUIC_BBR_DATAGRAM_BUFFER_BYTES: usize = 64 * 1024;
 
-/// Preferred UDP socket send buffer sizes (fallback gracefully on OS caps like macOS maxsockbuf).
+/// Preferred UDP socket send buffer sizes for `CongestionMode::Bbr` (fallback on OS caps).
 const UDP_SND_BUF_CANDIDATES: [usize; 3] = [1024 * 1024, 512 * 1024, 256 * 1024];
 const UDP_RCV_BUF_BYTES: usize = 256 * 1024;
 
@@ -57,12 +61,54 @@ pub enum ServerError {
     },
 }
 
+/// QUIC congestion control and socket profile matching `WebTransportBridge.CongestionMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(i32)]
+pub enum CongestionMode {
+    /// Stock `quinn` CUBIC and stock QUIC/UDP defaults (exact 0.4.1 behavior).
+    #[default]
+    Cubic = 0,
+    /// Custom `TesmapsBbr` congestion controller + low-latency QUIC windows and UDP socket tuning.
+    Bbr = 1,
+    /// Pause-tolerant `HotspotConfig` controller + 128 KiB bounded in-QUIC video pacing + silence probes.
+    Hotspot = 2,
+}
+
+impl CongestionMode {
+    /// Converts a JNI integer code (`0 = Cubic`, `1 = Bbr`, `2 = Hotspot`; unknown -> `Cubic`).
+    pub fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::Bbr,
+            2 => Self::Hotspot,
+            _ => Self::Cubic,
+        }
+    }
+}
+
+/// Behavioral QUIC transport flags applied to new client connections.
+///
+/// Defaults match `0.4.1` verbatim (`Cubic`, 60-frame video queue, unreliable datagram touches off).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NetworkOptions {
+    pub congestion_mode: CongestionMode,
+    pub long_queue: bool,
+    pub datagram_touch: bool,
+}
+
 pub trait ServerCallbacks: Send + Sync + 'static {
     fn on_client_connected(&self, remote_addr: &str);
     fn on_client_disconnected(&self, reason: &str);
     fn on_control_message(&self, json_utf8: &[u8]);
     fn on_touch_event(&self, touch_bytes: &[u8]);
     fn on_server_error(&self, message: &str);
+
+    /// Reports that `frames` more accepted video frames have left the phone (ACKed by QUIC or
+    /// evicted from the queue). Every frame for which `send_video` / `send_video_with` returned
+    /// `true` is reported at most once (exactly once while its client stays connected).
+    /// Called on the network thread: return quickly.
+    fn on_video_delivered(&self, frames: u32) {
+        let _ = frames;
+    }
 }
 
 pub struct ServerParams {
@@ -120,6 +166,7 @@ struct SharedState {
     next_session_id: AtomicU64,
     active_epoch: AtomicU64,
     total_dropped_video: AtomicU64,
+    options: watch::Sender<NetworkOptions>,
 }
 
 pub struct TesmapsServer {
@@ -131,40 +178,59 @@ pub struct TesmapsServer {
 }
 
 impl TesmapsServer {
-    /// Starts the server with its own dedicated multi-threaded Tokio runtime.
-    /// Intended for Android JNI and synchronous callers.
+    /// Starts the server with its own dedicated single-thread Tokio runtime using default
+    /// `0.4.1` [`NetworkOptions`]. Intended for Android JNI and synchronous callers.
     pub fn start_owned(
         params: ServerParams,
         callbacks: Arc<dyn ServerCallbacks>,
     ) -> Result<Self, ServerError> {
+        Self::start_owned_with_options(params, NetworkOptions::default(), callbacks)
+    }
+
+    /// Starts the server with its own dedicated single-thread Tokio runtime and explicit
+    /// initial [`NetworkOptions`].
+    pub fn start_owned_with_options(
+        params: ServerParams,
+        options: NetworkOptions,
+        callbacks: Arc<dyn ServerCallbacks>,
+    ) -> Result<Self, ServerError> {
         let runtime = RuntimeBuilder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("tesmaps-wt")
+            // A second worker thread only adds futex wakeups: every packet and frame touches the same connection.
+            .worker_threads(1)
+            .thread_name(THREAD_NAME)
             .enable_all()
             .on_thread_start(configure_worker_thread)
             .build()
             .map_err(ServerError::Runtime)?;
 
         let handle = runtime.handle().clone();
-        match Self::start_internal(handle, Some(runtime), params, callbacks) {
-            Ok(server) => Ok(server),
-            Err(e) => Err(e),
-        }
+        Self::start_internal(handle, Some(runtime), params, options, callbacks)
     }
 
-    /// Starts the server on an existing Tokio runtime (for async tests and desktop demo).
+    /// Starts the server on an existing Tokio runtime using default `0.4.1` [`NetworkOptions`].
     pub fn start_on_handle(
         handle: RuntimeHandle,
         params: ServerParams,
         callbacks: Arc<dyn ServerCallbacks>,
     ) -> Result<Self, ServerError> {
-        Self::start_internal(handle, None, params, callbacks)
+        Self::start_on_handle_with_options(handle, params, NetworkOptions::default(), callbacks)
+    }
+
+    /// Starts the server on an existing Tokio runtime with explicit initial [`NetworkOptions`].
+    pub fn start_on_handle_with_options(
+        handle: RuntimeHandle,
+        params: ServerParams,
+        options: NetworkOptions,
+        callbacks: Arc<dyn ServerCallbacks>,
+    ) -> Result<Self, ServerError> {
+        Self::start_internal(handle, None, params, options, callbacks)
     }
 
     fn start_internal(
         handle: RuntimeHandle,
         owned_runtime: Option<Runtime>,
         params: ServerParams,
+        options: NetworkOptions,
         callbacks: Arc<dyn ServerCallbacks>,
     ) -> Result<Self, ServerError> {
         let epoch_provider: Arc<dyn Fn() -> u64 + Send + Sync> = params
@@ -175,11 +241,7 @@ impl TesmapsServer {
         let initial_cert = generate_cert(&params.secret, initial_epoch, params.virtual_ip)?;
         let identity = identity_from_cert(&initial_cert)?;
         let bind_addr = SocketAddr::new(params.bind_ip, params.port);
-        let udp_socket = bind_tuned_udp_socket(bind_addr).map_err(|source| ServerError::Bind {
-            addr: bind_addr,
-            source,
-        })?;
-        let wt_config = build_wt_server_config_with_socket(udp_socket, identity);
+        let wt_config = build_initial_wt_server_config(bind_addr, identity, options)?;
 
         let endpoint = {
             let _enter = handle.enter();
@@ -195,6 +257,7 @@ impl TesmapsServer {
             next_session_id: AtomicU64::new(1),
             active_epoch: AtomicU64::new(initial_epoch),
             total_dropped_video: AtomicU64::new(0),
+            options: watch::Sender::new(options),
         });
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -213,6 +276,7 @@ impl TesmapsServer {
                 loop_virtual_ip,
                 epoch_provider,
                 loop_rollover_interval,
+                options.congestion_mode,
                 loop_shared,
                 callbacks,
                 shutdown_rx,
@@ -236,6 +300,23 @@ impl TesmapsServer {
 
     pub fn active_epoch(&self) -> u64 {
         self.shared.active_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Returns the currently configured [`NetworkOptions`] for future connections.
+    pub fn options(&self) -> NetworkOptions {
+        *self.shared.options.borrow()
+    }
+
+    /// Applies updated [`NetworkOptions`] for subsequent client connections without restarting
+    /// the server or interrupting an active session.
+    ///
+    /// Note: QUIC `TransportConfig` changes (`Cubic` / `Bbr` / `Hotspot`) take effect via
+    /// `endpoint.reload_config(..., false)` (`quinn::Endpoint::set_server_config`); `socket2`
+    /// UDP buffer tuning applies when the server starts in `CongestionMode::Bbr`.
+    pub fn set_options(&self, options: NetworkOptions) {
+        self.shared
+            .options
+            .send_if_modified(|current| std::mem::replace(current, options) != options);
     }
 
     /// Returns true if a WebTransport client session is currently active.
@@ -275,7 +356,7 @@ impl TesmapsServer {
     /// Zero-copy pooled pre-framed video send: checks out a recycled `[4B len LE][payload]` buffer
     /// from the active session's [`VideoQueue`], invokes `fill` to populate the `payload_len`-byte
     /// payload directly (e.g., via JNI `GetByteArrayRegion`), and enqueues it for single-write QUIC
-    /// delivery. If no client is connected, `fill` is never called.
+    /// delivery. If no client is connected or the frame would be dropped, `fill` is never called.
     pub fn send_video_with<F>(&self, payload_len: usize, is_keyframe: bool, fill: F) -> bool
     where
         F: FnOnce(&mut [u8]) -> bool,
@@ -390,7 +471,7 @@ fn configure_worker_thread() {
         // SAFETY: PR_SET_NAME copies up to 16 bytes (including NUL terminator) into task->comm.
         let _ = libc::prctl(
             libc::PR_SET_NAME,
-            b"tesmaps-wt\0".as_ptr() as libc::c_ulong,
+            c"tesmaps-wt".as_ptr() as libc::c_ulong,
             0usize,
             0usize,
             0usize,
@@ -412,34 +493,47 @@ fn identity_from_cert(cert: &GeneratedCert) -> Result<Identity, ServerError> {
     ))
 }
 
-/// Builds the tuned QUIC transport config shared by initial startup and epoch-rollover reloads.
-fn build_transport_config() -> quinn::TransportConfig {
+/// Builds the QUIC `TransportConfig` for the requested [`CongestionMode`].
+pub(crate) fn build_transport_config(mode: CongestionMode) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
+    transport
+        .keep_alive_interval(Some(QUIC_KEEP_ALIVE_INTERVAL))
+        .max_idle_timeout(Some(
+            QUIC_IDLE_TIMEOUT
+                .try_into()
+                .expect("20s is a valid QUIC idle timeout"),
+        ));
 
-    // Low-latency BBR (fixes quinn-proto's startup 200ms ProbeRtt stall and batched-ACK BW bug)
-    // avoids both CUBIC's 50% cwnd collapse on cabin Wi-Fi loss and megabyte bufferbloat.
-    transport.congestion_controller_factory(Arc::new(TesmapsBbrConfig::default()));
-    // Cabin Wi-Fi RTT is single-digit ms; 15ms gives >20x faster initial loss detection than 333ms.
-    transport.initial_rtt(QUIC_INITIAL_RTT);
-    // Bounded send window keeps video queuing tight while leaving headroom above client stream rwnd
-    // so the high-priority Control+Audio stream is never starved by connection flow control.
-    transport.send_window(QUIC_SEND_WINDOW_BYTES);
-    transport.send_fairness(false);
-    transport.stream_receive_window(quinn::VarInt::from_u32(QUIC_STREAM_RECV_WINDOW_BYTES));
-    transport.receive_window(quinn::VarInt::from_u32(QUIC_CONN_RECV_WINDOW_BYTES));
-    transport.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_BUFFER_BYTES));
-    transport.datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER_BYTES);
-    transport.max_idle_timeout(Some(
-        QUIC_IDLE_TIMEOUT
-            .try_into()
-            .expect("20s is a valid QUIC idle timeout"),
-    ));
-    transport.keep_alive_interval(Some(QUIC_KEEP_ALIVE_INTERVAL));
+    match mode {
+        CongestionMode::Cubic => {
+            // Exact 0.4.1 behavior: stock quinn CUBIC and default QUIC windows / initial RTT.
+        }
+        CongestionMode::Bbr => {
+            // Low-latency BBR (fixes quinn-proto's startup 200ms ProbeRtt stall and batched-ACK BW bug)
+            // avoids both CUBIC's 50% cwnd collapse on cabin Wi-Fi loss and megabyte bufferbloat.
+            transport
+                .congestion_controller_factory(Arc::new(TesmapsBbrConfig::default()))
+                .initial_rtt(QUIC_BBR_INITIAL_RTT)
+                .send_window(QUIC_BBR_SEND_WINDOW_BYTES)
+                .send_fairness(false)
+                .stream_receive_window(quinn::VarInt::from_u32(QUIC_BBR_STREAM_RECV_WINDOW_BYTES))
+                .receive_window(quinn::VarInt::from_u32(QUIC_BBR_CONN_RECV_WINDOW_BYTES))
+                .datagram_receive_buffer_size(Some(QUIC_BBR_DATAGRAM_BUFFER_BYTES))
+                .datagram_send_buffer_size(QUIC_BBR_DATAGRAM_BUFFER_BYTES);
+        }
+        CongestionMode::Hotspot => {
+            // Pause-tolerant Hotspot controller + 100ms initial RTT; video stream bounds in-QUIC
+            // bytes via LinkState::video_limit() (64-128 KiB) and sends 1-byte probes during silence.
+            transport
+                .initial_rtt(crate::link::INITIAL_RTT)
+                .congestion_controller_factory(Arc::new(crate::link::HotspotConfig));
+        }
+    }
 
     transport
 }
 
-/// Binds a UDP socket tuned for low-latency video streaming with generous `SO_SNDBUF`/`SO_RCVBUF`.
+/// Binds a UDP socket tuned for `CongestionMode::Bbr` with generous `SO_SNDBUF`/`SO_RCVBUF`.
 ///
 /// Note: DSCP/TOS is intentionally not set at the socket level because `quinn-udp` attaches a
 /// per-packet `IP_TOS` / `IPV6_TCLASS` ECN cmsg with the upper 6 DSCP bits zeroed on every
@@ -466,21 +560,40 @@ fn bind_tuned_udp_socket(bind_addr: SocketAddr) -> std::io::Result<std::net::Udp
     Ok(std::net::UdpSocket::from(socket))
 }
 
-fn build_wt_server_config_with_socket(
-    udp_socket: std::net::UdpSocket,
+fn build_initial_wt_server_config(
+    bind_addr: SocketAddr,
     identity: Identity,
-) -> ServerConfig {
-    ServerConfig::builder()
-        .with_bind_socket(udp_socket)
-        .with_custom_transport(identity, build_transport_config())
-        .build()
+    options: NetworkOptions,
+) -> Result<ServerConfig, ServerError> {
+    let transport = build_transport_config(options.congestion_mode);
+    match options.congestion_mode {
+        CongestionMode::Bbr => {
+            let udp_socket =
+                bind_tuned_udp_socket(bind_addr).map_err(|source| ServerError::Bind {
+                    addr: bind_addr,
+                    source,
+                })?;
+            Ok(ServerConfig::builder()
+                .with_bind_socket(udp_socket)
+                .with_custom_transport(identity, transport)
+                .build())
+        }
+        CongestionMode::Cubic | CongestionMode::Hotspot => Ok(ServerConfig::builder()
+            .with_bind_address(bind_addr)
+            .with_custom_transport(identity, transport)
+            .build()),
+    }
 }
 
 /// Builds a ServerConfig for `endpoint.reload_config(..., false)` without re-binding UDP.
-fn build_wt_server_config_for_reload(bind_addr: SocketAddr, identity: Identity) -> ServerConfig {
+fn build_wt_server_config_for_reload(
+    bind_addr: SocketAddr,
+    identity: Identity,
+    options: NetworkOptions,
+) -> ServerConfig {
     ServerConfig::builder()
         .with_bind_address(bind_addr)
-        .with_custom_transport(identity, build_transport_config())
+        .with_custom_transport(identity, build_transport_config(options.congestion_mode))
         .build()
 }
 
@@ -492,11 +605,12 @@ async fn run_accept_loop(
     virtual_ip: Ipv4Addr,
     epoch_provider: Arc<dyn Fn() -> u64 + Send + Sync>,
     rollover_interval: Duration,
+    mut loaded_mode: CongestionMode,
     shared: Arc<SharedState>,
     callbacks: Arc<dyn ServerCallbacks>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut loaded_epoch = shared.active_epoch.load(Ordering::Relaxed);
+    let mut options_rx = shared.options.subscribe();
     let mut rollover_tick = tokio::time::interval(rollover_interval);
     rollover_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Consume the immediate first tick so we wait one full interval before checking again.
@@ -510,46 +624,51 @@ async fn run_accept_loop(
                     break;
                 }
             }
-            _ = rollover_tick.tick() => {
-                let now_epoch = epoch_provider();
-                if now_epoch != loaded_epoch {
-                    match generate_cert(&secret, now_epoch, virtual_ip)
-                        .map_err(ServerError::from)
-                        .and_then(|c| identity_from_cert(&c))
-                    {
-                        Ok(identity) => {
-                            let new_cfg = build_wt_server_config_for_reload(bind_addr, identity);
-                            match endpoint.reload_config(new_cfg, false) {
-                                Ok(()) => {
-                                    loaded_epoch = now_epoch;
-                                    shared.active_epoch.store(now_epoch, Ordering::Relaxed);
-                                    tracing::info!(
-                                        epoch = now_epoch,
-                                        virtual_ip = %virtual_ip,
-                                        "rotated deterministic WebTransport certificate for new 13-day epoch"
-                                    );
-                                }
-                                Err(e) => {
-                                    let msg = format!("failed to reload TLS config on epoch rollover: {e}");
-                                    tracing::error!("{msg}");
-                                    callbacks.on_server_error(&msg);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let msg = format!("failed to generate rotated cert for epoch {now_epoch}: {e}");
-                            tracing::error!("{msg}");
-                            callbacks.on_server_error(&msg);
-                        }
+            Ok(()) = options_rx.changed() => {
+                let next_options = *options_rx.borrow_and_update();
+                if next_options.congestion_mode != loaded_mode {
+                    let epoch = shared.active_epoch.load(Ordering::Relaxed);
+                    if load_certificate(
+                        &endpoint,
+                        bind_addr,
+                        &secret,
+                        virtual_ip,
+                        epoch,
+                        next_options,
+                        &shared,
+                        &*callbacks,
+                    ) {
+                        loaded_mode = next_options.congestion_mode;
                     }
                 }
             }
+            _ = rollover_tick.tick() => {
+                rotate_certificate(
+                    &endpoint,
+                    bind_addr,
+                    &secret,
+                    virtual_ip,
+                    epoch_provider(),
+                    &shared,
+                    &*callbacks,
+                );
+            }
             incoming = endpoint.accept() => {
+                rotate_certificate(
+                    &endpoint,
+                    bind_addr,
+                    &secret,
+                    virtual_ip,
+                    epoch_provider(),
+                    &shared,
+                    &*callbacks,
+                );
                 let sess_shared = Arc::clone(&shared);
                 let sess_callbacks = Arc::clone(&callbacks);
                 let sess_shutdown = shutdown_rx.clone();
                 tokio::spawn(async move {
-                    handle_incoming_session(incoming, sess_shared, sess_callbacks, sess_shutdown).await;
+                    handle_incoming_session(incoming, sess_shared, sess_callbacks, sess_shutdown)
+                        .await;
                 });
             }
         }
@@ -578,6 +697,68 @@ async fn run_accept_loop(
 
     endpoint.close(VarInt::from_u32(0), b"server_stop");
     let _ = tokio::time::timeout(Duration::from_millis(250), endpoint.wait_idle()).await;
+}
+
+/// Loads the certificate of `epoch` if the server still serves another epoch. Open connections stay.
+fn rotate_certificate(
+    endpoint: &Endpoint<endpoint_side::Server>,
+    bind_addr: SocketAddr,
+    secret: &str,
+    virtual_ip: Ipv4Addr,
+    epoch: u64,
+    shared: &SharedState,
+    callbacks: &dyn ServerCallbacks,
+) {
+    if epoch != shared.active_epoch.load(Ordering::Relaxed) {
+        let options = *shared.options.borrow();
+        let _ = load_certificate(
+            endpoint, bind_addr, secret, virtual_ip, epoch, options, shared, callbacks,
+        );
+    }
+}
+
+/// Reloads the endpoint's server config with `epoch`'s deterministic cert and `options`.
+#[allow(clippy::too_many_arguments)]
+fn load_certificate(
+    endpoint: &Endpoint<endpoint_side::Server>,
+    bind_addr: SocketAddr,
+    secret: &str,
+    virtual_ip: Ipv4Addr,
+    epoch: u64,
+    options: NetworkOptions,
+    shared: &SharedState,
+    callbacks: &dyn ServerCallbacks,
+) -> bool {
+    let loaded = generate_cert(secret, epoch, virtual_ip)
+        .map_err(ServerError::from)
+        .and_then(|cert| identity_from_cert(&cert))
+        .map_err(|e| e.to_string())
+        .and_then(|identity| {
+            endpoint
+                .reload_config(
+                    build_wt_server_config_for_reload(bind_addr, identity, options),
+                    false,
+                )
+                .map_err(|e| e.to_string())
+        });
+    match loaded {
+        Ok(()) => {
+            shared.active_epoch.store(epoch, Ordering::Relaxed);
+            tracing::info!(
+                epoch,
+                virtual_ip = %virtual_ip,
+                ?options,
+                "loaded WebTransport certificate and transport options"
+            );
+            true
+        }
+        Err(e) => {
+            let msg = format!("failed to reload WebTransport config for epoch {epoch}: {e}");
+            tracing::error!("{msg}");
+            callbacks.on_server_error(&msg);
+            false
+        }
+    }
 }
 
 async fn handle_incoming_session(
@@ -610,10 +791,16 @@ async fn handle_incoming_session(
         }
     };
 
+    let session_options = *shared.options.borrow();
     let session_id = shared.next_session_id.fetch_add(1, Ordering::Relaxed);
     let (control_tx, control_rx) = mpsc::channel::<Vec<u8>>(CONTROL_CHANNEL_CAP);
     let (audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>(AUDIO_CHANNEL_CAP);
-    let video_queue = Arc::new(VideoQueue::new(VIDEO_QUEUE_CAPACITY));
+    let capacity = if session_options.long_queue {
+        LONG_VIDEO_QUEUE_CAPACITY
+    } else {
+        SHORT_VIDEO_QUEUE_CAPACITY
+    };
+    let video_queue = Arc::new(VideoQueue::new(capacity));
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
 
     let new_session = Arc::new(ActiveSession {
@@ -652,54 +839,14 @@ async fn handle_incoming_session(
 
     callbacks.on_client_connected(&remote_addr);
 
-    // Task A: Server -> Client Video Unidirectional Stream.
-    let video_conn = Arc::clone(&connection);
-    let video_q = Arc::clone(&video_queue);
-    let mut video_cancel_rx = cancel_rx.clone();
-    let video_task = tokio::spawn(async move {
-        let opening = match video_conn.open_uni().await {
-            Ok(op) => op,
-            Err(e) => {
-                tracing::debug!("video open_uni failed: {e}");
-                return;
-            }
-        };
-        let mut video_send = match opening.await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::debug!("video uni stream init failed: {e}");
-                return;
-            }
-        };
-        // Lower priority than Control+Audio stream so touch/ping/audio never stall behind IDR frames.
-        video_send.set_priority(0);
-
-        let mut header_slab = BytesMut::with_capacity(4096);
-        loop {
-            tokio::select! {
-                biased;
-                res = video_cancel_rx.changed() => {
-                    if res.is_err() || *video_cancel_rx.borrow() {
-                        break;
-                    }
-                }
-                pkt = video_q.pop_bytes(&mut header_slab) => {
-                    match pkt {
-                        Some(frame) => {
-                            if let Err(e) = write_video_frame_bytes(&mut video_send, frame).await {
-                                tracing::debug!("video stream write ended: {e}");
-                                break;
-                            }
-                            // Yield cooperatively via Tokio budget so video bursts cannot starve Control+Audio.
-                            tokio::task::consume_budget().await;
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-        let _ = video_send.finish().await;
-    });
+    // Task A: Server -> Client Video Unidirectional Stream (pooled zero-copy + delivery reporting
+    // + optional Hotspot pacing/probes).
+    let video_task = tokio::spawn(run_video_stream(
+        Arc::clone(&connection),
+        Arc::clone(&video_queue),
+        Arc::clone(&callbacks),
+        cancel_rx.clone(),
+    ));
 
     // Task B: Client-opened Control Bidirectional Stream (JSON 0x01, Audio 0x02, Touch 0x10).
     let ctrl_conn = Arc::clone(&connection);
@@ -710,7 +857,10 @@ async fn handle_incoming_session(
             .await;
     });
 
-    // Task C: Unreliable WebTransport Datagram Touch Receiver (0x10 MOVE events with zero HOL).
+    // Task C: Unreliable WebTransport Datagram Receiver.
+    // Always drains `[0x00]` heartbeat datagrams silently; dispatches valid `0x10` touches only
+    // when `session_options.datagram_touch` is true.
+    let accept_datagram_touch = session_options.datagram_touch;
     let dgram_conn = Arc::clone(&connection);
     let dgram_callbacks = Arc::clone(&callbacks);
     let mut dgram_cancel_rx = cancel_rx.clone();
@@ -727,7 +877,10 @@ async fn handle_incoming_session(
                     match dgram {
                         Ok(d) => {
                             let bytes: &[u8] = &d;
-                            if is_valid_touch_datagram(bytes) {
+                            if is_heartbeat_datagram(bytes) {
+                                continue;
+                            }
+                            if accept_datagram_touch && is_valid_touch_datagram(bytes) {
                                 dgram_callbacks.on_touch_event(bytes);
                             }
                         }
@@ -787,6 +940,44 @@ async fn handle_incoming_session(
     if was_active {
         callbacks.on_client_disconnected(&disconnect_reason);
     }
+}
+
+async fn run_video_stream(
+    connection: Arc<Connection>,
+    queue: Arc<VideoQueue>,
+    callbacks: Arc<dyn ServerCallbacks>,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let mut stream = tokio::select! {
+        biased;
+        res = cancel_rx.changed() => {
+            let _ = res;
+            return;
+        }
+        opened = async {
+            match connection.open_uni().await {
+                Ok(opening) => opening.await.map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            }
+        } => {
+            match opened {
+                Ok(stream) => stream,
+                Err(e) => {
+                    tracing::debug!("cannot open video uni stream: {e}");
+                    return;
+                }
+            }
+        }
+    };
+
+    // Lower priority than Control+Audio stream so touch/ping/audio never stall behind IDR frames.
+    stream.set_priority(0);
+    let link = LinkState::of(connection.quic_connection());
+    let probe = || {
+        let _ = connection.send_datagram(PROBE);
+    };
+    let report = |frames| callbacks.on_video_delivered(frames);
+    send_video(stream.quic_stream_mut(), &queue, link, probe, report).await;
 }
 
 async fn run_control_bidi_stream(
@@ -892,12 +1083,36 @@ async fn run_control_bidi_stream(
     let _ = tokio::join!(reader, writer);
 }
 
+/// QUIC configurations of the phone and a trusting car, for virtual-clock tests without a socket.
+#[cfg(test)]
+pub(crate) fn test_configs(
+    phone: SocketAddr,
+    transport: quinn::TransportConfig,
+) -> (quinn::ServerConfig, quinn::ClientConfig) {
+    let certs =
+        tesmaps_cert::generate_epoch_window("TESMAPS1", current_epoch(), Ipv4Addr::LOCALHOST)
+            .unwrap();
+    let server = ServerConfig::builder()
+        .with_bind_address(phone)
+        .with_custom_transport(identity_from_cert(&certs[0]).unwrap(), transport)
+        .build();
+    let hashes = certs
+        .iter()
+        .map(|c| wtransport::tls::Sha256Digest::new(c.sha256_hash));
+    let client = wtransport::ClientConfig::builder()
+        .with_bind_default()
+        .with_server_certificate_hashes(hashes)
+        .build();
+    (server.quic_config().clone(), client.quic_config().clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bbr::TesmapsBbr;
     use crate::wire::{read_control_frame, write_control_frame};
     use std::net::Ipv4Addr;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU32, AtomicUsize};
     use std::time::Instant;
     use wtransport::tls::Sha256Digest;
     use wtransport::ClientConfig;
@@ -905,6 +1120,7 @@ mod tests {
     struct TestCallbacks {
         connected: AtomicUsize,
         disconnected: AtomicUsize,
+        delivered: AtomicU32,
         controls: Mutex<Vec<Vec<u8>>>,
         touches: Mutex<Vec<Vec<u8>>>,
         touch_rx_times: Mutex<Vec<Instant>>,
@@ -916,6 +1132,7 @@ mod tests {
             Self {
                 connected: AtomicUsize::new(0),
                 disconnected: AtomicUsize::new(0),
+                delivered: AtomicU32::new(0),
                 controls: Mutex::new(Vec::new()),
                 touches: Mutex::new(Vec::new()),
                 touch_rx_times: Mutex::new(Vec::new()),
@@ -941,6 +1158,44 @@ mod tests {
         fn on_server_error(&self, message: &str) {
             self.errors.lock().unwrap().push(message.to_string());
         }
+        fn on_video_delivered(&self, frames: u32) {
+            self.delivered.fetch_add(frames, Ordering::SeqCst);
+        }
+    }
+
+    fn build_client_endpoint(epoch: u64) -> Endpoint<endpoint_side::Client> {
+        let certs =
+            tesmaps_cert::generate_epoch_window("TESMAPS1", epoch, Ipv4Addr::LOCALHOST).unwrap();
+        let hashes: Vec<Sha256Digest> = certs
+            .iter()
+            .map(|c| Sha256Digest::new(c.sha256_hash))
+            .collect();
+        let client_cfg = ClientConfig::builder()
+            .with_bind_default()
+            .with_server_certificate_hashes(hashes)
+            .build();
+        Endpoint::client(client_cfg).expect("client endpoint")
+    }
+
+    #[test]
+    fn default_network_options_and_codes_match_0_4_1() {
+        let opts = NetworkOptions::default();
+        assert_eq!(opts.congestion_mode, CongestionMode::Cubic);
+        assert!(!opts.long_queue);
+        assert!(!opts.datagram_touch);
+
+        assert_eq!(CongestionMode::Cubic as i32, 0);
+        assert_eq!(CongestionMode::Bbr as i32, 1);
+        assert_eq!(CongestionMode::Hotspot as i32, 2);
+        assert_eq!(CongestionMode::from_code(0), CongestionMode::Cubic);
+        assert_eq!(CongestionMode::from_code(1), CongestionMode::Bbr);
+        assert_eq!(CongestionMode::from_code(2), CongestionMode::Hotspot);
+        assert_eq!(CongestionMode::from_code(-1), CongestionMode::Cubic);
+        assert_eq!(CongestionMode::from_code(99), CongestionMode::Cubic);
+
+        let params =
+            ServerParams::from_strings("127.0.0.1", 0, "TESMAPS1".into(), "127.0.0.1").unwrap();
+        assert_eq!(params.rollover_check_interval, Duration::from_secs(600));
     }
 
     #[tokio::test]
@@ -963,20 +1218,8 @@ mod tests {
                 .expect("start server");
         let port = server.local_addr().port();
 
-        // Build WebTransport client pinned strictly via serverCertificateHashes (3-epoch window).
         let ep0 = epoch_clock.load(Ordering::SeqCst);
-        let certs = tesmaps_cert::generate_epoch_window("TESMAPS1", ep0, Ipv4Addr::LOCALHOST)
-            .expect("window");
-        let hashes: Vec<Sha256Digest> = certs
-            .iter()
-            .map(|c| Sha256Digest::new(c.sha256_hash))
-            .collect();
-
-        let client_cfg = ClientConfig::builder()
-            .with_bind_default()
-            .with_server_certificate_hashes(hashes)
-            .build();
-        let client_ep = Endpoint::client(client_cfg).expect("client endpoint");
+        let client_ep = build_client_endpoint(ep0);
         let url = format!("https://127.0.0.1:{port}/wt");
 
         let conn = client_ep.connect(&url).await.expect("connect /wt");
@@ -1022,6 +1265,15 @@ mod tests {
         let mut v_buf = vec![0u8; vlen];
         v_recv.read_exact(&mut v_buf).await.unwrap();
         assert_eq!(v_buf, video_frame);
+
+        // Wait briefly for QUIC ACK to report exact-once video delivery on Cubic.
+        for _ in 0..50 {
+            if cb.delivered.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(cb.delivered.load(Ordering::SeqCst), 1);
 
         // Verify server callbacks received both client control & touch payloads.
         assert_eq!(cb.connected.load(Ordering::SeqCst), 1);
@@ -1096,46 +1348,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn datagram_touch_e2e_delivery_latency_and_filtering() {
+    async fn datagram_touch_off_ignores_datagrams_and_heartbeats_while_bidi_touch_works() {
         let cb = Arc::new(TestCallbacks::new());
-        let params = ServerParams {
-            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: 0,
-            secret: "TESMAPS1".to_string(),
-            virtual_ip: Ipv4Addr::LOCALHOST,
-            epoch_provider: None,
-            rollover_check_interval: Duration::from_secs(30),
-        };
+        let params =
+            ServerParams::from_strings("127.0.0.1", 0, "TESMAPS1".into(), "127.0.0.1").unwrap();
+        // Default options: datagram_touch = false (0.4.1 behavior).
         let server =
             TesmapsServer::start_on_handle(tokio::runtime::Handle::current(), params, cb.clone())
                 .expect("start server");
         let port = server.local_addr().port();
 
-        let certs = tesmaps_cert::generate_epoch_window(
-            "TESMAPS1",
-            server.active_epoch(),
-            Ipv4Addr::LOCALHOST,
+        let client_ep = build_client_endpoint(server.active_epoch());
+        let conn = client_ep
+            .connect(format!("https://127.0.0.1:{port}/wt"))
+            .await
+            .unwrap();
+        let (mut c_send, _c_recv) = conn.open_bi().await.unwrap().await.unwrap();
+        let _v_recv = conn.accept_uni().await.unwrap();
+
+        // Send [0x00] heartbeats and valid 0x10 touch datagrams: all must be ignored cleanly.
+        for _ in 0..5 {
+            conn.send_datagram([0x00]).unwrap();
+            conn.send_datagram([0x10, 0x02, 0x00, 0x01, 1, 0, 100, 0, 200, 0, 0, 0])
+                .unwrap();
+        }
+
+        // Reliable touch over control bidi MUST still work.
+        let down = vec![0x10, 0x00, 0x00, 0x01, 1, 0, 100, 0, 200, 0, 0, 0];
+        write_control_frame(&mut c_send, MSG_TYPE_TOUCH_BINARY, &down)
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(cb.errors.lock().unwrap().is_empty());
+        assert_eq!(cb.disconnected.load(Ordering::SeqCst), 0);
+        assert_eq!(cb.touches.lock().unwrap().as_slice(), &[down]);
+
+        conn.close(VarInt::from_u32(0), b"done");
+        server.stop_async().await;
+    }
+
+    #[tokio::test]
+    async fn datagram_touch_on_dispatches_valid_touches_and_ignores_heartbeats_and_malformed() {
+        let cb = Arc::new(TestCallbacks::new());
+        let params =
+            ServerParams::from_strings("127.0.0.1", 0, "TESMAPS1".into(), "127.0.0.1").unwrap();
+        let options = NetworkOptions {
+            congestion_mode: CongestionMode::Cubic,
+            long_queue: false,
+            datagram_touch: true,
+        };
+        let server = TesmapsServer::start_on_handle_with_options(
+            tokio::runtime::Handle::current(),
+            params,
+            options,
+            cb.clone(),
         )
-        .unwrap();
-        let hashes: Vec<Sha256Digest> = certs
-            .iter()
-            .map(|c| Sha256Digest::new(c.sha256_hash))
-            .collect();
-        let client_cfg = ClientConfig::builder()
-            .with_bind_default()
-            .with_server_certificate_hashes(hashes)
-            .build();
-        let client_ep = Endpoint::client(client_cfg).unwrap();
+        .expect("start server");
+        let port = server.local_addr().port();
+
+        let client_ep = build_client_endpoint(server.active_epoch());
         let conn = client_ep
             .connect(format!("https://127.0.0.1:{port}/wt"))
             .await
             .unwrap();
 
-        // Open control bidi stream to prove reliable + datagram touches coexist cleanly.
         let (mut c_send, _c_recv) = conn.open_bi().await.unwrap().await.unwrap();
         let _v_recv = conn.accept_uni().await.unwrap();
 
-        // Send malformed / non-touch datagrams: server must silently ignore them.
+        // Heartbeat [0x00] and malformed datagrams must be silently ignored without error.
+        conn.send_datagram([0x00]).unwrap();
         conn.send_datagram([0x10, 0x02, 0x00, 0x01, 0, 0]).unwrap(); // too short
         conn.send_datagram([0x01, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0])
             .unwrap(); // wrong magic
@@ -1160,7 +1442,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
 
-        // Wait briefly for all 1 + 20 valid touch events.
         let expected_total = 1 + move_count;
         for _ in 0..100 {
             if cb.touches.lock().unwrap().len() >= expected_total {
@@ -1169,11 +1450,12 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
 
+        assert!(cb.errors.lock().unwrap().is_empty());
         let touches = cb.touches.lock().unwrap().clone();
         assert_eq!(
             touches.len(),
             expected_total,
-            "expected 1 reliable + {move_count} datagram touches (malformed filtered)"
+            "expected 1 reliable + {move_count} datagram touches (heartbeats/malformed filtered)"
         );
         assert!(touches.iter().any(|t| t == &down));
         let dgram_moves: Vec<&Vec<u8>> = touches.iter().filter(|t| t[1] == 0x02).collect();
@@ -1196,17 +1478,226 @@ mod tests {
         server.stop_async().await;
     }
 
+    /// Switching options via `set_options` applies to each subsequent client across all three
+    /// congestion modes, both queue capacities, and datagram touch off vs on without restart.
+    #[tokio::test]
+    async fn switched_options_count_from_the_next_connection_on() {
+        let cb = Arc::new(TestCallbacks::new());
+        let params =
+            ServerParams::from_strings("127.0.0.1", 0, "TESMAPS1".into(), "127.0.0.1").unwrap();
+        let server =
+            TesmapsServer::start_on_handle(tokio::runtime::Handle::current(), params, cb.clone())
+                .unwrap();
+        let client = build_client_endpoint(server.active_epoch());
+        let url = format!("https://127.0.0.1:{}/wt", server.local_addr().port());
+
+        let cases = [
+            NetworkOptions {
+                congestion_mode: CongestionMode::Cubic,
+                long_queue: false,
+                datagram_touch: false,
+            },
+            NetworkOptions {
+                congestion_mode: CongestionMode::Bbr,
+                long_queue: true,
+                datagram_touch: true,
+            },
+            NetworkOptions {
+                congestion_mode: CongestionMode::Hotspot,
+                long_queue: true,
+                datagram_touch: false,
+            },
+            NetworkOptions {
+                congestion_mode: CongestionMode::Cubic,
+                long_queue: false,
+                datagram_touch: true,
+            },
+        ];
+
+        for opts in cases {
+            server.set_options(opts);
+            assert_eq!(server.options(), opts);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let touches_before = cb.touches.lock().unwrap().len();
+            let page = client.connect(&url).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let session = server
+                .shared
+                .active_session
+                .read()
+                .unwrap()
+                .clone()
+                .unwrap();
+            let quic_conn = session.connection.quic_connection();
+            let is_hotspot = LinkState::of(quic_conn).has_probes();
+            let is_bbr = quic_conn
+                .congestion_state()
+                .into_any()
+                .downcast::<TesmapsBbr>()
+                .is_ok();
+            match opts.congestion_mode {
+                CongestionMode::Cubic => {
+                    assert!(!is_hotspot && !is_bbr, "expected Cubic for {opts:?}");
+                }
+                CongestionMode::Bbr => {
+                    assert!(is_bbr && !is_hotspot, "expected TesmapsBbr for {opts:?}");
+                }
+                CongestionMode::Hotspot => {
+                    assert!(is_hotspot && !is_bbr, "expected Hotspot for {opts:?}");
+                }
+            }
+
+            assert_eq!(
+                session.video_queue.capacity(),
+                if opts.long_queue {
+                    LONG_VIDEO_QUEUE_CAPACITY
+                } else {
+                    SHORT_VIDEO_QUEUE_CAPACITY
+                }
+            );
+
+            // Verify datagram touch gating + heartbeat tolerance on this connection.
+            page.send_datagram([0x00]).unwrap();
+            page.send_datagram([0x10, 0x02, 0x00, 0x01, 1, 0, 50, 0, 60, 0, 0, 0])
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let touches_delta = cb.touches.lock().unwrap().len() - touches_before;
+            assert_eq!(
+                touches_delta,
+                usize::from(opts.datagram_touch),
+                "unexpected datagram touch dispatch for {opts:?}"
+            );
+
+            // Without a page reading the video stream, pushing an oversized frame fills QUIC
+            // and the first refused delta proves the exact queue capacity (60 vs 180).
+            session.video_queue.push(vec![0; 40_000_000], true);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let accepted = (0..300)
+                .take_while(|_| server.send_video(vec![0; 10], false))
+                .count();
+            assert_eq!(
+                accepted,
+                if opts.long_queue {
+                    LONG_VIDEO_QUEUE_CAPACITY
+                } else {
+                    SHORT_VIDEO_QUEUE_CAPACITY
+                },
+                "unexpected queue capacity for {opts:?}"
+            );
+
+            page.close(VarInt::from_u32(0), b"done");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        server.stop_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_attempt_in_a_new_epoch_loads_its_certificate() {
+        let epoch = tesmaps_cert::current_epoch();
+        let clock = Arc::new(AtomicU64::new(epoch));
+        let server_clock = Arc::clone(&clock);
+        let params = ServerParams {
+            epoch_provider: Some(Arc::new(move || server_clock.load(Ordering::SeqCst))),
+            ..ServerParams::from_strings("127.0.0.1", 0, "TESMAPS1".into(), "127.0.0.1").unwrap()
+        };
+        let handle = tokio::runtime::Handle::current();
+        let server =
+            TesmapsServer::start_on_handle(handle, params, Arc::new(TestCallbacks::new())).unwrap();
+
+        clock.store(epoch + 1, Ordering::SeqCst);
+        let next = generate_cert("TESMAPS1", epoch + 1, Ipv4Addr::LOCALHOST).unwrap();
+        let config = ClientConfig::builder()
+            .with_bind_default()
+            .with_server_certificate_hashes([Sha256Digest::new(next.sha256_hash)])
+            .build();
+        let url = format!("https://127.0.0.1:{}/wt", server.local_addr().port());
+        let page = Endpoint::client(config).unwrap();
+        page.connect(&url).await.unwrap_err();
+        let error = page.connect(&url).await.unwrap_err();
+
+        // The rotated certificate is refused only because its future epoch has not begun yet.
+        assert!(format!("{error:?}").contains("NotValidYet"), "{error:?}");
+        server.stop_async().await;
+    }
+
+    #[tokio::test]
+    async fn on_video_delivered_exact_once_across_all_congestion_modes() {
+        for mode in [
+            CongestionMode::Cubic,
+            CongestionMode::Bbr,
+            CongestionMode::Hotspot,
+        ] {
+            let cb = Arc::new(TestCallbacks::new());
+            let params =
+                ServerParams::from_strings("127.0.0.1", 0, "TESMAPS1".into(), "127.0.0.1").unwrap();
+            let options = NetworkOptions {
+                congestion_mode: mode,
+                long_queue: false,
+                datagram_touch: false,
+            };
+            let server = TesmapsServer::start_on_handle_with_options(
+                tokio::runtime::Handle::current(),
+                params,
+                options,
+                cb.clone(),
+            )
+            .expect("start server");
+            let client_ep = build_client_endpoint(server.active_epoch());
+            let conn = client_ep
+                .connect(format!("https://127.0.0.1:{}/wt", server.local_addr().port()))
+                .await
+                .unwrap();
+            let mut v_recv = conn.accept_uni().await.unwrap();
+
+            // Send 3 raw frames via send_video and 3 pooled pre-framed frames via send_video_with.
+            for i in 0..6u8 {
+                let payload = vec![0xA0 + i; 4096];
+                if i % 2 == 0 {
+                    assert!(server.send_video(payload, i == 0));
+                } else {
+                    assert!(server.send_video_with(payload.len(), false, |dst| {
+                        dst.copy_from_slice(&payload);
+                        true
+                    }));
+                }
+            }
+
+            for i in 0..6u8 {
+                let mut len_buf = [0u8; 4];
+                v_recv.read_exact(&mut len_buf).await.unwrap();
+                let vlen = u32::from_le_bytes(len_buf) as usize;
+                assert_eq!(vlen, 4096);
+                let mut got = vec![0u8; vlen];
+                v_recv.read_exact(&mut got).await.unwrap();
+                assert!(got.iter().all(|&b| b == 0xA0 + i));
+            }
+
+            for _ in 0..100 {
+                if cb.delivered.load(Ordering::SeqCst) >= 6 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                cb.delivered.load(Ordering::SeqCst),
+                6,
+                "mode {mode:?} must report 6 frames exactly once"
+            );
+
+            conn.close(VarInt::from_u32(0), b"done");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(cb.delivered.load(Ordering::SeqCst), 6);
+            server.stop_async().await;
+        }
+    }
+
     #[tokio::test]
     async fn send_video_with_pooled_prefixed_matches_wire_contract() {
         let cb = Arc::new(TestCallbacks::new());
-        let params = ServerParams {
-            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: 0,
-            secret: "TESMAPS1".to_string(),
-            virtual_ip: Ipv4Addr::LOCALHOST,
-            epoch_provider: None,
-            rollover_check_interval: Duration::from_secs(30),
-        };
+        let params =
+            ServerParams::from_strings("127.0.0.1", 0, "TESMAPS1".into(), "127.0.0.1").unwrap();
         let server =
             TesmapsServer::start_on_handle(tokio::runtime::Handle::current(), params, cb.clone())
                 .expect("start server");
@@ -1220,21 +1711,7 @@ mod tests {
         assert!(!fill_called);
 
         let port = server.local_addr().port();
-        let certs = tesmaps_cert::generate_epoch_window(
-            "TESMAPS1",
-            server.active_epoch(),
-            Ipv4Addr::LOCALHOST,
-        )
-        .unwrap();
-        let hashes: Vec<Sha256Digest> = certs
-            .iter()
-            .map(|c| Sha256Digest::new(c.sha256_hash))
-            .collect();
-        let client_cfg = ClientConfig::builder()
-            .with_bind_default()
-            .with_server_certificate_hashes(hashes)
-            .build();
-        let client_ep = Endpoint::client(client_cfg).unwrap();
+        let client_ep = build_client_endpoint(server.active_epoch());
         let conn = client_ep
             .connect(format!("https://127.0.0.1:{port}/wt"))
             .await
@@ -1266,6 +1743,13 @@ mod tests {
             assert_eq!(&got, expected);
         }
 
+        for _ in 0..100 {
+            if cb.delivered.load(Ordering::SeqCst) >= 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(cb.delivered.load(Ordering::SeqCst), 5);
         assert_eq!(server.dropped_video_frames(), 0);
         conn.close(VarInt::from_u32(0), b"done");
         server.stop_async().await;
@@ -1295,18 +1779,25 @@ mod tests {
     }
 
     #[test]
-    fn tuned_udp_socket_and_transport_config_build_cleanly() {
+    fn tuned_udp_socket_and_all_transport_configs_build_cleanly() {
         let sock = bind_tuned_udp_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .expect("tuned UDP socket binds on localhost");
         assert!(sock.local_addr().unwrap().port() > 0);
-        let _transport = build_transport_config();
+        for mode in [
+            CongestionMode::Cubic,
+            CongestionMode::Bbr,
+            CongestionMode::Hotspot,
+        ] {
+            let _transport = build_transport_config(mode);
+        }
     }
 
     #[tokio::test]
-    async fn sustained_video_load_keeps_ping_and_datagram_touch_responsive() {
+    async fn sustained_bbr_video_load_keeps_ping_and_datagram_touch_responsive() {
         struct EchoCallbacks {
             server: Mutex<Option<Arc<TesmapsServer>>>,
             touches: AtomicUsize,
+            delivered: AtomicU32,
             touch_rx_times: Mutex<Vec<Instant>>,
         }
         impl ServerCallbacks for EchoCallbacks {
@@ -1324,43 +1815,37 @@ mod tests {
             fn on_server_error(&self, msg: &str) {
                 panic!("unexpected server error: {msg}");
             }
+            fn on_video_delivered(&self, frames: u32) {
+                self.delivered.fetch_add(frames, Ordering::SeqCst);
+            }
         }
 
         let cb = Arc::new(EchoCallbacks {
             server: Mutex::new(None),
             touches: AtomicUsize::new(0),
+            delivered: AtomicU32::new(0),
             touch_rx_times: Mutex::new(Vec::new()),
         });
-        let params = ServerParams {
-            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: 0,
-            secret: "TESMAPS1".to_string(),
-            virtual_ip: Ipv4Addr::LOCALHOST,
-            epoch_provider: None,
-            rollover_check_interval: Duration::from_secs(30),
+        let params =
+            ServerParams::from_strings("127.0.0.1", 0, "TESMAPS1".into(), "127.0.0.1").unwrap();
+        let options = NetworkOptions {
+            congestion_mode: CongestionMode::Bbr,
+            long_queue: false,
+            datagram_touch: true,
         };
         let server = Arc::new(
-            TesmapsServer::start_on_handle(tokio::runtime::Handle::current(), params, cb.clone())
-                .expect("start server"),
+            TesmapsServer::start_on_handle_with_options(
+                tokio::runtime::Handle::current(),
+                params,
+                options,
+                cb.clone(),
+            )
+            .expect("start server"),
         );
         *cb.server.lock().unwrap() = Some(Arc::clone(&server));
         let port = server.local_addr().port();
 
-        let certs = tesmaps_cert::generate_epoch_window(
-            "TESMAPS1",
-            server.active_epoch(),
-            Ipv4Addr::LOCALHOST,
-        )
-        .unwrap();
-        let hashes: Vec<Sha256Digest> = certs
-            .iter()
-            .map(|c| Sha256Digest::new(c.sha256_hash))
-            .collect();
-        let client_cfg = ClientConfig::builder()
-            .with_bind_default()
-            .with_server_certificate_hashes(hashes)
-            .build();
-        let client_ep = Endpoint::client(client_cfg).unwrap();
+        let client_ep = build_client_endpoint(server.active_epoch());
         let conn = client_ep
             .connect(format!("https://127.0.0.1:{port}/wt"))
             .await
@@ -1369,8 +1854,6 @@ mod tests {
         let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await.unwrap().await.unwrap();
         let mut video_recv = conn.accept_uni().await.unwrap();
 
-        // Blast 300 x 64KiB frames using pooled send_video_with and wait until 100 frames have
-        // flowed through steady-state BBR before measuring mid-stream ping & datagram touch RTT.
         let total_frames = 300usize;
         let frame_size = 64 * 1024usize;
         let in_flight = Arc::new(AtomicUsize::new(0));
@@ -1408,7 +1891,6 @@ mod tests {
             }
         });
 
-        // Wait until steady-state video blast is well underway (100+ frames received).
         while received_frames.load(Ordering::Relaxed) < 100 {
             tokio::task::yield_now().await;
         }
@@ -1416,7 +1898,6 @@ mod tests {
         let ping_payload = br#"{"type":"ping","seq":99}"#;
         let touch_dgram = [0x10u8, 0x02, 0x00, 0x01, 1, 0, 0, 128, 0, 64, 0, 0];
         let mut ping_rtts_us = Vec::with_capacity(20);
-        let mut dgram_tx_times = Vec::with_capacity(20);
 
         for _ in 0..20 {
             let t0 = Instant::now();
@@ -1426,21 +1907,22 @@ mod tests {
             let reply = read_control_frame(&mut ctrl_recv).await.unwrap();
             assert!(reply.is_some());
             ping_rtts_us.push(t0.elapsed().as_micros());
-
-            dgram_tx_times.push(Instant::now());
             conn.send_datagram(touch_dgram).unwrap();
         }
 
         prod_task.await.unwrap();
         rx_task.await.unwrap();
 
-        for _ in 0..50 {
-            if cb.touches.load(Ordering::Relaxed) >= 20 {
+        for _ in 0..100 {
+            if cb.touches.load(Ordering::Relaxed) >= 20
+                && cb.delivered.load(Ordering::SeqCst) >= total_frames as u32
+            {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(cb.touches.load(Ordering::Relaxed), 20);
+        assert_eq!(cb.delivered.load(Ordering::SeqCst), total_frames as u32);
         assert_eq!(server.dropped_video_frames(), 0);
 
         ping_rtts_us.sort_unstable();

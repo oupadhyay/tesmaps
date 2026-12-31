@@ -299,6 +299,13 @@ fn map_quinn_write_err(err: wtransport::quinn::WriteError) -> StreamWriteError {
     }
 }
 
+/// Returns true for a 1-byte `[0x00]` keep-alive/probe datagram sent by client heartbeats
+/// or server silence probes. Always ignored cleanly in both datagram-touch modes.
+#[inline]
+pub fn is_heartbeat_datagram(bytes: &[u8]) -> bool {
+    bytes == [0x00]
+}
+
 /// Validates an inbound WebTransport unreliable datagram carrying a binary touch event (`0x10`).
 /// Format matches `encodeTouchPayload`: `[0x10][action][actionIndex][pointerCount][8B * count]`.
 #[inline]
@@ -431,5 +438,11 @@ mod tests {
         let mut too_many = vec![0x10, 0x02, 0x00, 11];
         too_many.extend_from_slice(&[0u8; 88]);
         assert!(!is_valid_touch_datagram(&too_many));
+
+        // Heartbeat [0x00] datagrams are recognized and never treated as touch events.
+        assert!(is_heartbeat_datagram(&[0x00]));
+        assert!(!is_heartbeat_datagram(&[]));
+        assert!(!is_heartbeat_datagram(&[0x00, 0x00]));
+        assert!(!is_valid_touch_datagram(&[0x00]));
     }
 }
