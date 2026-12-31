@@ -298,4 +298,114 @@ class WebSocketHubTest {
             assertTrue("Expected > ${WebSocketHub.SHORT_VIDEO_QUEUE} accepted with LONG_VIDEO_QUEUE, got $accepted", accepted >= WebSocketHub.LONG_VIDEO_QUEUE)
         }
     }
+
+    @Test
+    fun clientReplacementNeverLeaksFramesOrDoubleFiresOnVideoDelivered() {
+        val localEvents = LinkedBlockingQueue<String>()
+        val inReplaceWindow = java.util.concurrent.CountDownLatch(1)
+        val allowReplaceFinish = java.util.concurrent.CountDownLatch(1)
+        val replaceAttempted = AtomicInteger(0)
+        val replaceAccepted = AtomicInteger(0)
+        val postConnectDelivered = AtomicInteger(0)
+        val connectedEpoch = AtomicInteger(0)
+        lateinit var testHub: WebSocketHub
+
+        testHub = WebSocketHub(
+            callback = object : ClientCallback {
+                override fun onClientConnected(remoteAddr: String) {
+                    val epoch = connectedEpoch.incrementAndGet()
+                    localEvents.add("connected-$epoch")
+                }
+
+                override fun onClientDisconnected(reason: String) {
+                    localEvents.add("disconnected: $reason")
+                    if (reason == "replaced by new client") {
+                        // Hold inside disconnect callback while a sender thread tries to enqueue frames.
+                        inReplaceWindow.countDown()
+                        allowReplaceFinish.await(5, SECONDS)
+                    }
+                }
+
+                override fun onControlMessage(jsonUtf8: ByteArray) = Unit
+                override fun onTouchEvent(touchBytes: ByteArray) = Unit
+            },
+            onVideoDelivered = { frames ->
+                if (connectedEpoch.get() >= 2) {
+                    postConnectDelivered.addAndGet(frames)
+                }
+            },
+        ) { WebSocketHub.authToken("TESMAPS1") }
+
+        val localServer = LocalWebServer(webSockets = testHub) { null }
+        localServer.serve(ServerSocket(0, 50, InetAddress.getLoopbackAddress()))
+        try {
+            // 1. Connect client 1 behind a stalled socket and enqueue frames into its backlog.
+            val stalled = Socket().apply {
+                receiveBufferSize = 4 * 1024
+                connect(InetSocketAddress("127.0.0.1", localServer.port))
+                getOutputStream().write(
+                    (
+                        "GET /ws?auth=${WebSocketHub.authToken("TESMAPS1")} HTTP/1.1\r\nUpgrade: websocket\r\n" +
+                            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: abc\r\n\r\n"
+                        ).toByteArray(),
+                )
+            }
+            assertEquals("connected-1", localEvents.poll(5, SECONDS))
+            val staleFrame = ByteArray(32_000) { 0x11 }.also { it[0] = WireFormat.TYPE_VIDEO.toByte() }
+            repeat(20) { testHub.sendVideoSlice(staleFrame, 0, staleFrame.size, isKeyframe = it == 0) }
+
+            // 2. Start connecting client 2 (which replaces client 1) in the background.
+            val second = Client()
+            val secondFuture = HttpClient.newHttpClient().newWebSocketBuilder()
+                .buildAsync(URI("ws://127.0.0.1:${localServer.port}/ws?auth=${WebSocketHub.authToken("TESMAPS1")}"), second)
+
+            // Wait until serve() is inside onClientDisconnected("replaced by new client").
+            assertTrue(inReplaceWindow.await(5, SECONDS))
+
+            // 3. Hammer sendVideoSlice during the replacement window: active MUST be null so ZERO frames leak!
+            val leakedCandidate = ByteArray(64) { 0x22 }.also { it[0] = WireFormat.TYPE_VIDEO.toByte() }
+            repeat(50) {
+                replaceAttempted.incrementAndGet()
+                if (testHub.sendVideoSlice(leakedCandidate, 0, leakedCandidate.size, isKeyframe = false)) {
+                    replaceAccepted.incrementAndGet()
+                }
+            }
+            assertEquals(50, replaceAttempted.get())
+            assertEquals("No frames may be accepted during client replacement", 0, replaceAccepted.get())
+
+            // Allow replacement to complete and simultaneously drain stalled client 1 so its writeLoop unblocks.
+            allowReplaceFinish.countDown()
+            val ws2 = secondFuture.get(5, SECONDS)
+            assertEquals("disconnected: replaced by new client", localEvents.poll(5, SECONDS))
+            assertEquals("connected-2", localEvents.poll(5, SECONDS))
+
+            // Drain client 1's socket; its writeLoop must NOT emit any onVideoDelivered into client 2's epoch!
+            runCatching {
+                stalled.soTimeout = 500
+                val buf = ByteArray(32_768)
+                val input = stalled.getInputStream()
+                while (input.read(buf) > 0) Unit
+            }
+            stalled.close()
+            Thread.sleep(100)
+            assertEquals("Old client must not fire onVideoDelivered after replacement", 0, postConnectDelivered.get())
+            assertNull("New client must not receive pre-connect or stale frames", second.received.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS))
+
+            // 4. Send 4 post-connect frames to client 2 and verify exact 1:1 receipt and delivery count.
+            repeat(4) { idx ->
+                val fresh = ByteArray(128) { (0x40 + idx).toByte() }.also { it[0] = WireFormat.TYPE_VIDEO.toByte() }
+                assertTrue(testHub.sendVideoSlice(fresh, 0, fresh.size, isKeyframe = idx == 0))
+                assertArrayEquals(fresh, second.received.poll(5, SECONDS))
+            }
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (postConnectDelivered.get() < 4 && System.nanoTime() < deadline) Thread.sleep(5)
+            Thread.sleep(50)
+            assertEquals(4, postConnectDelivered.get())
+
+            ws2.sendClose(WebSocket.NORMAL_CLOSURE, "").get(5, SECONDS)
+            assertEquals("disconnected: closed by client", localEvents.poll(5, SECONDS))
+        } finally {
+            localServer.stop()
+        }
+    }
 }

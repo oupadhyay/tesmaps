@@ -1,5 +1,6 @@
 package com.tesmaps.app
 
+import android.os.ParcelFileDescriptor
 import com.tesmaps.aap.AapMicrophone
 import com.tesmaps.aap.AapSession
 import com.tesmaps.aap.AapSessionOptions
@@ -107,5 +108,46 @@ class AndroidAutoSourceTest {
         hook.afterRead()
         hook.afterRead()
         assertEquals(1, attempts)
+    }
+
+    @Test
+    fun kernelOptionSetAfterCloseIsSafeNoOpAndConcurrentCloseNeverRacesSet() {
+        var applied = 0
+        val option = QuickAck.KernelOption(ParcelFileDescriptor(null)) { applied++ }
+        option.set()
+        assertEquals(1, applied)
+
+        // Closing prevents any further setsockopt calls and is idempotent.
+        option.close()
+        option.set()
+        option.set()
+        option.close()
+        assertEquals(1, applied)
+
+        // Missing descriptor is also a safe no-op.
+        val missing = QuickAck.KernelOption(null) { applied++ }
+        missing.set()
+        missing.close()
+        assertEquals(1, applied)
+
+        // Concurrent set() vs close() must be serialized so applyQuickAck never runs after close() returns.
+        repeat(50) {
+            val closedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+            val violated = java.util.concurrent.atomic.AtomicBoolean(false)
+            val concurrentOpt = QuickAck.KernelOption(ParcelFileDescriptor(null)) {
+                if (closedFlag.get()) violated.set(true)
+            }
+            val stop = java.util.concurrent.atomic.AtomicBoolean(false)
+            val reader = Thread {
+                while (!stop.get()) concurrentOpt.set()
+            }.apply { start() }
+            Thread.yield()
+            concurrentOpt.close()
+            closedFlag.set(true)
+            Thread.sleep(1)
+            stop.set(true)
+            reader.join(2_000)
+            assertFalse("set() ran after close() returned", violated.get())
+        }
     }
 }

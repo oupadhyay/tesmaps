@@ -274,6 +274,47 @@ class ThermalGovernorTest {
     }
 
     @Test
+    fun disablingThermalGovWhileSteppedDownRestoresTargetEvenWhenDisconnected() {
+        var nowMs = 0L
+        val gov = ThermalGovernor(initialPreset = VideoPreset.P1080_60, clockMs = { nowMs })
+        gov.evaluate(2)
+        nowMs += 45_000L
+        assertEquals(VideoPreset.P720_60, gov.evaluate(2)!!.to)
+        assertTrue(gov.isSteppedDown)
+
+        // Disabling Flag.THERMAL_GOV while stepped down returns targetPreset (P1080_60) regardless of streamWanted().
+        val restored = SmokeTestForegroundService.resolveThermalGovernorToggle(
+            governor = gov,
+            enabled = false,
+            activePreset = VideoPreset.P720_60,
+        )
+        assertEquals(VideoPreset.P1080_60, restored)
+        assertFalse(gov.isSteppedDown)
+        assertEquals(VideoPreset.P1080_60, gov.currentPreset)
+        assertEquals(VideoPreset.P1080_60, gov.targetPreset)
+
+        // Disabling when already at target returns null.
+        assertNull(
+            SmokeTestForegroundService.resolveThermalGovernorToggle(
+                governor = gov,
+                enabled = false,
+                activePreset = VideoPreset.P1080_60,
+            ),
+        )
+
+        // Re-enabling anchors governor timers to activePreset and returns null.
+        assertNull(
+            SmokeTestForegroundService.resolveThermalGovernorToggle(
+                governor = gov,
+                enabled = true,
+                activePreset = VideoPreset.P720_60,
+            ),
+        )
+        assertEquals(VideoPreset.P720_60, gov.currentPreset)
+        assertEquals(VideoPreset.P720_60, gov.targetPreset)
+    }
+
+    @Test
     fun androidAutoSourceDeliverVideoBufferFramesInPlaceWithZeroCopy() {
         var deliveredBuf: ByteArray? = null
         var deliveredOffset = -1

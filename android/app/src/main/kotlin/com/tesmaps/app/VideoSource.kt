@@ -78,15 +78,37 @@ class QuickAck(private val socket: Option, private val isOn: () -> Boolean) : Aa
         socket.close()
     }
 
-    class KernelOption(socket: Socket) : Option {
+    class KernelOption internal constructor(
+        private var descriptor: ParcelFileDescriptor?,
+        private val applyQuickAck: (java.io.FileDescriptor?) -> Unit = { fd ->
+            if (fd != null) Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, TCP_QUICKACK, 1)
+        },
+    ) : Option {
         // A second descriptor of the same socket: Android has no public way to the first one.
-        private val descriptor: ParcelFileDescriptor? = runCatching { ParcelFileDescriptor.fromSocket(socket) }.getOrNull()
+        constructor(socket: Socket) : this(
+            descriptor = try {
+                ParcelFileDescriptor.fromSocket(socket)
+            } catch (_: Throwable) {
+                null
+            },
+        )
 
-        override fun set() =
-            Os.setsockoptInt(checkNotNull(descriptor).fileDescriptor, OsConstants.IPPROTO_TCP, TCP_QUICKACK, 1)
+        private var closed = false
 
+        @Synchronized
+        override fun set() {
+            if (closed) return
+            val fd = descriptor ?: return
+            applyQuickAck(fd.fileDescriptor)
+        }
+
+        @Synchronized
         override fun close() {
-            descriptor?.close()
+            if (closed) return
+            closed = true
+            val fd = descriptor
+            descriptor = null
+            fd?.close()
         }
     }
 
@@ -295,11 +317,6 @@ class AndroidAutoSource(
     override fun setMaxFps(fps: Int) {
         maxFps = fps
         session?.setMaxFps(fps)
-    }
-
-    /** Forwards downstream delivery confirmations to the active [AapSession] when flow control is active. */
-    fun onVideoDelivered(frames: Int) {
-        if (frames > 0) session?.onVideoDelivered(frames)
     }
 
     override fun setNightMode(night: Boolean) {

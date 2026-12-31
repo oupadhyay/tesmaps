@@ -881,21 +881,15 @@ class SmokeTestForegroundService : Service() {
     private fun onThermalGovernorFlagChanged(enabled: Boolean) {
         serviceScope.launch {
             synchronized(encoderLock) {
-                if (enabled) {
-                    thermalGovernor.reset(activeVideoPreset)
-                } else {
-                    val target = thermalGovernor.targetPreset
-                    val wasSteppedDown = thermalGovernor.isSteppedDown
-                    thermalGovernor.reset(target)
-                    if (wasSteppedDown && streamWanted() && target != activeVideoPreset) {
-                        telemetry.recordEvent("thermal_governor", "disabled restoring ${activeVideoPreset.id}->${target.id}")
-                        applyPictureSwitchLocked(
-                            preset = target,
-                            viewport = activeViewport,
-                            persistPreset = false,
-                            sendPresetToClient = false,
-                        )
-                    }
+                val restorePreset = resolveThermalGovernorToggle(thermalGovernor, enabled, activeVideoPreset)
+                if (restorePreset != null) {
+                    telemetry.recordEvent("thermal_governor", "disabled restoring ${activeVideoPreset.id}->${restorePreset.id}")
+                    applyPictureSwitchLocked(
+                        preset = restorePreset,
+                        viewport = activeViewport,
+                        persistPreset = false,
+                        sendPresetToClient = false,
+                    )
                 }
             }
         }
@@ -1565,6 +1559,25 @@ class SmokeTestForegroundService : Service() {
             tuning.flags.filterTo(mutableSetOf()) { it in AAP_SESSION_INIT_FLAGS }
 
         internal fun isThermalGovernorActive(tuning: Tuning): Boolean = Flag.THERMAL_GOV in tuning
+
+        /**
+         * Updates [governor] when `Flag.THERMAL_GOV` toggles, returning the user's target preset to restore
+         * (even if currently disconnected) when disabled while stepped down, or `null` if no preset switch is needed.
+         */
+        internal fun resolveThermalGovernorToggle(
+            governor: ThermalGovernor,
+            enabled: Boolean,
+            activePreset: VideoPreset,
+        ): VideoPreset? {
+            if (enabled) {
+                governor.reset(activePreset)
+                return null
+            }
+            val target = governor.targetPreset
+            val wasSteppedDown = governor.isSteppedDown
+            governor.reset(target)
+            return if (wasSteppedDown && target != activePreset) target else null
+        }
 
         const val ACTION_START = "com.tesmaps.app.action.START"
         const val ACTION_STOP = "com.tesmaps.app.action.STOP"

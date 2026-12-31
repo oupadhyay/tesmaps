@@ -38,6 +38,7 @@ class WebSocketHub(
     private val token: () -> String?,
 ) {
     private val lock = Any()
+    private val lifecycleLock = Any()
     @Volatile
     private var active: Session? = null
 
@@ -53,9 +54,16 @@ class WebSocketHub(
     fun sendControl(jsonUtf8: ByteArray): Boolean = active?.offer(jsonUtf8, isAudio = false) ?: false
 
     fun disconnect(reason: String) {
-        val session = synchronized(lock) { active.also { active = null } } ?: return
-        session.close()
-        callback.onClientDisconnected(reason)
+        synchronized(lifecycleLock) {
+            val session = synchronized(lock) {
+                val old = active
+                active = null
+                old?.deactivateLocked()
+                old
+            } ?: return
+            session.close()
+            callback.onClientDisconnected(reason)
+        }
     }
 
     /** Completes the upgrade on [socket] and serves it until it closes. [raw] is the TCP socket below TLS. */
@@ -89,12 +97,24 @@ class WebSocketHub(
         socket.soTimeout = IDLE_TIMEOUT_MS
 
         val session = Session(raw, out)
-        val previous = synchronized(lock) { active.also { active = session } }
-        if (previous != null) {
-            previous.closeAsReplaced()
-            callback.onClientDisconnected("replaced by new client")
+        synchronized(lifecycleLock) {
+            // Clear active FIRST under lock so no frames enqueue into the new session during replacement
+            // and no stale delivery callback from the old session can fire after disconnect/reconnect.
+            val previous = synchronized(lock) {
+                val old = active
+                active = null
+                old?.deactivateLocked()
+                old
+            }
+            if (previous != null) {
+                previous.closeAsReplaced()
+                callback.onClientDisconnected("replaced by new client")
+            }
+            synchronized(lock) {
+                active = session
+            }
+            callback.onClientConnected("${raw.inetAddress.hostAddress}:${raw.port}")
         }
-        callback.onClientConnected("${raw.inetAddress.hostAddress}:${raw.port}")
         Thread(session::writeLoop, "tesmaps-ws-write").apply {
             isDaemon = true
             priority = Thread.MAX_PRIORITY // It carries the video.
@@ -105,8 +125,17 @@ class WebSocketHub(
             t.message ?: t.javaClass.simpleName
         }
         session.close()
-        val wasActive = synchronized(lock) { (active === session).also { if (it) active = null } }
-        if (wasActive) callback.onClientDisconnected(reason)
+        synchronized(lifecycleLock) {
+            val wasActive = synchronized(lock) {
+                val owned = active === session
+                if (owned) {
+                    active = null
+                    session.deactivateLocked()
+                }
+                owned
+            }
+            if (wasActive) callback.onClientDisconnected(reason)
+        }
     }
 
     /** True if the `auth` parameter in [target] proves knowledge of the pairing code. */
@@ -149,14 +178,26 @@ class WebSocketHub(
         private var waitingForKeyframe = false
         private var closed = false
         private var replaced = false
+        // Guarded by [lock]. Set when this session ceases to be [active] so late delivery reports are suppressed.
+        private var deactivated = false
 
         // Writer-thread-only reusable single-write buffer for control, audio, and unpooled frames.
         private var txBuf = ByteArray(4096)
 
+        /** Must be called while holding [lock]. */
+        fun deactivateLocked() {
+            deactivated = true
+        }
+
         private fun reportDelivered(frames: Int) {
             if (frames <= 0) return
-            // The frames of a replaced or closed client do not count for the new one.
-            if (active === this) onVideoDelivered(frames)
+            // Synchronized with [lock] so a replaced/closed session can never deliver a callback after
+            // [active] has been cleared or reassigned to a newer client.
+            synchronized(lock) {
+                if (active === this && !deactivated) {
+                    onVideoDelivered(frames)
+                }
+            }
         }
 
         fun offer(message: ByteArray, isAudio: Boolean): Boolean = synchronized(monitor) {
@@ -289,6 +330,8 @@ class WebSocketHub(
             synchronized(monitor) {
                 closed = true
                 replaced = true
+                clearVideoLocked()
+                videoPool.clear()
                 monitor.notifyAll()
             }
             Thread({
@@ -455,7 +498,7 @@ class WebSocketHub(
         }
 
         private fun dispatch(message: ByteArray) {
-            if (active !== this) return
+            if (synchronized(lock) { active !== this || deactivated }) return
             when (message.firstOrNull()?.toInt()) {
                 '{'.code -> callback.onControlMessage(message)
                 WireFormat.TYPE_TOUCH -> callback.onTouchEvent(message)

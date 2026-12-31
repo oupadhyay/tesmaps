@@ -149,15 +149,17 @@ class VideoBoost(context: Context, private val onEvent: (String) -> Unit) {
         // If this phone did not support creating a session for this mode, skip CPU syscalls until restart/mode change.
         if (!restart && !active) return
 
-        val cpuNs = Debug.threadCpuTimeNanos()
-        val prevCpuNs = lastCpuNs
-        lastCpuNs = cpuNs
         if (restart) {
             restart = false
             policy.reset()
             start(manager, effective)
+            // Anchor CPU clock AFTER start() so /proc/self/task scan and Binder creation never inflate the first workNs.
+            lastCpuNs = if (active) Debug.threadCpuTimeNanos() else 0L
             return
         }
+        val cpuNs = Debug.threadCpuTimeNanos()
+        val prevCpuNs = lastCpuNs
+        lastCpuNs = cpuNs
         if (prevCpuNs <= 0L) return
         val workNs = cpuNs - prevCpuNs
         if (policy.shouldReport(workNs, effective)) {

@@ -17,6 +17,7 @@ class HeatRule {
     private var coolSinceMs: Long? = null
 
     /** What the rule asks for now. */
+    @Volatile
     var fps = FULL
         private set
 
