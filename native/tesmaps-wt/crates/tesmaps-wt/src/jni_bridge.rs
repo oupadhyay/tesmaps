@@ -626,8 +626,11 @@ mod tests {
         assert_eq!(validate_slice_bounds(i32::MAX, i32::MAX, i32::MAX), None);
     }
 
+    static TEST_OPTIONS_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn handle_registry_lookup_all_and_global_options_propagation() {
+        let _guard = TEST_OPTIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let reg = HandleRegistry::new();
         assert!(reg.get(0).is_none());
         assert!(reg.get(-5).is_none());
@@ -663,6 +666,7 @@ mod tests {
 
     #[test]
     fn register_server_reconciles_options_updated_during_startup() {
+        let _guard = TEST_OPTIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let reg = HandleRegistry::new();
         // Server starts with stale Cubic options while global OPTIONS changes to Bbr before insert.
         let initial_options = NetworkOptions::default();

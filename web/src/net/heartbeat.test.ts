@@ -81,4 +81,32 @@ describe("Heartbeat", () => {
   it("returns null when no writer is available", () => {
     expect(Heartbeat.start(() => null)).toBeNull();
   });
+
+  it("invokes setInterval and clearInterval as methods on window (no Illegal invocation)", () => {
+    const { writer } = makeWriter();
+    let setReceiver: unknown = null;
+    let clearReceiver: unknown = null;
+    const fakeWindow: Record<string, unknown> = {};
+    fakeWindow.setInterval = function (this: unknown, fn: () => void, ms: number) {
+      setReceiver = this;
+      if (this !== fakeWindow) throw new TypeError("Illegal invocation");
+      return globalThis.setInterval(fn, ms);
+    };
+    fakeWindow.clearInterval = function (this: unknown, id: ReturnType<typeof globalThis.setInterval>) {
+      clearReceiver = this;
+      if (this !== fakeWindow) throw new TypeError("Illegal invocation");
+      globalThis.clearInterval(id);
+    };
+    vi.stubGlobal("window", fakeWindow);
+    try {
+      const heartbeat = Heartbeat.start(() => writer);
+      expect(heartbeat).not.toBeNull();
+      expect(setReceiver).toBe(fakeWindow);
+      heartbeat!.stop();
+      expect(clearReceiver).toBe(fakeWindow);
+    } finally {
+      vi.unstubAllGlobals();
+      writer.releaseLock();
+    }
+  });
 });

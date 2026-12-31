@@ -29,8 +29,8 @@ export class Heartbeat {
     getWriter: () => WritableStreamDefaultWriter<Uint8Array> | null,
     onWriteError?: (writer: WritableStreamDefaultWriter<Uint8Array>) => void
   ) {
-    const startTimer = typeof window !== "undefined" ? window.setInterval : globalThis.setInterval;
-    this.timer = startTimer(() => {
+    const host = typeof window !== "undefined" ? window : globalThis;
+    this.timer = host.setInterval(() => {
       if (!isHeartbeatOn(Date.now())) return;
       const writer = getWriter();
       if (!writer) return;
@@ -59,7 +59,7 @@ export class Heartbeat {
   }
 
   stop(): void {
-    const stopTimer = typeof window !== "undefined" ? window.clearInterval : globalThis.clearInterval;
-    stopTimer(this.timer as unknown as number);
+    const host = typeof window !== "undefined" ? window : globalThis;
+    host.clearInterval(this.timer as unknown as number);
   }
 }
