@@ -23,13 +23,14 @@ export function isHeartbeatOn(
 }
 
 export class Heartbeat {
-  private readonly timer: ReturnType<typeof setInterval>;
+  private readonly timer: ReturnType<typeof globalThis.setInterval>;
 
   private constructor(
     getWriter: () => WritableStreamDefaultWriter<Uint8Array> | null,
     onWriteError?: (writer: WritableStreamDefaultWriter<Uint8Array>) => void
   ) {
-    this.timer = setInterval(() => {
+    const startTimer = typeof window !== "undefined" ? window.setInterval : globalThis.setInterval;
+    this.timer = startTimer(() => {
       if (!isHeartbeatOn(Date.now())) return;
       const writer = getWriter();
       if (!writer) return;
@@ -42,7 +43,7 @@ export class Heartbeat {
           onWriteError?.(writer);
         });
       }
-    }, HEARTBEAT_MS);
+    }, HEARTBEAT_MS) as ReturnType<typeof globalThis.setInterval>;
   }
 
   /**
@@ -58,6 +59,7 @@ export class Heartbeat {
   }
 
   stop(): void {
-    clearInterval(this.timer);
+    const stopTimer = typeof window !== "undefined" ? window.clearInterval : globalThis.clearInterval;
+    stopTimer(this.timer as unknown as number);
   }
 }

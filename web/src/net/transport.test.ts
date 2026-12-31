@@ -502,6 +502,124 @@ describe("TesmapsTransport WebTransport flags ('datagram_touch' & 'heartbeat')",
 
     transport.disconnect();
   });
+
+  it("invalidates in-flight setup, handshake, and closed promises when disconnect() is called", async () => {
+    // 1. disconnect() mid-fetchPhoneSetup: resolving fetch later must NOT open WebTransport.
+    let resolveFetch!: (resp: Response) => void;
+    const { FakeWT: FetchWT } = makeFakeWebTransport({ withDatagrams: true });
+    vi.stubGlobal("WebTransport", FetchWT);
+    vi.stubGlobal(
+      "fetch",
+      () =>
+        new Promise<Response>((res) => {
+          resolveFetch = res;
+        })
+    );
+    vi.stubGlobal("window", {
+      location: { protocol: "https:", host: "127.0.0.1:4433" },
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {}
+    });
+
+    const disconnectedFetch: string[] = [];
+    const onConnectedFetch = vi.fn();
+    const t1 = new TesmapsTransport({
+      onPageBuild: async () => false,
+      onStatusChange: () => {},
+      onConnected: onConnectedFetch,
+      onDisconnected: (r) => disconnectedFetch.push(r),
+      onControlJson: () => {},
+      onVideoPacket: () => {},
+      onAudioPacket: () => {},
+      onRttUpdate: () => {}
+    });
+    t1.connect({ secret: "TESMAPS1", host: "127.0.0.1", port: 4433 });
+    t1.disconnect("Disconnected by user");
+    resolveFetch(new Response(JSON.stringify({ transport: "wt", flags: ["outage"] }), { status: 200 }));
+    await flushMicrotasks();
+    expect(FetchWT.instances).toBe(0);
+    expect(onConnectedFetch).not.toHaveBeenCalled();
+    expect(disconnectedFetch).toEqual(["Disconnected by user"]);
+    expect(t1.getStatus().state).toBe("disconnected");
+    expect(t1.getStatus().detail).toBe("Disconnected by user");
+
+    // 2. disconnect() mid-wt.ready: resolving wt.ready later must close stale WT and never connect.
+    let resolveReady!: () => void;
+    let closedCount = 0;
+    class PendingReadyWT {
+      static instances = 0;
+      readonly ready = new Promise<void>((res) => {
+        resolveReady = res;
+      });
+      readonly closed = new Promise<{ reason?: string }>(() => {});
+      readonly incomingUnidirectionalStreams = new ReadableStream<ReadableStream<Uint8Array>>({ start() {} });
+      readonly incomingBidirectionalStreams = new ReadableStream({ start() {} });
+      constructor() {
+        PendingReadyWT.instances++;
+      }
+      createBidirectionalStream() {
+        return Promise.resolve({
+          readable: new ReadableStream<Uint8Array>({ start() {} }),
+          writable: new WritableStream<Uint8Array>()
+        });
+      }
+      createUnidirectionalStream() {
+        return Promise.resolve(new WritableStream<Uint8Array>());
+      }
+      close() {
+        closedCount++;
+      }
+    }
+    stubWtBrowser(PendingReadyWT, []);
+    const disconnectedReady: string[] = [];
+    const onConnectedReady = vi.fn();
+    const t2 = new TesmapsTransport({
+      onPageBuild: async () => false,
+      onStatusChange: () => {},
+      onConnected: onConnectedReady,
+      onDisconnected: (r) => disconnectedReady.push(r),
+      onControlJson: () => {},
+      onVideoPacket: () => {},
+      onAudioPacket: () => {},
+      onRttUpdate: () => {}
+    });
+    t2.connect({ secret: "TESMAPS1", host: "127.0.0.1", port: 4433 });
+    await flushMicrotasks();
+    expect(PendingReadyWT.instances).toBe(1);
+    t2.disconnect("Disconnected by user");
+    resolveReady();
+    await flushMicrotasks();
+    expect(closedCount).toBeGreaterThanOrEqual(1);
+    expect(onConnectedReady).not.toHaveBeenCalled();
+    expect(disconnectedReady).toEqual(["Disconnected by user"]);
+    expect(t2.getStatus().state).toBe("disconnected");
+    expect(t2.getStatus().detail).toBe("Disconnected by user");
+
+    // 3. disconnect() while connected on WT: wt.closed settling must NOT emit a duplicate onDisconnected or overwrite detail.
+    const { FakeWT: LiveWT } = makeFakeWebTransport({ withDatagrams: true });
+    stubWtBrowser(LiveWT, []);
+    const disconnectedLive: string[] = [];
+    const t3 = new TesmapsTransport({
+      onPageBuild: async () => false,
+      onStatusChange: () => {},
+      onConnected: () => {},
+      onDisconnected: (r) => disconnectedLive.push(r),
+      onControlJson: () => {},
+      onVideoPacket: () => {},
+      onAudioPacket: () => {},
+      onRttUpdate: () => {}
+    });
+    t3.connect({ secret: "TESMAPS1", host: "127.0.0.1", port: 4433 });
+    await flushMicrotasks();
+    expect(t3.isConnected()).toBe(true);
+    t3.disconnect("Disconnected by user");
+    await flushMicrotasks();
+    expect(disconnectedLive).toEqual(["Disconnected by user"]);
+    expect(t3.getStatus().state).toBe("disconnected");
+    expect(t3.getStatus().detail).toBe("Disconnected by user");
+  });
 });
 
 const text = (msg: object) => new TextEncoder().encode(JSON.stringify(msg));

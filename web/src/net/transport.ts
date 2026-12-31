@@ -187,6 +187,7 @@ export class TesmapsTransport {
   }
 
   disconnect(reason = "Disconnected"): void {
+    this.generation++;
     this.autoReconnect = false;
     this.reconnectAttempt = 0;
     this.clearReconnectTimer();

@@ -18,6 +18,9 @@ const JITTER_PERCENTILE = 0.9;
 /** Ring capacity (power of two; 512 covers >8s at 60 fps, covering both 2.5s and 5s windows). */
 const RING_CAP = 512;
 const RING_MASK = RING_CAP - 1;
+/** Monotonic min-deque capacity (> RING_CAP so head===tail is unambiguously empty even at 512 live samples). */
+const MIN_CAP = RING_CAP * 2;
+const MIN_MASK = MIN_CAP - 1;
 /**
  * Anchored 1ms histogram of raw `late` relative to `histOrigin`.
  * Keeping `histOrigin <= fastest <= histOrigin + HIST_REBASE_DRIFT_MS` guarantees that
@@ -80,9 +83,10 @@ export class FramePacer<T> {
   private readonly hist = new Int16Array(HIST_BINS);
   private histOrigin = 0;
 
-  /** O(1) monotonic deque of (arrivalNow, arrivalNow - ts) for exact sliding-window minimum. */
-  private readonly minTimes = new Float64Array(RING_CAP);
-  private readonly minLates = new Float64Array(RING_CAP);
+  /** O(1) monotonic deque of (arrivalNow, arrivalNow - ts, arrRingSlot) for exact sliding-window minimum. */
+  private readonly minTimes = new Float64Array(MIN_CAP);
+  private readonly minLates = new Float64Array(MIN_CAP);
+  private readonly minSlots = new Uint16Array(MIN_CAP);
   private minHead = 0;
   private minTail = 0;
 
@@ -135,7 +139,7 @@ export class FramePacer<T> {
     let mHead = this.minHead;
     const mTail = this.minTail;
     while (mHead !== mTail && minTimes[mHead]! < cutoff) {
-      mHead = (mHead + 1) & RING_MASK;
+      mHead = (mHead + 1) & MIN_MASK;
     }
     this.minHead = mHead;
 
@@ -149,6 +153,7 @@ export class FramePacer<T> {
       this.fastest = 0;
       this.target = 0;
       this.wanted = 0;
+      this.offset = null;
       return;
     }
 
@@ -171,7 +176,7 @@ export class FramePacer<T> {
 
   /** How far playback is behind the least delay this link allows. */
   get delayMs(): number {
-    if (this.offset === null) return 0;
+    if (this.offset === null || !this.hasLast) return 0;
     const activeTarget = this.effectiveTarget(this.lastNow);
     return Math.max(0, this.offset - this.wanted + activeTarget);
   }
@@ -222,22 +227,34 @@ export class FramePacer<T> {
     // Update sliding-window minimum via monotonic deque.
     const minTimes = this.minTimes;
     const minLates = this.minLates;
+    const minSlots = this.minSlots;
     let mHead = this.minHead;
     let mTail = this.minTail;
     while (mHead !== mTail && minTimes[mHead]! < cutoff) {
-      mHead = (mHead + 1) & RING_MASK;
+      mHead = (mHead + 1) & MIN_MASK;
     }
-    while (mHead !== mTail && minLates[(mTail - 1) & RING_MASK]! >= late) {
-      mTail = (mTail - 1) & RING_MASK;
+
+    // If arrival ring is still full (e.g. >102 fps inside a 5s window), force-evict its oldest slot
+    // from both the arrival ring and the monotonic min-deque before computing fastest.
+    if (this.arrSize === RING_CAP) {
+      const evictedSlot = this.arrHead;
+      hist[arrBins[evictedSlot]!]!--;
+      this.arrHead = (evictedSlot + 1) & RING_MASK;
+      this.arrSize--;
+      if (mHead !== mTail && minSlots[mHead] === evictedSlot) {
+        mHead = (mHead + 1) & MIN_MASK;
+      }
     }
-    const nextMTail = (mTail + 1) & RING_MASK;
-    if (nextMTail === mHead) {
-      mHead = (mHead + 1) & RING_MASK;
+
+    const tail = (this.arrHead + this.arrSize) & RING_MASK;
+    while (mHead !== mTail && minLates[(mTail - 1) & MIN_MASK]! >= late) {
+      mTail = (mTail - 1) & MIN_MASK;
     }
     minTimes[mTail] = now;
     minLates[mTail] = late;
+    minSlots[mTail] = tail;
     this.minHead = mHead;
-    this.minTail = nextMTail;
+    this.minTail = (mTail + 1) & MIN_MASK;
 
     const fastest = minLates[mHead]!;
     this.fastest = fastest;
@@ -258,12 +275,6 @@ export class FramePacer<T> {
           ? HIST_OVERFLOW_BIN
           : Math.floor(rel + 0.5);
 
-    if (this.arrSize === RING_CAP) {
-      hist[arrBins[this.arrHead]!]!--;
-      this.arrHead = (this.arrHead + 1) & RING_MASK;
-      this.arrSize--;
-    }
-    const tail = (this.arrHead + this.arrSize) & RING_MASK;
     arrTimes[tail] = now;
     arrLates[tail] = late;
     arrBins[tail] = bin;
@@ -278,7 +289,7 @@ export class FramePacer<T> {
     this.lastNow = now;
     this.slew(now);
     if (this.offset === null) {
-      this.offset = Math.max(this.wanted, now - ts);
+      this.offset = this.hasLast ? Math.max(this.wanted, now - ts) : now - ts;
     } else if (this.qSize === 0 && now - ts > this.offset) {
       // Playback ran dry. Continue from this frame and catch up from there, so that the picture does not jump.
       this.offset = now - ts;
@@ -470,7 +481,7 @@ export class FramePacer<T> {
     if (this.lowLatency && this.hasLast) {
       this.wanted = this.fastest + this.effectiveTarget(now);
     }
-    if (this.offset === null || elapsed <= 0) return;
+    if (this.offset === null || !this.hasLast || elapsed <= 0) return;
     const behind = this.offset - this.wanted;
     if (behind > 0) {
       let speed: number;

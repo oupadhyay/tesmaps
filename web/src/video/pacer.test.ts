@@ -265,6 +265,54 @@ describe("FramePacer ('pacer' ON / lowLatency=true)", () => {
     expect(pacer.targetDelayMs).toBe(MAX_TARGET_DELAY_MS);
   });
 
+  it("re-anchors cleanly when setLowLatency(true) expires all arrivals under a large clock offset", () => {
+    for (const [videoTsMs, startNow] of [
+      [1_000_000, 5_000],
+      [5_000, 1_000_000]
+    ] as const) {
+      const pacer = new FramePacer<number>();
+      pacer.onArrival(videoTsMs, startNow);
+      pacer.push(1, videoTsMs, startNow);
+      expect(pacer.next(startNow, () => {})).toBe(1);
+
+      // Advance >2.5s idle so lastNow moves past the low-latency 2500ms jitter window.
+      const afterIdle = startNow + 3_000;
+      expect(pacer.next(afterIdle, () => {})).toBeNull();
+
+      // Turning low-latency ON expires all buffered arrivals; offset must clear rather than slew toward 0.
+      pacer.setLowLatency(true);
+      expect(pacer.delayMs).toBe(0);
+
+      // Even if a decoded frame is pushed before the next arrival, offset re-anchors cleanly.
+      pacer.push(2, videoTsMs + 3_000, afterIdle);
+      expect(pacer.delayMs).toBe(0);
+      expect(pacer.next(afterIdle + 16, () => {})).toBe(2);
+
+      // Next arrival + push anchors normal delay tracking with zero corruption.
+      pacer.onArrival(videoTsMs + 3_032, afterIdle + 32);
+      pacer.push(3, videoTsMs + 3_032, afterIdle + 32);
+      expect(pacer.delayMs).toBeLessThan(1);
+      expect(pacer.next(afterIdle + 32, () => {})).toBe(3);
+    }
+  });
+
+  it("keeps monotonic min-deque strictly consistent when RING_CAP (512) force-evicts samples above 102 fps", () => {
+    const pacer = new FramePacer<number>();
+    // Frame 0 arrives with late=0; frames 1..511 arrive within 2000ms (~256 fps) with late=20.
+    pacer.onArrival(0, 0);
+    for (let i = 1; i < 512; i++) {
+      const now = i * 4; // 250 fps -> all 512 samples stay inside the 5000ms window
+      pacer.onArrival(now - 20, now);
+    }
+    // Frame 0 (late=0) is still in the 512-entry ring -> fastest=0, p90(late)=20 -> targetDelayMs=20.
+    expect(pacer.targetDelayMs).toBe(20);
+
+    // 513th sample force-evicts frame 0 from both arrival ring and min-deque -> all surviving lates are 20.
+    const now512 = 512 * 4;
+    pacer.onArrival(now512 - 20, now512);
+    expect(pacer.targetDelayMs).toBe(0);
+  });
+
   it("drops target delay to 0ms immediately after an RTT step-up rolls out of the window", () => {
     const pacer = new FramePacer<number>({ lowLatency: true });
     pacer.onArrival(0, 5);
