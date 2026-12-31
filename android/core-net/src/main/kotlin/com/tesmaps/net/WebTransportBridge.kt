@@ -13,9 +13,35 @@ class WebTransportBridge(
     private val backend: Backend? = null,
 ) {
 
+    enum class CongestionMode(val code: Int, val id: String) {
+        /** Stock quinn CUBIC + default UDP buffers (0.4.1 behavior). */
+        CUBIC(0, "cubic"),
+        /** Custom TesmapsBbr congestion controller + UDP socket tuning. */
+        BBR(1, "bbr"),
+        /** Hotspot pause-tolerant controller + 128 KB in-QUIC video cap + silence probes. */
+        HOTSPOT(2, "hotspot");
+
+        companion object {
+            fun fromCode(code: Int): CongestionMode = entries.firstOrNull { it.code == code } ?: CUBIC
+        }
+    }
+
+    /** Behavioral network flags for QUIC transport; defaults match 0.4.1 exactly. */
+    data class NetworkOptions(
+        val congestionMode: CongestionMode = CongestionMode.CUBIC,
+        val longQueue: Boolean = false,
+        val datagramTouch: Boolean = false,
+    )
+
     @Keep
     interface NativeCallback : ClientCallback {
         fun onServerError(message: String)
+
+        /**
+         * Reports that [frames] more accepted video frames have left the phone (ACKed or evicted),
+         * used by optional AAP delivery flow control (`Flag.FLOW`).
+         */
+        fun onVideoDelivered(frames: Int) {}
     }
 
     interface Backend {
@@ -28,6 +54,7 @@ class WebTransportBridge(
         ): Long
 
         fun stop(handle: Long)
+        fun setOptions(options: NetworkOptions) {}
         fun sendVideo(handle: Long, frameBytes: ByteArray, isKeyframe: Boolean): Boolean
         fun sendVideoSlice(
             handle: Long,
@@ -51,6 +78,7 @@ class WebTransportBridge(
     ): Long
 
     external fun nativeStop(handle: Long)
+    external fun nativeSetOptions(congestionMode: Int, longQueue: Boolean, datagramTouch: Boolean)
     external fun nativeSendVideo(handle: Long, frameBytes: ByteArray, isKeyframe: Boolean): Boolean
     external fun nativeSendVideoSlice(
         handle: Long,
@@ -101,6 +129,23 @@ class WebTransportBridge(
             nativeStop(handle)
         } catch (_: UnsatisfiedLinkError) {
             // Safe no-op if native library is missing.
+        }
+    }
+
+    /**
+     * Configures behavioral QUIC options applied to new client connections (and preserved across server restarts).
+     * Gracefully degrades if an older native library without `nativeSetOptions` is loaded.
+     */
+    fun setOptions(options: NetworkOptions) {
+        if (backend != null) {
+            backend.setOptions(options)
+            return
+        }
+        if (!isNativeLoaded || !optionsEntryAvailable) return
+        try {
+            nativeSetOptions(options.congestionMode.code, options.longQueue, options.datagramTouch)
+        } catch (_: UnsatisfiedLinkError) {
+            optionsEntryAvailable = false
         }
     }
 
@@ -205,6 +250,9 @@ class WebTransportBridge(
 
         @Volatile
         private var sliceEntryAvailable: Boolean = true
+
+        @Volatile
+        private var optionsEntryAvailable: Boolean = true
 
         init {
             try {

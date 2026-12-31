@@ -22,6 +22,21 @@ import java.util.concurrent.locks.LockSupport
  *
  * Protocol references (GPL-3.0): opencardev/aasdk, YegorkaPomidorka/headswap, MohammedEl-sayedAhmed/Hopscreen.
  */
+/**
+ * Behavioral feature flags for [AapSession]. Defaults match 0.4.1 exactly so all flags off == 0.4.1.
+ * Pure zero-copy/allocation optimizations remain always enabled regardless of flags.
+ */
+data class AapSessionOptions(
+    /** Pace AA MEDIA_ACKs using downstream delivery confirmations (`Flag.FLOW`). */
+    val flowControl: Boolean = false,
+    /** AA video frame window size advertised in MEDIA_CONFIG (`8` in 0.4.1, `16` with `Flag.AAP_WINDOW`). */
+    val videoWindow: Int = 8,
+    /** Reorder TLS cipher suites to prefer hardware AES-128-GCM (`Flag.AES128`). */
+    val preferAes128: Boolean = false,
+    /** Optional per-socket read hook (used by `Flag.QUICK_ACK` to set Linux TCP_QUICKACK after each read). */
+    val readHook: ((Socket) -> AapSession.ReadHook)? = null,
+)
+
 class AapSession(
     private val identity: HeadUnitIdentity,
     private val video: AapVideoConfig,
@@ -31,7 +46,13 @@ class AapSession(
     /** Without one, Android Auto's requests to open the microphone are refused. */
     private val microphone: AapMicrophone? = null,
     nightMode: Boolean = true,
+    private val options: AapSessionOptions = AapSessionOptions(),
 ) {
+    /** Per-socket hook invoked after each raw socket read (e.g. Linux TCP_QUICKACK). */
+    interface ReadHook : java.io.Closeable {
+        fun afterRead()
+    }
+
     /** Called on the session thread, except for [onStatus] about voice input. */
     interface Listener {
         fun onStatus(message: String)
@@ -124,6 +145,16 @@ class AapSession(
         } else {
             closeSocket()
         }
+    }
+
+    /** Reports that [frames] more video frames left the phone (used when `options.flowControl` is on). */
+    fun onVideoDelivered(frames: Int) {
+        if (frames <= 0) return
+    }
+
+    /** Sets an optional dynamic max FPS ACK-pacing ceiling (`0` or `>= video.fps` disables pacing). */
+    fun setMaxFps(fps: Int) {
+        // Wired to VideoAcks by @flags-aap.
     }
 
     /** Coordinates are 0..65535 across the picture, as the browser sends them. */

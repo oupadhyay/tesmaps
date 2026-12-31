@@ -5,9 +5,15 @@ enum class TransportMode(val id: String, val label: String, val linkName: String
     WEBTRANSPORT("wt", "UDP (WebTransport)", "udp"),
     WEBSOCKET("ws", "TCP (wss)", "tcp");
 
-    /** [pageBuild] lets a page that was open since before an update of the app reload itself. */
-    fun configJson(pageBuild: String?): ByteArray =
-        (if (pageBuild == null) """{"transport":"$id"}""" else """{"transport":"$id","page":"$pageBuild"}""").toByteArray()
+    /**
+     * [pageBuild] lets a page that was open since before an update of the app reload itself.
+     * [flags] are the experimental behavior flags enabled for the page (matching `PageFlag` in `web/src/net/mode.ts`).
+     */
+    fun configJson(pageBuild: String?, flags: List<String> = emptyList()): ByteArray {
+        val page = if (pageBuild == null) "" else ""","page":"$pageBuild""""
+        val turnedOn = if (flags.isEmpty()) "" else flags.joinToString(",", ""","flags":[""", "]") { "\"$it\"" }
+        return """{"transport":"$id"$page$turnedOn}""".toByteArray()
+    }
 
     companion object {
         const val CONFIG_PATH = "transport.json"
