@@ -1,10 +1,52 @@
-# Results: 0.5.0 against 0.4.1
+# Results of the 10x work
+
+## On the phone (2026-12-30): 0.5.0 is not better
+
+Pixel 9 Pro XL, real Android Auto, 1080p60, moving map, UDP over the phone's hotspot (2.4 GHz), a Mac's Chrome as the
+car, 90 s per run. **0.5.0 drew fewer frames and froze more often than 0.4.0-fit on a good link.** No single change is
+proven to be the cause. So from 0.5.1 on each one has a flag, all off by default (`phone-runbook.md`, "One change at a time").
+
+| | 0.4.0-fit | 0.5.0 | |
+|---|---|---|---|
+| Runs | 2 | 6 | |
+| Frames drawn per second | 58.4, 58.4 | 55.6, 51.0, 52.6, 57.9, 57.0, 56.7 | worse |
+| Freezes over 200 ms per run | 0, 0 | 5, 7, 5, 1, 0, 1 | worse |
+| Longest gap from Android Auto | 75, 81 ms | 326, 324, 279, 312, 140, 313 ms | worse |
+| Gap from Android Auto, p95 | 41, 39 ms | 30, 32, 36, 30, 34, 34 ms | better |
+| tesmaps' CPU per frame | 3.5, 3.8 ms | 3.2 to 3.3 ms | about 10% less |
+| Power, sum of the rails | 3.1, 3.3 W | 3.0 to 3.8 W | no gain |
+
+The comparison is not perfectly fair: 0.5.0 ran later, on a warmer phone (skin 36-40 instead of 33-34 C) and with a worse
+link at first (round trip p95 129 instead of 58 ms, which may also be 0.5.0's own doing). To settle it, run
+`ab.py run all-off all-on all-on all-off` with 0.5.1.
+
+### Each switch by itself, on 0.5.0
+
+| Switch | Runs | Result | Verdict |
+|---|---|---|---|
+| Quick ACKs | off 2, on 6 | Gap from Android Auto p95 43, 40 ms off (as 0.4.0-fit), 30-36 ms on. Freezes 0, 1 off and 0-7 on | Does what it should. Not proven to be visible |
+| Flow control | off 3, on 2 of the same hour | Freezes 1, 1, 4 off and 0, 1 on. Longest gap from Android Auto 69-84 ms off, 140 and 313 ms on. 15% more CPU per frame | Not the cause of the freezes, as first suspected. No gain on a good link |
+| Flow control, link gone 1 / 5 / 15 s | one run each | Fresh picture after 1.3 / 1.3 / 1.3 s off, 1.3 / 3.2 / 1.3 s on | No gain |
+| 20 keyframe requests in 90 s | one run | It came back each time. 27 gaps over 200 ms, the longest 3.7 s, against 7 and 0.3 s without requests | No hang. Not compared with an older version |
+| Network code, longer queue, touch, outage, heartbeat, CPU hint, 30 fps | none | No switch before 0.5.1, or no time | Open |
+
+Where the heat is, with a moving map: Google Maps 815 ms of CPU per second, Android Auto 514, tesmaps 212, of 5221 for
+the whole phone. **tesmaps is 4%, so no change in it can make the phone much cooler.** 1.1 W while waiting for a car, 3.2 W streaming.
+
+### Found on the way
+
+- 0.4.0-fit: if the phone and the page want different resolutions, the app opens a second connection to Android Auto
+  55 ms after the first. Android Auto then answers nobody until its server is restarted by hand. 0.4.1 waits for the page.
+- The app was set to TCP since the drive of 12-28 (18:21). Most of the network work counts only for UDP.
+- Runs from 18:16 to 18:46 are not in here: the Mac's Chrome ran at low priority under `launchctl submit` and drew 11 to 23 fps.
+
+# In the simulation: 0.5.0 against 0.4.1
 
 State of 2026-12-30, code at `3ba029e`, base `5210d32` (0.4.1 plus the shared test tools).
 
 **No tenfold gain across the board.** Four narrow parts got about 10x better or more. What a driver would notice got
 1x to 4x better on a bad link in the test rig, about 6x fewer frames are lost through outages, and nothing changes on a
-good link. Heat has not been shown to improve. 0.5.0 has never run on the phone or in the car.
+good link. Heat has not been shown to improve. The phone did not confirm these gains, see above.
 
 ## Whole path in Chrome
 
@@ -60,13 +102,11 @@ only writes to the log.
 
 ## Not proven
 
-- Everything on the phone with the app itself: heat, memory, hotspot radio, a phone in a pocket.
-- `quickAck`, on by default: up to 25 ms less delay per large frame in a kernel test on the Pixel, but about twice the
-  CPU per frame on that socket. A test over adb found no such delay in Android Auto. If the phone run shows no gain, turn it off.
-- Android Auto's focus change with flow control on: 20 keyframe requests with a moving map (see `phone-runbook.md`).
+- The gains on a bad link, outside the simulation. The phone was only tested next to the Mac.
 - The car: Tesla's browser, its Wi-Fi, a real drive.
+- 0.5.1 on the phone.
 
 ## Tests
 
-99 web, 32 Rust, 150 Kotlin (2 skipped), none failed. The separate verifier found two faults, both fixed in `73f1896`,
+0.5.1: 102 web, 34 Rust, 153 Kotlin (2 skipped), none failed. The separate verifier found two faults, both fixed in `73f1896`,
 and no way to a permanent stop, a crash or lost pairing data.

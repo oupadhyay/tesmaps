@@ -21,4 +21,8 @@ Date,"Context","Mistake/Finding","Lesson/Action Item"
 2026-12-30,"Chrome touch to picture","The same code gave 32 ms and 48 ms, depending on where the page load falls in the screen refresh","Differences of one frame need many page loads, not many seconds"
 2026-12-30,"Waiting script with pgrep -f","The script matched its own command line and would have waited forever","Wait for a port or a pid file instead"
 2026-12-30,"Android Auto video acknowledgements","Holding MEDIA_ACK until the car has the frame makes Android Auto skip frames without a restart (protocol 1.6); protocol 6.1 ignores ACKs","Use the ACK window for back pressure and stay on protocol 1.6"
+2026-12-30,"0.5.0 on the phone","Twenty changes went into one build with three switches; it was worse than the old one and nothing could tell which change did it","One flag per change, off by default, and it stays on only after an ABBA test on the phone"
+2026-12-30,"Simulation against phone","Gains of 2x to 6x in the simulated radio did not show on the real phone","Measure the first change on the phone before building the next ten"
+2026-12-30,"Phone tests under launchctl submit","launchd ran Chrome at low priority: 11 to 23 fps instead of 57, half an hour of runs lost, although the trial run already showed 19 fps","Use a plist with ProcessType Interactive, and stop the run if the check does not reach 48 fps"
+2026-12-30,"Phone tests over home Wi-Fi","2.4 GHz with 15% loss and pings of 2.5 s","Join the phone's hotspot and check the link with ping before measuring"
 ```
