@@ -155,18 +155,34 @@ object WireFormat {
             }
     }
 
-    data class Viewport(val width: Int, val height: Int) {
-        /** Restarting Android Auto takes seconds, so a slightly different shape is not worth it. */
+    data class Viewport(val width: Int, val height: Int, val dpr: Double? = null) {
+        /** Display width in physical pixels when [dpr] is known. */
+        val physicalWidth: Int?
+            get() = dpr?.let { Math.round(width * it).toInt().coerceIn(100, 20_000) }
+
+        /** Display height in physical pixels when [dpr] is known. */
+        val physicalHeight: Int?
+            get() = dpr?.let { Math.round(height * it).toInt().coerceIn(100, 20_000) }
+
+        /** Restarting Android Auto takes seconds, so a slightly different shape or pixel scale is not worth it. */
         fun isClose(other: Viewport): Boolean {
             val ratio = width.toDouble() * other.height / (height.toDouble() * other.width)
-            return ratio in 0.98..1.02
+            if (ratio !in 0.98..1.02) return false
+            if (dpr == null && other.dpr == null) return true
+            if (dpr == null || other.dpr == null) return false
+            val scale = (width * dpr) / (other.width * other.dpr)
+            return scale in 0.95..1.05
         }
 
         companion object {
             val WIDE = Viewport(1920, 1080)
 
-            fun of(width: Int?, height: Int?): Viewport? =
-                if (width in 100..20_000 && height in 100..20_000) Viewport(width!!, height!!) else null
+            fun of(width: Int?, height: Int?, dpr: Double? = null): Viewport? =
+                if (width in 100..20_000 && height in 100..20_000) {
+                    Viewport(width!!, height!!, dpr?.takeIf { it.isFinite() && it in 0.5..6.0 })
+                } else {
+                    null
+                }
         }
     }
 
@@ -589,7 +605,11 @@ object WireFormat {
                 hfpPaddingMs = root["hfpPaddingMs"]?.jsonPrimitive?.intOrNull,
                 nightMode = root["nightMode"]?.jsonPrimitive?.booleanOrNull,
                 viewport = (root["viewport"] as? JsonObject)?.let {
-                    Viewport.of(it["width"]?.jsonPrimitive?.intOrNull, it["height"]?.jsonPrimitive?.intOrNull)
+                    Viewport.of(
+                        it["width"]?.jsonPrimitive?.intOrNull,
+                        it["height"]?.jsonPrimitive?.intOrNull,
+                        it["dpr"]?.jsonPrimitive?.doubleOrNull,
+                    )
                 },
                 transport = root["transport"]?.jsonPrimitive?.content,
             )

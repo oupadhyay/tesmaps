@@ -18,12 +18,14 @@ describe("transport mode", () => {
     expect(await fetchPhoneSetup(reply('{"transport":"ws"}'))).toEqual({
       mode: "ws",
       page: null,
-      flags: NO_FLAGS
+      flags: NO_FLAGS,
+      session: null
     });
-    expect(await fetchPhoneSetup(reply('{"transport":"wt","page":"index-a.js"}'))).toEqual({
+    expect(await fetchPhoneSetup(reply('{"transport":"wt","page":"index-a.js","session":"s1"}'))).toEqual({
       mode: "wt",
       page: "index-a.js",
-      flags: NO_FLAGS
+      flags: NO_FLAGS,
+      session: "s1"
     });
 
     const allFlags: PageFlag[] = ["touch", "datagram_touch", "pacer", "burst_drain", "outage", "heartbeat"];

@@ -55,4 +55,14 @@ describe("ViewportWatch", () => {
     vi.advanceTimersByTime(1000);
     expect(onChange).not.toHaveBeenCalled();
   });
+
+  it("includes rounded devicePixelRatio when supplied", () => {
+    const withDpr = new ViewportWatch(
+      { clientWidth: 968, clientHeight: 756 },
+      () => false,
+      () => {},
+      () => 1.2200000286102295
+    );
+    expect(withDpr.take()).toEqual({ width: 968, height: 756, dpr: 1.22 });
+  });
 });

@@ -105,7 +105,8 @@ function bootstrap(): void {
       if (activeTransport.isConnected()) {
         activeTransport.sendJson({ type: "config", videoPreset: settings.videoPreset, viewport: viewport.take() });
       }
-    }
+    },
+    () => window.devicePixelRatio || 1
   );
   new ResizeObserver(() => {
     video.invalidateDisplayRect();

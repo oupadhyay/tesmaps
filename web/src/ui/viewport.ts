@@ -12,7 +12,8 @@ export class ViewportWatch {
     private readonly element: { readonly clientWidth: number; readonly clientHeight: number },
     /** True while the on-screen keyboard can take room away for a moment. */
     private readonly isTyping: () => boolean,
-    private readonly onChange: () => void
+    private readonly onChange: () => void,
+    private readonly getDpr?: () => number
   ) {}
 
   /** For the message that is sent on every connection. */
@@ -28,13 +29,23 @@ export class ViewportWatch {
       this.timer = null;
       const size = this.measure();
       if (this.isTyping()) return this.onResize();
-      if (size && (size.width !== this.last?.width || size.height !== this.last?.height)) this.onChange();
+      if (
+        size &&
+        (size.width !== this.last?.width || size.height !== this.last?.height || size.dpr !== this.last?.dpr)
+      ) {
+        this.onChange();
+      }
     }, SETTLE_MS);
   }
 
   /** Null while the page has no size, for example in a hidden window. */
   private measure(): Viewport | null {
     const { clientWidth: width, clientHeight: height } = this.element;
-    return width >= 100 && height >= 100 ? { width, height } : null;
+    if (width < 100 || height < 100) return null;
+    const rawDpr = this.getDpr?.();
+    if (typeof rawDpr === "number" && Number.isFinite(rawDpr) && rawDpr >= 0.5 && rawDpr <= 6) {
+      return { width, height, dpr: Math.round(rawDpr * 1000) / 1000 };
+    }
+    return { width, height };
   }
 }

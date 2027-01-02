@@ -136,9 +136,18 @@ class WireFormatTest {
         fun viewport(json: String) =
             (WireFormat.decodeControlMessage("{\"type\":\"config\"$json}".toByteArray()) as WireFormat.ControlMessage.Config).viewport
         assertEquals(WireFormat.Viewport(1100, 1000), viewport(",\"viewport\":{\"width\":1100,\"height\":1000}"))
+        assertEquals(
+            WireFormat.Viewport(968, 756, 1.22),
+            viewport(",\"viewport\":{\"width\":968,\"height\":756,\"dpr\":1.22}"),
+        )
+        assertEquals(1181, WireFormat.Viewport(968, 756, 1.22).physicalWidth)
+        assertEquals(922, WireFormat.Viewport(968, 756, 1.22).physicalHeight)
         assertEquals(null, viewport(""))
         assertEquals(null, viewport(",\"viewport\":{\"width\":0,\"height\":1000}"))
         assertTrue(WireFormat.Viewport(1100, 1000).isClose(WireFormat.Viewport(1110, 1000)))
+        assertTrue(WireFormat.Viewport(968, 756, 1.22).isClose(WireFormat.Viewport(970, 758, 1.22)))
+        assertTrue(!WireFormat.Viewport(968, 756).isClose(WireFormat.Viewport(968, 756, 1.22)))
+        assertTrue(!WireFormat.Viewport(968, 756, 1.22).isClose(WireFormat.Viewport(968, 756, 2.0)))
         assertTrue(!WireFormat.Viewport(1100, 1000).isClose(WireFormat.Viewport.WIDE))
     }
 

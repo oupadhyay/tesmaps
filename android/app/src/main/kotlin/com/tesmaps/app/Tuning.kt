@@ -61,6 +61,12 @@ enum class Flag(
     /** Expand WebTransport video queue from 60 frames (1 s) to 180 frames (3 s). */
     LONG_QUEUE("queue", "Longer video queue (3 s)"),
 
+    /** Cap 1080p active picture to the car display's physical pixels (saves GPU/encoder heat in split-screen). */
+    NATIVE_FIT("native_fit", "Fit 1080p to car screen pixels"),
+
+    /** Smoothly pace Android Auto to locked 30 fps via VideoAcks before Pixel's 0.89 thermal cliff. */
+    HEAT_CAP("cap", "Cap to 30 fps before thermal throttle"),
+
     /** Automatically step resolution/fps down (`1080p60 -> 720p60 -> 720p30`) on sustained MODERATE heat. */
     THERMAL_GOV("thermal_gov", "Auto step-down resolution when hot"),
 
@@ -89,17 +95,18 @@ enum class Flag(
 
 /**
  * Runtime-tunable behavioral flags & thermal controls.
- * Defaults to [DEFAULT_FLAGS] (the 6 hardware-proven improvements); use [ALL_OFF] for 0.4.1 parity.
+ * Defaults to [DEFAULT_FLAGS]; use [ALL_OFF] for exact 0.4.1 behavioral parity.
  */
 data class Tuning(
     val flags: Set<Flag> = DEFAULT_FLAGS,
-    /** Follow `HeatRule` 30 fps ACK-pacing cap when hot. Off: log only. */
-    val heatCap: Boolean = false,
     val performanceHint: PerformanceHint = PerformanceHint.OFF,
     /** Explicit FPS ceiling for A/B measurements (`0` = no limit, `5..60` = cap). */
     val fpsLimit: Int = 0,
 ) {
     operator fun contains(flag: Flag): Boolean = flag in flags
+
+    /** Follow `HeatRule` 30 fps ACK-pacing cap when approaching the Pixel thermal cliff. */
+    val heatCap: Boolean get() = Flag.HEAT_CAP in flags
 
     /** Enabled page flag IDs sent to the browser via `transport.json`. */
     val pageFlags: List<String>
@@ -143,7 +150,6 @@ data class Tuning(
 
     override fun toString(): String =
         (Flag.entries.map { "${it.id}=${onOff(it in flags)}" } +
-            "cap=${onOff(heatCap)}" +
             "hint=${performanceHint.id}" +
             "fps=$fpsLimit").joinToString(" ")
 
@@ -153,7 +159,6 @@ data class Tuning(
             switch(setting(flag.id))?.let { tuning.with(flag, it) } ?: tuning
         }
         return changed.copy(
-            heatCap = switch(setting(CAP)) ?: heatCap,
             performanceHint = PerformanceHint.fromId(setting(HINT)) ?: performanceHint,
             fpsLimit = setting(FPS)?.toIntOrNull()?.takeIf { it == 0 || it in 5..60 } ?: fpsLimit,
         )
@@ -164,21 +169,23 @@ data class Tuning(
         toString().split(' ').associate { it.substringBefore('=') to it.substringAfter('=') }
 
     companion object {
-        private const val CAP = "cap"
         private const val HINT = "hint"
         private const val FPS = "fps"
 
-        /** Behavioral flags proven on live Pixel 9 Pro XL hotspot validation (`0` freezes, `98.7–99.7%` drawn). */
+        /** Behavioral flags enabled by default: 6 Pixel-proven core flags + outage survival + native 1080p fit + 30 fps heat cap. */
         val DEFAULT_FLAGS: Set<Flag> = setOf(
             Flag.QUICK_ACK,
             Flag.BBR,
+            Flag.NATIVE_FIT,
+            Flag.HEAT_CAP,
             Flag.TOUCH,
             Flag.DATAGRAM_TOUCH,
             Flag.PACER,
             Flag.BURST_DRAIN,
+            Flag.OUTAGE,
         )
 
-        /** Exact 0.4.1 behavioral baseline (all 14 behavioral flags and thermal controls off). */
+        /** Exact 0.4.1 behavioral baseline (all behavioral flags and thermal controls off). */
         val ALL_OFF: Tuning = Tuning(flags = emptySet())
 
         private fun onOff(on: Boolean) = if (on) "on" else "off"

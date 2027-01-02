@@ -794,4 +794,54 @@ describe("TesmapsTransport over TCP & 'outage' flag", () => {
     expect(patient.transport.getStatus().mode).toBe("ws");
     patient.transport.disconnect();
   });
+
+  it("resets sticky TCP fallback back to UDP when the phone starts a new session or returns after being away", async () => {
+    let serverSession = "sess-a";
+    let reachable = true;
+    const { FakeWT } = makeFakeWebTransport({ withDatagrams: false });
+    vi.stubGlobal("WebTransport", FakeWT);
+    vi.stubGlobal("fetch", (url: string) => {
+      if (!reachable) return Promise.reject(new TypeError("offline"));
+      return Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve(
+            String(url).includes("code")
+              ? { ok: true }
+              : { transport: "wt", session: serverSession, flags: ["outage"] }
+          )
+      });
+    });
+
+    const transport = connect();
+    // Two UDP silences within RELAPSE_MS -> falls back to TCP (ws) on sess-a.
+    await vi.advanceTimersByTimeAsync(5500);
+    expect(FakeWT.instances).toBe(2);
+    expect(transport.getStatus().mode).toBe("ws");
+    expect(transport.getStatus().leftUdp).toBe("went silent");
+
+    // 1. Phone restarts with a new session token ("sess-b"): next reconnect resets chooser and retries UDP.
+    serverSession = "sess-b";
+    FakeSocket.all[FakeSocket.all.length - 1]!.onclose?.({ code: 1006 });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(FakeWT.instances).toBe(3);
+    expect(transport.getStatus().mode).toBe("wt");
+    expect(transport.getStatus().leftUdp).toBeNull();
+
+    // Fall back to TCP again on sess-b.
+    await vi.advanceTimersByTimeAsync(5500);
+    expect(transport.getStatus().mode).toBe("ws");
+
+    // 2. Phone goes away (parked between trips) without changing session token, then comes back: retries UDP.
+    reachable = false;
+    FakeSocket.all[FakeSocket.all.length - 1]!.onclose?.({ code: 1006 });
+    await vi.advanceTimersByTimeAsync(3000);
+    reachable = true;
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(FakeWT.instances).toBeGreaterThanOrEqual(5);
+    expect(transport.getStatus().mode).toBe("wt");
+    expect(transport.getStatus().leftUdp).toBeNull();
+
+    transport.disconnect();
+  });
 });

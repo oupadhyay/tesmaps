@@ -8,11 +8,17 @@ enum class TransportMode(val id: String, val label: String, val linkName: String
     /**
      * [pageBuild] lets a page that was open since before an update of the app reload itself.
      * [flags] are the experimental behavior flags enabled for the page (matching `PageFlag` in `web/src/net/mode.ts`).
+     * [session] changes on every phone server restart so a car browser that previously fell back to TCP retries UDP.
      */
-    fun configJson(pageBuild: String?, flags: List<String> = emptyList()): ByteArray {
+    fun configJson(
+        pageBuild: String?,
+        flags: List<String> = emptyList(),
+        session: String? = null,
+    ): ByteArray {
         val page = if (pageBuild == null) "" else ""","page":"$pageBuild""""
         val turnedOn = if (flags.isEmpty()) "" else flags.joinToString(",", ""","flags":[""", "]") { "\"$it\"" }
-        return """{"transport":"$id"$page$turnedOn}""".toByteArray()
+        val sess = if (session.isNullOrBlank()) "" else ""","session":"$session""""
+        return """{"transport":"$id"$page$turnedOn$sess}""".toByteArray()
     }
 
     companion object {

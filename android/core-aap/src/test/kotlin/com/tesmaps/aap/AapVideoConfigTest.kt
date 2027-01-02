@@ -38,4 +38,29 @@ class AapVideoConfigTest {
             assertTrue(label, config.height * 160 / config.density >= if (portrait) 1006 else 432)
         }
     }
+
+    @Test
+    fun nativePhysicalCapTrimsWasted1080pSupersamplingWithoutShrinkingFullscreenOrDroppingBelow720p() {
+        // Tesla Model Y split-screen: 968x756 CSS @ 1.22 DPR = 1181x922 physical px.
+        val split = AapVideoConfig.fit(1080, 60, 968, 756, capWidth = 1181, capHeight = 922)
+        assertEquals(AapResolution.P1080, split.resolution)
+        assertEquals(1180, split.width)
+        assertEquals(920, split.height)
+        assertEquals(170, split.density)
+        assertEquals(0, (split.resolution.width - split.width) % 4)
+        assertEquals(0, (split.resolution.height - split.height) % 4)
+        assertTrue(split.width * 160 / split.density >= 800)
+        assertTrue(split.height * 160 / split.density >= 432)
+
+        // Tesla fullscreen: 1500x950 CSS @ 1.22 DPR = 1830x1159 physical px -> stays full 1080p height.
+        val full = AapVideoConfig.fit(1080, 60, 1500, 950, capWidth = 1830, capHeight = 1159)
+        assertEquals(AapVideoConfig.fit(1080, 60, 1500, 950), full)
+
+        // Tiny window must never drop 1080p below 720p short-edge.
+        val tiny = AapVideoConfig.fit(1080, 60, 500, 400, capWidth = 500, capHeight = 400)
+        assertEquals(AapResolution.P1080, tiny.resolution)
+        assertTrue("height ${tiny.height} >= 720", tiny.height >= 720)
+        assertEquals(0, (tiny.resolution.width - tiny.width) % 4)
+        assertEquals(0, (tiny.resolution.height - tiny.height) % 4)
+    }
 }

@@ -9,7 +9,7 @@ import android.content.Intent
  *
  * `adb shell am broadcast -n com.tesmaps.app/.DebugTuningReceiver --es flow on --es bbr on --es hint efficient --ei fps 30`
  *
- * The names are all 14 [Flag] IDs, plus `cap`, `hint`, and `fps`.
+ * The names are all 16 [Flag] IDs (including `cap`, `native_fit`, and `outage`), plus `hint` and `fps`.
  */
 class DebugTuningReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {

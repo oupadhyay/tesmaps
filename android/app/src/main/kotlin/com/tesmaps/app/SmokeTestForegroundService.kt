@@ -46,8 +46,10 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.put
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -90,8 +92,11 @@ class SmokeTestForegroundService : Service() {
     private val webServer by lazy {
         LocalWebServer(log = { Log.d(TAG, it) }, webSockets = webSockets) { path ->
             if (path == TransportMode.CONFIG_PATH) {
-                TesmapsRuntime.store(this).getTransportMode()
-                    .configJson(pageBuild, TesmapsRuntime.tuning.value.pageFlags)
+                TesmapsRuntime.store(this).getTransportMode().configJson(
+                    pageBuild,
+                    TesmapsRuntime.tuning.value.pageFlags,
+                    session = serverSessionId.takeIf { it.isNotEmpty() },
+                )
             } else {
                 webAsset(path)
             }
@@ -133,6 +138,14 @@ class SmokeTestForegroundService : Service() {
     /** Room for the picture on the car page. Null for plain 16:9. */
     @Volatile
     private var activeViewport: WireFormat.Viewport? = null
+
+    /** Last devicePixelRatio reported by `client_hello` (fallback for older cached pages without `viewport.dpr`). */
+    @Volatile
+    private var lastClientDpr: Double? = null
+
+    /** Unique per-start token exposed in `transport.json` so a browser stuck on TCP retries UDP on restart. */
+    @Volatile
+    private var serverSessionId: String = ""
 
     @Volatile
     private var activePairingCode: String = ""
@@ -290,11 +303,19 @@ class SmokeTestForegroundService : Service() {
                     telemetry.recordEvent("client_hello", "${msg.role}/${msg.version}", msg.extra)
                     val open = (msg.extra["pageBuild"] as? JsonPrimitive)?.contentOrNull
                     telemetry.recordEvent("page_build", if (open == pageBuild) "current" else "old: ${open ?: "no version"}")
+                    val dpr = (msg.extra["dpr"] as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() && it in 0.5..6.0 }
+                    if (dpr != null) lastClientDpr = dpr
                 }
                 is WireFormat.ControlMessage.Config -> {
+                    val resolvedViewport = msg.viewport?.let { vp ->
+                        if (vp.dpr == null && lastClientDpr != null) vp.copy(dpr = lastClientDpr) else vp
+                    }
                     val changes = listOfNotNull(
                         msg.videoPreset,
-                        msg.viewport?.let { "viewport ${it.width}x${it.height}" },
+                        resolvedViewport?.let { vp ->
+                            val dprTag = vp.dpr?.let { "@${"%.2f".format(Locale.US, it)}" } ?: ""
+                            "viewport ${vp.width}x${vp.height}$dprTag"
+                        },
                         msg.audioMode?.let { "sound $it" },
                         msg.nightMode?.let { "night $it" },
                     )
@@ -311,7 +332,7 @@ class SmokeTestForegroundService : Service() {
                         // A page from before this setting sends no shape and shows only 16:9.
                         // Route through reconcileClientConfigAsync so a stale KEY_VIDEO_PRESET_CHOSEN
                         // never bumps an actively thermal-throttled phone back up or triggers a 180s lockout.
-                        reconcileClientConfigAsync(chosen ?: pagePreset, msg.viewport)
+                        reconcileClientConfigAsync(chosen ?: pagePreset, resolvedViewport)
                     } else if (msg.width != null || msg.height != null) {
                         val nextPreset = VideoPreset.fromDimensions(msg.width, msg.height, msg.fps)
                         reconcileClientConfigAsync(nextPreset, null, keepViewport = true)
@@ -447,6 +468,7 @@ class SmokeTestForegroundService : Service() {
 
     private fun startSmokeServer() {
         if (!serverRunning.compareAndSet(false, true)) return
+        serverSessionId = UUID.randomUUID().toString().substring(0, 8)
 
         telemetry.counters.resetSessionCounters()
         telemetry.counters.videoWidth.set(activeVideoPreset.width.toLong())
@@ -517,8 +539,8 @@ class SmokeTestForegroundService : Service() {
             }
             if (!serverRunning.get()) return@launch
 
-            startWebClientServer()
-            // Apply current QUIC flags before start; the collector may not have run yet.
+            // Bind QUIC UDP (:4433) BEFORE starting the HTTPS page server so `/transport.json` never advertises
+            // `"transport":"wt"` before WebTransport is ready to accept handshakes.
             wtBridge.setOptions(TesmapsRuntime.tuning.value.toNetworkOptions())
             val handle = wtBridge.start(
                 bindIp = WT_BIND_IP,
@@ -528,6 +550,7 @@ class SmokeTestForegroundService : Service() {
                 callback = LinkCallback(TransportMode.WEBTRANSPORT),
             )
             wtHandle.set(handle)
+            startWebClientServer()
             if (handle != 0L) {
                 telemetry.counters.wtServerActive.set(1L)
                 val modeTag = if (activeUseVpn) "vpn" else "direct-no-vpn"
@@ -694,7 +717,15 @@ class SmokeTestForegroundService : Service() {
         stopVideoEncoderLocked()
         val kind = TesmapsRuntime.store(this).getVideoSource()
         val view = activeViewport ?: WireFormat.Viewport.WIDE
-        val config = AapVideoConfig.fit(preset.height, preset.fps, view.width, view.height)
+        val nativeFit = Flag.NATIVE_FIT in TesmapsRuntime.tuning.value
+        val config = AapVideoConfig.fit(
+            lines = preset.height,
+            fps = preset.fps,
+            viewWidth = view.width,
+            viewHeight = view.height,
+            capWidth = if (nativeFit) view.physicalWidth else null,
+            capHeight = if (nativeFit) view.physicalHeight else null,
+        )
         val ownShape = kind == VideoSourceKind.ANDROID_AUTO
         telemetry.counters.videoWidth.set((if (ownShape) config.width else preset.width).toLong())
         telemetry.counters.videoHeight.set((if (ownShape) config.height else preset.height).toLong())
@@ -1553,7 +1584,12 @@ class SmokeTestForegroundService : Service() {
         /** The synthetic encoder keeps its own pace, even when the car stops reading. */
         private val SYNTHETIC_PRODUCER = VideoProducer {}
         /** AAP flags negotiated only at session init (toggling any of these restarts Android Auto). */
-        internal val AAP_SESSION_INIT_FLAGS: Set<Flag> = setOf(Flag.FLOW, Flag.AAP_WINDOW, Flag.AES128)
+        internal val AAP_SESSION_INIT_FLAGS: Set<Flag> = setOf(
+            Flag.FLOW,
+            Flag.AAP_WINDOW,
+            Flag.AES128,
+            Flag.NATIVE_FIT,
+        )
 
         internal fun aapSessionInitFlags(tuning: Tuning): Set<Flag> =
             tuning.flags.filterTo(mutableSetOf()) { it in AAP_SESSION_INIT_FLAGS }

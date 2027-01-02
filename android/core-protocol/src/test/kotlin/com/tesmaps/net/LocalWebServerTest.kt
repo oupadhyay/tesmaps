@@ -73,6 +73,10 @@ class LocalWebServerTest {
         assertNull(TransportMode.pageBuild("<script src=\"/src/main.ts\"></script>"))
         assertEquals("""{"transport":"ws","page":"$build"}""", TransportMode.WEBSOCKET.configJson(build).decodeToString())
         assertEquals("""{"transport":"wt"}""", TransportMode.WEBTRANSPORT.configJson(null).decodeToString())
+        assertEquals(
+            """{"transport":"wt","page":"$build","flags":["outage"],"session":"abc12345"}""",
+            TransportMode.WEBTRANSPORT.configJson(build, listOf("outage"), session = "abc12345").decodeToString(),
+        )
     }
 
     @Test

@@ -121,6 +121,10 @@ export class TesmapsTransport {
   private linkWatch: LinkWatch | null = null;
   private watchTimer: number | null = null;
   private askingPhoneGen = -1;
+  /** Last server session token reported by `transport.json`; a change resets sticky TCP fallback. */
+  private lastServerSession: string | null = null;
+  /** True after a phone that previously answered stops answering; its return gets a fresh UDP attempt. */
+  private phoneWasAway = false;
   /** Behavioral flags enabled by the phone via `transport.json`. Kept while the phone does not answer. */
   private flags: ReadonlySet<PageFlag> = NO_FLAGS;
   private controlWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
@@ -179,6 +183,7 @@ export class TesmapsTransport {
   reconnect(): void {
     if (!this.config) return;
     this.chooser.reset();
+    this.phoneWasAway = false;
     this.autoReconnect = true;
     this.reconnectAttempt = 0;
     this.clearReconnectTimer();
@@ -189,6 +194,7 @@ export class TesmapsTransport {
   disconnect(reason = "Disconnected"): void {
     this.generation++;
     this.autoReconnect = false;
+    this.phoneWasAway = false;
     this.reconnectAttempt = 0;
     this.clearReconnectTimer();
     this.teardownActiveSession();
@@ -304,8 +310,18 @@ export class TesmapsTransport {
     const setup = await (this.hasFlag("outage") ? waitForPhone(ASK_PHONE_MS) : fetchPhoneSetup());
     if (gen !== this.generation) return;
     if (setup) {
+      const nextSession = setup.session ?? null;
+      const sessionChanged =
+        nextSession !== null && this.lastServerSession !== null && nextSession !== this.lastServerSession;
+      if (nextSession !== null) this.lastServerSession = nextSession;
+      if (sessionChanged || this.phoneWasAway) {
+        this.phoneWasAway = false;
+        this.chooser.reset();
+      }
       this.flags = setup.flags;
       this.callbacks.onFlagsChange?.(this.flags);
+    } else if (this.chooser.phoneServesPage) {
+      this.phoneWasAway = true;
     }
     const isBlind = !this.hasFlag("outage") || this.reconnectAttempt % BLIND_ATTEMPT_EVERY === 0;
     if (!setup && this.chooser.phoneServesPage && this.reconnectAttempt > 0 && !isBlind) {

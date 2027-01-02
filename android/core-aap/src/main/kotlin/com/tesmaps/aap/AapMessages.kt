@@ -78,8 +78,19 @@ data class AapVideoConfig(
         /**
          * Fills a screen of [viewWidth] by [viewHeight], with the interface as large as on a 16:9 screen of the same
          * height. [lines] is 720 or 1080.
+         *
+         * When [capWidth] and [capHeight] are provided for `1080p`, scales the active picture down to fit the
+         * car display's actual physical pixels (never below `720p` short-edge) so Android Auto avoids rendering
+         * and encoding extra pixels that the browser immediately downscales.
          */
-        fun fit(lines: Int, fps: Int, viewWidth: Int, viewHeight: Int): AapVideoConfig {
+        fun fit(
+            lines: Int,
+            fps: Int,
+            viewWidth: Int,
+            viewHeight: Int,
+            capWidth: Int? = null,
+            capHeight: Int? = null,
+        ): AapVideoConfig {
             val aspect = (viewWidth.toDouble() / viewHeight).coerceIn(0.4, 3.0)
             val portrait = aspect < 1
             val frame = when {
@@ -88,8 +99,22 @@ data class AapVideoConfig(
             }
             // Multiples of 4, so that both margins of a pair are even.
             fun size(value: Double, max: Int) = (Math.round(value / 4).toInt() * 4).coerceAtMost(max)
-            val width = size(frame.height * aspect, frame.width)
-            val height = size(frame.width / aspect, frame.height)
+            val fullWidth = size(frame.height * aspect, frame.width)
+            val fullHeight = size(frame.width / aspect, frame.height)
+            val (width, height) = if (
+                lines > 720 &&
+                capWidth != null &&
+                capHeight != null &&
+                capWidth > 0 &&
+                capHeight > 0
+            ) {
+                val nativeScale = minOf(1.0, capWidth.toDouble() / fullWidth, capHeight.toDouble() / fullHeight)
+                val minScale = minOf(1.0, 720.0 / minOf(fullWidth, fullHeight))
+                val scale = maxOf(nativeScale, minScale)
+                size(fullWidth * scale, frame.width) to size(fullHeight * scale, frame.height)
+            } else {
+                fullWidth to fullHeight
+            }
             val density = minOf(
                 200 * height / minOf(frame.width, frame.height),
                 width * 160 / if (portrait) KEYBOARD_PORTRAIT_WIDTH_DP else KEYBOARD_WIDTH_DP,

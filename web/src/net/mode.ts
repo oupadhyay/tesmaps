@@ -40,6 +40,8 @@ export interface PhoneSetup {
   /** Version of the page that the phone serves, see `pageBuild`. Null from an older app. */
   readonly page: string | null;
   readonly flags: ReadonlySet<PageFlag>;
+  /** Changes each time the phone starts a new streaming session so TCP fallbacks do not stick across trips. */
+  readonly session?: string | null;
 }
 
 /**
@@ -53,7 +55,12 @@ export async function fetchPhoneSetup(fetchImpl: typeof fetch = fetch): Promise<
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
     });
     if (!resp.ok) return null;
-    const setup = (await resp.json()) as { transport?: unknown; page?: unknown; flags?: unknown } | null;
+    const setup = (await resp.json()) as {
+      transport?: unknown;
+      page?: unknown;
+      flags?: unknown;
+      session?: unknown;
+    } | null;
     const mode = setup?.transport;
     if (mode !== "ws" && mode !== "wt") return null;
     const sent: readonly unknown[] = Array.isArray(setup?.flags) ? setup.flags : [];
@@ -61,7 +68,8 @@ export async function fetchPhoneSetup(fetchImpl: typeof fetch = fetch): Promise<
     return {
       mode,
       page: typeof setup?.page === "string" ? setup.page : null,
-      flags: parsed
+      flags: parsed,
+      session: typeof setup?.session === "string" && setup.session.length > 0 ? setup.session : null
     };
   } catch {
     return null;

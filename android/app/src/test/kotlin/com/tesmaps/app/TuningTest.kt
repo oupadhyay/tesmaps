@@ -12,24 +12,27 @@ class TuningTest {
     private fun settings(vararg pairs: Pair<String, String>): (String) -> String? = mapOf(*pairs)::get
 
     @Test
-    fun defaultTuningEnablesSixProvenFlagsAndAllOffMatches041Parity() {
+    fun defaultTuningEnablesNineProvenFlagsAndAllOffMatches041Parity() {
         val default = Tuning()
-        assertEquals(14, Flag.entries.size)
+        assertEquals(16, Flag.entries.size)
         assertEquals(
             setOf(
                 Flag.QUICK_ACK,
                 Flag.BBR,
+                Flag.NATIVE_FIT,
+                Flag.HEAT_CAP,
                 Flag.TOUCH,
                 Flag.DATAGRAM_TOUCH,
                 Flag.PACER,
                 Flag.BURST_DRAIN,
+                Flag.OUTAGE,
             ),
             default.flags,
         )
-        assertFalse(default.heatCap)
+        assertTrue(default.heatCap)
         assertEquals(PerformanceHint.OFF, default.performanceHint)
         assertEquals(0, default.fpsLimit)
-        assertEquals(listOf("touch", "datagram_touch", "pacer", "burst_drain"), default.pageFlags)
+        assertEquals(listOf("touch", "datagram_touch", "pacer", "burst_drain", "outage"), default.pageFlags)
 
         assertEquals(
             WebTransportBridge.NetworkOptions(
@@ -47,15 +50,16 @@ class TuningTest {
         assertNull(defaultAap.readHook)
 
         assertEquals(
-            "flow=off quickack=on aap_window=off aes128=off bbr=on net=off queue=off thermal_gov=off " +
-                "touch=on datagram_touch=on pacer=on burst_drain=on outage=off heartbeat=off " +
-                "cap=off hint=off fps=0",
+            "flow=off quickack=on aap_window=off aes128=off bbr=on net=off queue=off native_fit=on cap=on " +
+                "thermal_gov=off touch=on datagram_touch=on pacer=on burst_drain=on outage=on heartbeat=off " +
+                "hint=off fps=0",
             default.toString(),
         )
 
         // ALL_OFF preserves exact 0.4.1 behavioral parity.
         val allOff = Tuning.ALL_OFF
         assertTrue(allOff.flags.isEmpty())
+        assertFalse(allOff.heatCap)
         assertEquals(emptyList<String>(), allOff.pageFlags)
         assertEquals(
             WebTransportBridge.NetworkOptions(
@@ -66,9 +70,9 @@ class TuningTest {
             allOff.toNetworkOptions(),
         )
         assertEquals(
-            "flow=off quickack=off aap_window=off aes128=off bbr=off net=off queue=off thermal_gov=off " +
-                "touch=off datagram_touch=off pacer=off burst_drain=off outage=off heartbeat=off " +
-                "cap=off hint=off fps=0",
+            "flow=off quickack=off aap_window=off aes128=off bbr=off net=off queue=off native_fit=off cap=off " +
+                "thermal_gov=off touch=off datagram_touch=off pacer=off burst_drain=off outage=off heartbeat=off " +
+                "hint=off fps=0",
             allOff.toString(),
         )
     }
@@ -161,8 +165,7 @@ class TuningTest {
     @Test
     fun whatIsStoredComesBackTheSame() {
         val tuning = Tuning(
-            flags = setOf(Flag.FLOW, Flag.QUICK_ACK, Flag.BBR, Flag.THERMAL_GOV, Flag.OUTAGE, Flag.PACER),
-            heatCap = true,
+            flags = setOf(Flag.FLOW, Flag.QUICK_ACK, Flag.BBR, Flag.HEAT_CAP, Flag.THERMAL_GOV, Flag.OUTAGE, Flag.PACER),
             performanceHint = PerformanceHint.DECIMATED,
             fpsLimit = 30,
         )
@@ -177,7 +180,19 @@ class TuningTest {
         )
         assertEquals(
             emptyList<String>(),
-            Tuning(setOf(Flag.FLOW, Flag.QUICK_ACK, Flag.AAP_WINDOW, Flag.AES128, Flag.BBR, Flag.LONG_QUEUE, Flag.THERMAL_GOV)).pageFlags,
+            Tuning(
+                setOf(
+                    Flag.FLOW,
+                    Flag.QUICK_ACK,
+                    Flag.AAP_WINDOW,
+                    Flag.AES128,
+                    Flag.BBR,
+                    Flag.LONG_QUEUE,
+                    Flag.NATIVE_FIT,
+                    Flag.HEAT_CAP,
+                    Flag.THERMAL_GOV,
+                ),
+            ).pageFlags,
         )
         assertTrue(Flag.NETWORK in Tuning(setOf(Flag.NETWORK)))
         assertFalse(Flag.FLOW in Tuning(setOf(Flag.NETWORK)))
@@ -185,22 +200,22 @@ class TuningTest {
 
     @Test
     fun theHeatRuleCountsOnlyIfItIsOnAndAFixedLimitGoesFirst() {
-        assertEquals(60, Tuning().maxFps(heatRuleFps = 30))
-        assertEquals(30, Tuning(heatCap = true).maxFps(heatRuleFps = 30))
-        assertEquals(20, Tuning(heatCap = true, fpsLimit = 20).maxFps(heatRuleFps = 30))
+        assertEquals(60, Tuning.ALL_OFF.maxFps(heatRuleFps = 30))
+        assertEquals(30, Tuning().maxFps(heatRuleFps = 30))
+        assertEquals(20, Tuning(fpsLimit = 20).maxFps(heatRuleFps = 30))
     }
 
     @Test
     fun onlySessionInitAapFlagsTriggerRestartNotQuickAck() {
-        assertEquals(emptySet<Flag>(), SmokeTestForegroundService.aapSessionInitFlags(Tuning()))
+        assertEquals(setOf(Flag.NATIVE_FIT), SmokeTestForegroundService.aapSessionInitFlags(Tuning()))
         assertEquals(
             emptySet<Flag>(),
-            SmokeTestForegroundService.aapSessionInitFlags(Tuning(setOf(Flag.QUICK_ACK, Flag.BBR, Flag.THERMAL_GOV, Flag.PACER))),
+            SmokeTestForegroundService.aapSessionInitFlags(Tuning(setOf(Flag.QUICK_ACK, Flag.BBR, Flag.HEAT_CAP, Flag.THERMAL_GOV, Flag.PACER))),
         )
         assertEquals(
-            setOf(Flag.FLOW, Flag.AAP_WINDOW, Flag.AES128),
+            setOf(Flag.FLOW, Flag.AAP_WINDOW, Flag.AES128, Flag.NATIVE_FIT),
             SmokeTestForegroundService.aapSessionInitFlags(
-                Tuning(setOf(Flag.FLOW, Flag.QUICK_ACK, Flag.AAP_WINDOW, Flag.AES128, Flag.TOUCH)),
+                Tuning(setOf(Flag.FLOW, Flag.QUICK_ACK, Flag.AAP_WINDOW, Flag.AES128, Flag.NATIVE_FIT, Flag.TOUCH)),
             ),
         )
     }
@@ -220,8 +235,15 @@ class TuningTest {
 
         // Storing a customized Tuning persists only entries that differ from default (including turning defaults OFF).
         val custom = Tuning(
-            flags = setOf(Flag.FLOW, Flag.QUICK_ACK, Flag.BBR, Flag.THERMAL_GOV, Flag.DATAGRAM_TOUCH, Flag.HEARTBEAT),
-            heatCap = true,
+            flags = setOf(
+                Flag.FLOW,
+                Flag.QUICK_ACK,
+                Flag.BBR,
+                Flag.HEAT_CAP,
+                Flag.THERMAL_GOV,
+                Flag.DATAGRAM_TOUCH,
+                Flag.HEARTBEAT,
+            ),
             performanceHint = PerformanceHint.EFFICIENT,
             fpsLimit = 30,
         )
@@ -230,17 +252,20 @@ class TuningTest {
         assertEquals(
             setOf(
                 "tuning_flow",
+                "tuning_native_fit",
                 "tuning_thermal_gov",
                 "tuning_touch",
                 "tuning_pacer",
                 "tuning_burst_drain",
+                "tuning_outage",
                 "tuning_heartbeat",
-                "tuning_cap",
                 "tuning_hint",
                 "tuning_fps",
             ),
             backing.keys,
         )
+        assertEquals("off", backing["tuning_native_fit"])
+        assertEquals("off", backing["tuning_outage"])
         assertEquals("off", backing["tuning_touch"])
         assertEquals("off", backing["tuning_pacer"])
         assertEquals("off", backing["tuning_burst_drain"])

@@ -85,14 +85,23 @@ class PairingStore internal constructor(private val prefs: SharedPreferences) {
         return getVideoPreset()
     }
 
-    /** The car page's last shape, so that the next session starts with it. Null for plain 16:9. */
+    /** The car page's last shape (and optional DPR), so that the next session starts with it. Null for plain 16:9. */
     fun getViewport(): WireFormat.Viewport? =
-        prefs.getString(KEY_VIEWPORT, null)?.split('x')?.let {
-            WireFormat.Viewport.of(it.getOrNull(0)?.toIntOrNull(), it.getOrNull(1)?.toIntOrNull())
+        prefs.getString(KEY_VIEWPORT, null)?.let { raw ->
+            val parts = raw.split('@', limit = 2)
+            val dims = parts[0].split('x')
+            WireFormat.Viewport.of(
+                dims.getOrNull(0)?.toIntOrNull(),
+                dims.getOrNull(1)?.toIntOrNull(),
+                parts.getOrNull(1)?.toDoubleOrNull(),
+            )
         }
 
     fun setViewport(viewport: WireFormat.Viewport?) {
-        prefs.edit().putString(KEY_VIEWPORT, viewport?.let { "${it.width}x${it.height}" }).apply()
+        val serialized = viewport?.let {
+            if (it.dpr != null) "${it.width}x${it.height}@${it.dpr}" else "${it.width}x${it.height}"
+        }
+        prefs.edit().putString(KEY_VIEWPORT, serialized).apply()
     }
 
     fun getTransportMode(): TransportMode = TransportMode.fromId(prefs.getString(KEY_TRANSPORT, null))

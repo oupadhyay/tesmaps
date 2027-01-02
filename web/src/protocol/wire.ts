@@ -118,6 +118,8 @@ export interface HelloControlMessage extends ControlJsonBase {
 export interface Viewport {
   readonly width: number;
   readonly height: number;
+  /** Display devicePixelRatio when known, so the phone can fit 1080p to actual screen pixels. */
+  readonly dpr?: number;
 }
 
 export interface ConfigControlMessage extends ControlJsonBase {
